@@ -626,7 +626,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     const validPending = change => change && typeof change.text === 'string' && Number.isFinite(change.edited_at) && optional(change.cwd, 'string') &&
       (change.discarded === undefined || typeof change.discarded === 'string');
     // settled: the focused session once its composer has been reconciled; until then it is being entered, and an empty composer there is
-    // a copy not restored yet, never a deletion. unsaved / unshown: changed since last stored / since the cards last got the view.
+    // a copy not restored yet, never a deletion. unsaved / unshown: changed since last stored / since the cards last got the view; every change of
+    // cursor, known or pending sets unsaved, which only a successful write clears, so a quiet sync writes nothing and a failed write is retried.
     // reads: counts the reads of the focused composer, so that only the latest one applies.
     // deleted: sessions whose deletion was verified here, kept for the controller's life so that nothing begun before the deletion (a sync answer, even one the companion handled afterwards, a composer read, the leave hook) can bring their draft back; the accepted cost is that a draft another client writes for one of them afterwards is not shown here, though it stays on the companion and on that client.
     const state = { key, running: null, settled: null, unsaved: false, unshown: false, reads: 0, deleted: new Set(),
@@ -640,11 +641,12 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     // A marker's edit time is when its draft was deleted; Map order is only when its session was first seen.
     if (state.known.size > DRAFT_STATE_LIMIT) {
       const markers = [...state.known].filter(([, entry]) => entry.text === null).sort((a, b) => a[1].edited_at - b[1].edited_at);
-      for (const [id] of markers.slice(0, state.known.size - DRAFT_STATE_LIMIT)) state.known.delete(id);
+      for (const [id] of markers.slice(0, state.known.size - DRAFT_STATE_LIMIT)) { state.known.delete(id); state.unsaved = true; }
     }
-    state.unsaved = false;
-    try { ctx.storage.set(state.key, { cursor: state.cursor, known: Object.fromEntries(state.known), pending: Object.fromEntries(state.pending) }); }
-    catch (_) { /* Sync still works for this run. */ }
+    try {
+      ctx.storage.set(state.key, { cursor: state.cursor, known: Object.fromEntries(state.known), pending: Object.fromEntries(state.pending) });
+      state.unsaved = false;
+    } catch (_) { /* Sync still works for this run. */ }
   }
   // What the cards need: every session with a nonblank draft, local changes first. No text, so the query cache never holds composer contents.
   function draftView(state) {
@@ -720,16 +722,16 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   // local: the composer's text when it was read; the copy it still holds, possibly typed since the last poll, is the one to retire.
   function dropDraft(state, id, cwd = null, local = null) {
     const text = local?.trim() && local || state.pending.get(id)?.text || state.known.get(id)?.text;
-    if (text) state.pending.set(id, { text: '', cwd, edited_at: Date.now() / 1000, discarded: draftHash(text) });
+    if (text) { state.pending.set(id, { text: '', cwd, edited_at: Date.now() / 1000, discarded: draftHash(text) }); state.unsaved = true; }
   }
   // A deleted session's draft goes with it, so no draft-only card brings it back and no pending edit is sent for it again; the companion marks its own row deleted.
   function forgetDrafts(scope, ids) {
     const state = draftState(scope);
     for (const id of ids) {
       state.deleted.add(id);
-      state.pending.delete(id);
+      if (state.pending.delete(id)) state.unsaved = true;
       const known = state.known.get(id);
-      if (known && known.text !== null) state.known.set(id, { ...known, text: null, edited_at: Date.now() / 1000 });
+      if (known && known.text !== null) { state.known.set(id, { ...known, text: null, edited_at: Date.now() / 1000 }); state.unsaved = true; }
     }
     publishDrafts(scope, state);
   }
@@ -1061,25 +1063,27 @@ export function createController(ctx, client = queryClient, env = { capture: cap
             throw new Error('Invalid current-profile drafts response.');
           }
           if (value.reset) {
-            for (const [id, entry] of state.known) if (entry.text !== null && !listed.has(id)) state.known.set(id, { ...entry, text: null });
+            for (const [id, entry] of state.known) if (entry.text !== null && !listed.has(id)) { state.known.set(id, { ...entry, text: null }); state.unsaved = true; }
           }
           for (const draft of value.drafts) {
             if (state.deleted.has(draft.session_id)) continue;
             state.known.set(draft.session_id, { text: draft.text, cwd: draft.cwd, project: draft.project ?? null, edited_at: draft.edited_at, seen: state.known.get(draft.session_id)?.seen ?? null });
+            state.unsaved = true;
           }
           for (const [id, change] of sent) {
             // The composer held the sent text, so an edit that lost to a newer one is then replaced like any remote change.
             const known = state.known.get(id);
             if (known) known.seen = change.discarded ?? draftHash(change.text);
             if (state.pending.get(id) === change) state.pending.delete(id);
+            state.unsaved = true;
           }
-          state.cursor = value.cursor;
+          if (state.cursor !== value.cursor) { state.cursor = value.cursor; state.unsaved = true; }
           received ||= value.drafts.length > 0;
           more = [...state.pending].some(sendable);
           if (more) saveDraftState(state);
         } while (more);
         if (target) await reconcileFocused(scope, state, target);
-        saveDraftState(state);
+        if (state.unsaved) saveDraftState(state);
         if (received) refreshCardDrafts(scope);
         state.unshown = false;
         return draftView(state);
@@ -1141,7 +1145,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       let written = false;
       for (let attempt = 0; attempt < 20 && !(written = await writeComposer(scope, address, text)); attempt++) await new Promise(resolve => setTimeout(resolve, 100));
       if (!written) throw new Error('A new session opened, but the draft could not be put into its composer. It stays saved.');
-      if (created) state.pending.set(created.stored_session_id, { text, cwd, edited_at: Date.now() / 1000 });
+      if (created) { state.pending.set(created.stored_session_id, { text, cwd, edited_at: Date.now() / 1000 }); state.unsaved = true; }
       // Only the version copied leaves: one received or typed during the handoff is newer, and stays.
       if (source() === copied) dropDraft(state, id, cwd);
       publishDrafts(scope, state);

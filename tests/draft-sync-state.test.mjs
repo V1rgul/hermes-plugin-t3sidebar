@@ -304,3 +304,80 @@ test('a discarded draft whose composer could not be cleared stays discarded, whi
 	await controller.syncDrafts(scope);
 	assert.equal(mock.control.serverDrafts[0].text, 'new words');
 });
+
+// Counts plugin-storage writes of the draft state during `work`.
+async function countingWrites(work) {
+	const set = mock.ctx.storage.set;
+	let writes = 0;
+	mock.ctx.storage.set = function (key, value) { if (key === STORAGE_KEY) writes++; return set.call(this, key, value); };
+	try { await work(); } finally { mock.ctx.storage.set = set; }
+	return writes;
+}
+
+test('a quiet sync writes nothing to storage: no change sent or received, the same cursor and an unchanged composer', async () => {
+	mock.control.serverDrafts = [{ session_id: 'design', text: 'synced text', cwd: '/projects/hermes-t3sidebar', project: null, seq: 4, edited_at: Date.now() / 1000 }];
+	const scope = captureScope(), controller = make(), focus = () => target('design');
+	mock.control.mountedDrafts.design = '';
+	await controller.syncDrafts(scope, focus);
+	assert.equal(stored().known.design.text, 'synced text');
+	assert.equal(mock.control.mountedDrafts.design, 'synced text', 'the focused composer took the draft');
+	const writes = await countingWrites(async () => { for (let poll = 0; poll < 3; poll++) await controller.syncDrafts(scope, focus); });
+	assert.equal(mock.control.draftSyncs.length, 4, 'every poll still syncs');
+	assert.equal(writes, 0);
+	// Any change is still stored: a draft received from another client.
+	Object.assign(mock.control.serverDrafts[0], { text: 'edited elsewhere', seq: 5, edited_at: Date.now() / 1000 });
+	assert.equal(await countingWrites(() => controller.syncDrafts(scope, focus)), 1);
+	assert.equal(stored().known.design.text, 'edited elsewhere');
+});
+
+test('a sync that only advances the cursor is stored, so a restart asks from the new cursor', async () => {
+	store({ cursor: 3, known: {}, pending: {} });
+	mock.control.draftSeq = 3;
+	const rest = mock.ctx.rest, scope = captureScope();
+	// Rows changed and deleted again elsewhere move the cursor without returning anything for this client.
+	mock.ctx.rest = async (path, options) => { const value = await rest(path, options); return path === '/drafts/sync' ? { ...value, cursor: 9 } : value; };
+	try { await make().syncDrafts(scope); } finally { mock.ctx.rest = rest; }
+	assert.equal(stored().cursor, 9);
+	await make().syncDrafts(scope);
+	assert.equal(mock.control.draftSyncs.at(-1).since, 9);
+});
+
+test('a reset that empties every known draft is stored, so a restart does not bring them back', async () => {
+	store({ cursor: 0, known: { design: { text: 'gone on the server', cwd: '/p', project: null, edited_at: 100, seen: null } }, pending: {} });
+	const scope = captureScope();
+	assert.deepEqual(make().localDrafts(scope).map(draft => draft.session_id), ['design']);
+	// The companion has no draft any more: a reset with nothing listed, at the same cursor.
+	await make().syncDrafts(scope);
+	assert.equal(mock.control.draftSyncs.at(-1).since, 0);
+	assert.equal(stored().known.design.text, null);
+	assert.deepEqual(make().localDrafts(scope), []);
+});
+
+test('a failed storage write leaves the state to store, and the next quiet sync stores it', async () => {
+	mock.control.serverDrafts = [{ session_id: 'design', text: 'received once', cwd: '/p', project: null, seq: 2, edited_at: Date.now() / 1000 }];
+	const scope = captureScope(), controller = make();
+	mock.control.storageWriteError = true;
+	await controller.syncDrafts(scope);
+	assert.equal(stored(), null, 'nothing could be stored');
+	mock.control.storageWriteError = false;
+	// Nothing new arrives, but the draft received before is still unsaved.
+	assert.equal(await countingWrites(() => controller.syncDrafts(scope)), 1);
+	assert.equal(stored().cursor, 2);
+	assert.deepEqual(make().localDrafts(scope).map(draft => draft.session_id), ['design']);
+});
+
+test('a multi-batch sync interrupted after its first batch has stored that batch, and a restart sends only the rest', async () => {
+	const pending = {};
+	for (let index = 0; index < 250; index++) pending[`backlog-${index}`] = change(`draft ${index}`);
+	store({ cursor: 0, known: {}, pending });
+	const rest = mock.ctx.rest, scope = captureScope();
+	let batches = 0;
+	mock.ctx.rest = async (path, options) => { if (path === '/drafts/sync' && ++batches === 2) throw new Error('fixture second batch lost'); return rest(path, options); };
+	try { await assert.rejects(make().syncDrafts(scope), /second batch lost/); } finally { mock.ctx.rest = rest; }
+	assert.equal(Object.keys(stored().pending).length, 50);
+	assert.equal(stored().cursor, 200);
+	await make().syncDrafts(scope);
+	assert.equal(mock.control.draftSyncs.at(-1).since, 200);
+	assert.equal(mock.control.draftSyncs.at(-1).changes.length, 50);
+	assert.equal(mock.control.serverDrafts.length, 250);
+});
