@@ -8,7 +8,7 @@ The rightmost card position displays Input (purple question bubble), Working (bl
 
 Snooze and Archive remain direct hover controls; archived cards omit Snooze altogether. The right-click menu holds Rename and AutoTitler beside the title, Copy beside the session ID, the draft line when there is one, and a toolbar with Pin/Unpin, Delete, Move to project and Project; see [behavior.md](behavior.md). Lists stay flat. The custom-time input submits with Enter or its adjacent checkmark, without the old bottom text button.
 
-Rename is enabled only for one confirmed live runtime. The controller rediscovers that runtime on the owning route before writing `session.title`, then calls the same method without a title to read back both the saved title and matching stored lineage key. Pending, dropped, foreign-lineage and switched-source results do not become confirmed saves. Stored-only threads explain the live-runtime limitation. Clipboard operations use public `ctx.os.writeClipboard`; a false result is an error, not a success. Project shortcuts change only this pane's exact cwd filter.
+Rename writes the listed stored session through the companion's `POST /sessions/{id}/title`, live or not, which applies core's authenticated HTTP edit as the native sidebar does and reads the stored title back. Desktop's gateway protocol refuses the `session.title` RPC for a session the window has not opened, so the plugin never sends it. Unverified, foreign, wrong-profile and switched-source results do not become confirmed saves. Unsaved sessions without stored history cannot be renamed yet. Clipboard operations use public `ctx.os.writeClipboard`; a false result is an error, not a success. Project shortcuts change only this pane's exact cwd filter.
 
 ## Durable wake markers
 

@@ -1331,19 +1331,17 @@ test('archives created elsewhere appear without plugin metadata and retain rich 
   assert.equal(row('external').closest('section')?.getAttribute('aria-label'), 'Archived');
 });
 
-test('native RPC uses exact owning route, durable root, explicit true/false and before/after persisted readback', async () => {
+test('native archive edits the durable root through the companion with explicit true/false, after reading the stored flag', async () => {
+  // Desktop's gateway protocol refuses the session.archive RPC for a session this window has not opened; the companion edits through core HTTP.
   controller = flow.createController(mock.ctx); const scope = flow.captureScope();
   const archived = await controller.mutate(scope, 'root', { action: 'archive' });
   assert.deepEqual(archived, { archived: true, before: false });
   const restored = await controller.mutate(scope, 'root', { action: 'unarchive' });
   assert.deepEqual(restored, { archived: false, before: true });
-  const rpc = mock.calls.filter(c => c[0] === 'requestProfile');
-  assert.deepEqual(rpc.map(c => [c[1].connectionId, c[1].profile, c[2], c[3]]), [
-    ['source-a', 'default', 'session.archive', { session_id: 'root', archived: true }],
-    ['source-a', 'default', 'session.archive', { session_id: 'root', archived: false }]
-  ]);
-  assert.equal(mock.calls.filter(c => c[0] === 'rest' && c[1] === '/sessions/root/archive').length, 4);
-  assert.deepEqual(mock.calls.filter(c => c[0] === 'rest' && c[2]?.method === 'POST').map(c => [c[1], c[2].body]), [['/sessions/root', { action: 'restore' }]]);
+  assert.equal(mock.calls.some(c => c[0] === 'requestProfile' && c[2] === 'session.archive'), false);
+  assert.equal(mock.calls.filter(c => c[0] === 'rest' && c[1] === '/sessions/root/archive' && c[2]?.method !== 'POST').length, 2);
+  assert.deepEqual(mock.calls.filter(c => c[0] === 'rest' && c[2]?.method === 'POST').map(c => [c[1], c[2].body]), [
+    ['/sessions/root/archive', { archived: true }], ['/sessions/root/archive', { archived: false }], ['/sessions/root', { action: 'restore' }]]);
 });
 
 test('exact native reader rejects wrong profile/id/missing flag/unsupported or missing ID BEFORE mutation', async () => {
@@ -1351,18 +1349,17 @@ test('exact native reader rejects wrong profile/id/missing flag/unsupported or m
     mock.reset(); const c = flow.createController(mock.ctx);
     if (flag !== 'missingId') mock.control[flag] = flag === 'archiveReadProfile' || flag === 'archiveReadId' ? 'foreign' : true;
     await assert.rejects(c.mutate(flow.captureScope(), flag === 'missingId' ? 'absent' : 'design', { action: 'archive' }), /exact native archive state|unavailable|missing/);
-    assert.equal(mock.calls.some(c => c[0] === 'requestProfile' && c[2] === 'session.archive'), false, flag);
+    assert.equal(mock.calls.some(c => c[0] === 'rest' && c[2]?.method === 'POST'), false, flag);
     c.dispose();
   }
 });
 
-test('native post-RPC verification rejects malformed replies and dropped writes without metadata mutation', async () => {
-  for (const flag of ['archiveReadProfile', 'archiveReadId', 'archiveReadMissingFlag', 'archiveReadError', 'dropArchiveWrite']) {
+test('native archive rejects malformed replies and unverified writes without metadata mutation', async () => {
+  for (const [flag, value] of [['archiveProfile', 'foreign'], ['archiveWrongId', 'foreign'], ['archiveWrongFlag', true], ['archiveError', true], ['dropArchiveWrite', true]]) {
     mock.reset(); const c = flow.createController(mock.ctx);
-    if (flag === 'dropArchiveWrite') mock.control.dropArchiveWrite = true;
-    else mock.control.afterArchive = () => { mock.control[flag] = flag === 'archiveReadProfile' || flag === 'archiveReadId' ? 'foreign' : true; };
-    await assert.rejects(c.mutate(flow.captureScope(), 'design', { action: 'archive' }), /did not confirm|unavailable/);
-    assert.equal(mock.calls.filter(c => c[0] === 'requestProfile' && c[2] === 'session.archive').length, 1);
+    mock.control[flag] = value;
+    await assert.rejects(c.mutate(flow.captureScope(), 'design', { action: 'archive' }), /did not confirm|unavailable|verification_failed/);
+    assert.equal(mock.calls.filter(c => c[0] === 'rest' && c[1] === '/sessions/design/archive' && c[2]?.method === 'POST').length, 1, flag);
     assert.equal(mock.calls.some(c => c[0] === 'rest' && c[1] === '/state'), false, flag);
     assert.equal(mock.queryClient.getQueryData([...flow.scopeKey(flow.captureScope()), 'metadata']), undefined);
     c.dispose();
@@ -1374,21 +1371,23 @@ test('source switch across native RPC cancels wrong-source readback and cache pu
     mock.reset(); controller = flow.createController(mock.ctx); const scope = flow.captureScope();
     mock.control.afterArchive = () => { mock.switchScope(); if (aba) mock.switchScope('source-a'); };
     await assert.rejects(controller.mutate(scope, 'design', { action: 'archive' }), /Source\/profile changed/);
-    assert.equal(mock.calls.filter(c => c[0] === 'rest' && c[1].endsWith('/archive')).length, 1);
+    assert.equal(mock.calls.filter(c => c[0] === 'rest' && c[1].endsWith('/archive')).length, 2);
     assert.equal(mock.calls.some(c => c[0] === 'rest' && c[1] === '/state'), false);
     assert.equal(mock.queryClient.getQueryData([...flow.scopeKey(scope), 'metadata']), undefined);
     controller.dispose();
   }
 });
 
-test('archive readback validates backend target profile instead of display alias', async () => {
+test('archive confirmation validates backend target profile instead of display alias', async () => {
   const scope = { connectionId: 'a', profile: 'alias', epoch: 1 };
-  const route = { ...scope, targetProfile: 'actual' }; const effects = []; let flag = false;
-  controller = flow.createController({ rest: async path => {
-    effects.push(path); return path === '/state' ? { version: 1, sessions: {} } : { profile: 'actual', id: 'root', archived: flag };
-  } }, mock.queryClient, { capture: () => scope, routes: async () => [route], host: { requestProfile: async (...args) => { effects.push(args); flag = args[2].archived; } } });
+  const route = { ...scope, targetProfile: 'actual' }; const effects = [];
+  controller = flow.createController({ rest: async (path, options) => {
+    effects.push([path, options?.body]);
+    if (path === '/state') return { version: 1, sessions: {} };
+    return options?.method === 'POST' ? { ok: true, profile: 'actual', session_id: 'root', archived: options.body.archived } : { profile: 'actual', id: 'root', archived: false };
+  } }, mock.queryClient, { capture: () => scope, routes: async () => [route], host: {} });
   assert.deepEqual(await controller.mutate(scope, 'root', { action: 'archive' }), { archived: true, before: false });
-  assert.deepEqual(effects[1], [route, 'session.archive', { session_id: 'root', archived: true }]);
+  assert.deepEqual(effects[1], ['/sessions/root/archive', { archived: true }]);
 });
 
 test('Unarchive restores Ready/pin; rearchive uses controls without Undo or reviving old snooze', async () => {
@@ -1740,14 +1739,14 @@ test('Rename with AutoTitler reports skipped, foreign and switched-source result
   await assert.rejects(controller.autotitlerRename(flow.captureScope(), item), /Source\/profile changed/);
 });
 
-test('Rename uses the live runtime RPC when present and verifies the title with exact lineage readback', async () => {
+test('Rename of a live session writes its stored row through the companion, never the session.title RPC', async () => {
+  // Desktop's gateway protocol refuses session.title for a session this window has not opened, live or not.
   await mount(); await click(button('Actions for Runtime classification')); assert.equal(button('Rename').disabled, false);
   await click(button('Rename')); await input($('input[aria-label="Session title"]'), 'Renamed runtime'); await click(button('Save rename'));
   assert.equal(row('root').querySelector('.sf-row-title').textContent, 'Renamed runtime');
-  const writes = mock.calls.filter(call => call[0] === 'requestProfile' && call[2] === 'session.title');
-  assert.deepEqual(writes.map(call => call[3]), [{ session_id: 'runtime-worker', title: 'Renamed runtime' }, { session_id: 'runtime-worker' }]);
-  assert.equal(writes[0][1].connectionId, 'source-a');
-  assert.equal(mock.calls.some(call => call[0] === 'rest' && call[1].endsWith('/title')), false);
+  const writes = mock.calls.filter(call => call[0] === 'rest' && call[1].endsWith('/title'));
+  assert.deepEqual(writes.map(call => [call[1], call[2]]), [['/sessions/tip/title', { method: 'POST', body: { title: 'Renamed runtime' } }]]);
+  assert.equal(mock.calls.some(call => call[2] === 'session.title'), false);
 });
 
 test('Rename without a live runtime, including archived history, writes the stored row through the companion', async () => {
@@ -1760,36 +1759,22 @@ test('Rename without a live runtime, including archived history, writes the stor
   assert.equal(mock.calls.some(call => call[2] === 'session.title'), false);
 });
 
-test('Stored rename refuses foreign, wrong-profile and switched-source confirmations', async () => {
+test('Rename refuses unverified, foreign, wrong-profile and switched-source confirmations', async () => {
   controller = flow.createController(mock.ctx);
-  const item = mock.control.rows.find(row => row.id === 'design');
-  for (const [flag, value] of [['storedRenameWrongId', 'readme'], ['storedRenameProfile', 'other-profile']]) {
-    mock.control[flag] = value;
-    await assert.rejects(controller.rename(flow.captureScope(), item, 'New title'), /did not confirm/);
-    delete mock.control[flag];
+  for (const item of [mock.control.rows.find(row => row.id === 'design'), { ...mock.control.rows.find(row => row.id === 'tip'), runtimeId: 'runtime-worker' }]) {
+    for (const [flag, value, message] of [['dropRename', true, /native_rename_verification_failed/], ['renameWrongId', 'readme', /did not confirm/], ['renameProfile', 'other-profile', /did not confirm/]]) {
+      mock.control[flag] = value;
+      await assert.rejects(controller.rename(flow.captureScope(), item, 'New title'), message);
+      delete mock.control[flag];
+    }
+    mock.control.afterRename = () => mock.switchScope();
+    await assert.rejects(controller.rename(flow.captureScope(), item, 'Other title'), /Source\/profile changed/);
+    delete mock.control.afterRename;
   }
-  mock.control.afterStoredRename = () => mock.switchScope();
-  await assert.rejects(controller.rename(flow.captureScope(), item, 'Other title'), /Source\/profile changed/);
 });
 
-test('Rename refuses dropped, pending, wrong-lineage and switched-source confirmations', async () => {
-  controller = flow.createController(mock.ctx);
-  const item = { ...mock.control.rows.find(row => row.id === 'tip'), runtimeId: 'runtime-worker' };
-  for (const [flag, value, message] of [['dropRename', true, /did not confirm/], ['renamePending', true, /pending/], ['renameWrongId', 'foreign', /did not confirm/]]) {
-    mock.control[flag] = value;
-    await assert.rejects(controller.rename(flow.captureScope(), item, 'New title'), message);
-    delete mock.control[flag];
-  }
-  mock.control.afterRename = () => mock.switchScope();
-  await assert.rejects(controller.rename(flow.captureScope(), item, 'Other title'), /Source\/profile changed/);
-});
-
-test('Rename rechecks runtime ownership before writing and collapsed bodies are inert for animation', async () => {
-  controller = flow.createController(mock.ctx);
-  const item = { ...mock.control.rows.find(row => row.id === 'tip'), runtimeId: 'stale-runtime' };
-  await assert.rejects(controller.rename(flow.captureScope(), item, 'New title'), /same live runtime/);
-  assert.equal(mock.calls.some(call => call[2] === 'session.title'), false);
-  controller.dispose(); await mount(); await click(button('Archived (1)'));
+test('Collapsed shelf bodies are inert for animation', async () => {
+  await mount(); await click(button('Archived (1)'));
   const body = shelf('Archived').querySelector('.sf-section-body');
   assert.equal(body.hasAttribute('inert'), true); assert.equal(body.getAttribute('aria-hidden'), 'true');
   assert.match($('style').textContent, /transition:flex-grow \.22s ease,min-height \.22s ease,max-height \.22s ease/);

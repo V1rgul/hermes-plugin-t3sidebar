@@ -815,7 +815,7 @@ try {
 
   await page.evaluate(() => { window.hermesT3SidebarHarness.control.dropArchiveWrite = true; });
   await design.hover(); await archive.click();
-  await page.getByRole('alert').filter({ hasText: 'did not confirm this native archive change' }).waitFor();
+  await page.getByRole('alert').filter({ hasText: 'native_archive_verification_failed' }).waitFor();
   check('dropped native write stays Ready, reports failed readback, and creates no Undo', await page.locator('section[aria-label="Ready"] [data-session-id="design"]').count() === 1 && await noUndo());
   await page.evaluate(() => { window.hermesT3SidebarHarness.control.dropArchiveWrite = false; });
   await page.getByRole('button', { name: 'Simulate runtime failure' }).click();
@@ -884,7 +884,7 @@ try {
   }));
   await page.getByRole('button', { name: 'Save rename', exact: true }).click();
   await design.locator('.sf-row-title').filter({ hasText: 'Renamed sidebar thread' }).waitFor();
-  check('live-thread Rename saves and exact native title readback renders', await page.evaluate(() => window.hermesT3SidebarHarness.calls.filter(call => call[2] === 'session.title' && call[3].session_id === 'runtime-design').length === 2));
+  check('live-thread Rename saves through the companion and the confirmed title renders', await page.evaluate(() => { const calls = window.hermesT3SidebarHarness.calls; return calls.filter(call => call[0] === 'rest' && call[1] === '/sessions/design/title' && call[2]?.method === 'POST').length === 1 && !calls.some(call => call[2] === 'session.title'); }));
   await page.mouse.move(1100, 850);
   const focusedBackground = await design.evaluate(el => getComputedStyle(el).backgroundColor);
   await page.evaluate(async () => {
@@ -1319,7 +1319,7 @@ try {
       const card = page.locator('[data-session-id="synthetic-active-001"]');
       await card.hover();
       await card.getByRole('button', { name: 'Archive session', exact: true }).click();
-      await page.getByRole('alert').filter({ hasText: 'fixture archive RPC unavailable' }).waitFor();
+      await page.getByRole('alert').filter({ hasText: 'fixture archive unavailable' }).waitFor();
       await page.evaluate(() => { window.hermesT3SidebarHarness.control.archiveError = false; });
     }
 

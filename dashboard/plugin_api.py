@@ -204,6 +204,12 @@ class SessionTitle(BaseModel):
 	title: str = Field(min_length=1, max_length=1024)
 
 
+class SessionArchive(BaseModel):
+	model_config = ConfigDict(extra="forbid", strict=True)
+
+	archived: bool
+
+
 class SessionMetadata(BaseModel):
 	state: Literal["active", "settled", "snoozed"]
 	settled_at: float | None
@@ -1359,23 +1365,39 @@ def native_drafts(profile, drafts):
 	return [{**draft, "project": card_project(draft["cwd"], projects, owners) if draft["text"] is not None and draft["cwd"] else None} for draft in drafts]
 
 
-async def native_rename(request, profile, session_id, body):
-	"""Rename stored history through core's authenticated HTTP rename, as the native sidebar does.
+async def native_sidebar_edit(request, profile, session_id, kind, **fields):
+	"""Apply a sidebar edit (title, archive) through core's authenticated HTTP ``PATCH /api/sessions/{id}``, as the native sidebar does.
 
-	The live-runtime RPC cannot reach a session without a runtime (typically archived or old
-	history). A title write is idempotent, so a fresh request fenced on the current revision
-	is safe to retry after an ambiguous failure; core still enforces owner and busy guards.
+	Desktop's gateway protocol sends ``session.title``/``session.archive`` RPCs only at a revision it learned by opening the session, so they fail for any session this window has not opened. The stored revision is the one that HTTP edit is fenced on. A value-setting edit is idempotent, so a fresh request fenced on the current revision is safe to retry after an ambiguous failure; core still enforces owner and busy guards.
 	"""
-	native_control_guard(request, profile, "native_rename_context_unavailable")
+	native_control_guard(request, profile, f"native_{kind}_context_unavailable")
 	from hermes_cli.web_models import SessionRename
 	from hermes_cli.web_routers.sessions import rename_session_endpoint
 
 	snapshot = await asyncio.to_thread(native_delete_snapshot, profile, session_id)
 	if snapshot["session_id"] != session_id or snapshot["exists"] is not True:
 		raise HTTPException(404, "session_not_found")
-	result = await rename_session_endpoint(session_id=session_id, request=request, body=SessionRename(
-		title=body.title, request_id=f"t3sidebar-rename-{uuid.uuid4().hex}", profile=profile,
+	return await rename_session_endpoint(session_id=session_id, request=request, body=SessionRename(
+		**fields, request_id=f"t3sidebar-{kind}-{uuid.uuid4().hex}", profile=profile,
 		expected_revision=snapshot["runtime_revision"], expected_generation=snapshot["runtime_generation"]))
+
+
+async def native_set_archived(request, profile, session_id, body):
+	"""Archive or unarchive stored history, verified by reading the stored flag back."""
+	# Native archiving also releases the durable keep, as Desktop's own sidebar sends it.
+	fields = {"archived": True, "pinned": False} if body.archived else {"archived": False}
+	result = await native_sidebar_edit(request, profile, session_id, "archive", **fields)
+	if not isinstance(result, dict) or result.get("ok") is not True or result.get("session_id") != session_id:
+		raise HTTPException(503, "native_archive_receipt_invalid")
+	archive = await asyncio.to_thread(native_archive, profile, session_id)
+	if archive["archived"] is not body.archived:
+		raise HTTPException(503, "native_archive_verification_failed")
+	return {"ok": True, "profile": profile, "session_id": session_id, "archived": body.archived}
+
+
+async def native_rename(request, profile, session_id, body):
+	"""Rename stored history, verified by reading the stored title back."""
+	result = await native_sidebar_edit(request, profile, session_id, "rename", title=body.title)
 	if not isinstance(result, dict) or result.get("ok") is not True or not isinstance(result.get("title"), str) or not result["title"]:
 		raise HTTPException(503, "native_rename_receipt_invalid")
 	# Core sanitizes titles (whitespace collapse), so verify the stored value against the receipt.
@@ -1478,6 +1500,17 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			raise
 		except Exception as exc:
 			raise HTTPException(503, "native_archive_state_unavailable") from exc
+
+	@api.post("/sessions/{session_id}/archive")
+	async def set_archive(session_id: SessionId, body: SessionArchive, request: Request, response: Response):
+		response.headers["Cache-Control"] = "no-store"
+		try:
+			profile = listing_profile(request)
+			return await native_set_archived(request, profile, session_id, body)
+		except HTTPException:
+			raise
+		except Exception as exc:
+			raise HTTPException(503, "native_archive_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/snapshot")
 	def get_delete_snapshot(session_id: SessionId, request: Request, response: Response):

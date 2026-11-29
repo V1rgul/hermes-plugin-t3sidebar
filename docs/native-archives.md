@@ -1,6 +1,6 @@
 # Native archives: read-only companion API
 
-The Archived shelf is native Hermes archival, not the plugin's legacy `settled` metadata. Sessions archived in another Hermes client appear without any plugin metadata. There is no metadata migration. The Python companion is read-only toward native history; user-triggered frontend actions use Hermes's native archive RPC.
+The Archived shelf is native Hermes archival, not the plugin's legacy `settled` metadata. Sessions archived in another Hermes client appear without any plugin metadata. There is no metadata migration. The Python companion writes native history only for the user's own Archive, Unarchive, Rename and Delete actions, each through core's authenticated HTTP edit.
 
 All paths below are relative to the authenticated `/api/plugins/hermes-t3sidebar` namespace. The host establishes the owning profile/home before the handler runs. An optional `profile` query is an exact assertion of that profile, not a selector; repeated values must all match. Unknown query parameters are rejected (422). Successful reads return `Cache-Control: no-store`.
 
@@ -22,7 +22,13 @@ Both `/sessions` and `/archives` card rows include an `archived` JSON boolean. R
 
 Returns `{profile, id, archived}` with `id` exactly equal to the validated requested ID. The native reader uses Hermes's public `get_session(session_id)`, an exact ID lookup. It does not resolve aliases, titles, substrings, or foreign lineage roots. A missing stored ID is 404 (`session_not_found`), never a fabricated `archived: false`. An unavailable/incompatible native store is 503. Only the optional exact-profile assertion is accepted on this endpoint.
 
-The frontend owns mutations through native `session.archive`, passing the durable stored lineage root and an explicit `archived` boolean. Installed native `tui_gateway/methods_session.py` applies this to the lineage without submitting a prompt or stopping execution. After the RPC, the frontend can verify the exact root's persisted state through the readback endpoint. The plugin exposes no native archive mutation route.
+## Archive and unarchive
+
+`POST /sessions/{session_id}/archive` with `{"archived": true|false}` and nothing else
+
+The frontend passes the durable stored lineage root. The companion requires a native actor with session control over exactly this served home (hosted admission alone is 503 `native_archive_context_unavailable`, a foreign or read-only actor 403), reads the root's stored `runtime_revision`/`runtime_generation`, and calls core's `PATCH /api/sessions/{id}` handler with a fresh request ID fenced on them: `{archived: true, pinned: false}` to archive, as Desktop's own sidebar sends it, or `{archived: false}`. Core's owner applies it to the lineage without submitting a prompt or stopping execution, and publishes it to every viewer. The companion then reads the stored flag back and returns `{ok, profile, session_id, archived}`; a missing ID is 404, an invalid receipt 503 `native_archive_receipt_invalid`, a flag that did not change 503 `native_archive_verification_failed`. A value-setting edit is idempotent, so a retry after an ambiguous failure is a fresh fenced request.
+
+Desktop's own `session.archive` RPC is not used: on the gateway protocol, Desktop sends it only at a revision it learned by opening the session, and refuses it for any other session with "Session revision unavailable; reopen the session before editing metadata".
 
 Unarchive changes only the archive flag, not Hermes's independent hidden flag. An archived-and-hidden conversation is recoverable in the archive feed, but after Unarchive it remains excluded from ordinary listings while hidden. This native visibility behavior is not an archive-readback failure; the plugin does not silently unhide Bot Mode or other hidden conversations.
 
@@ -32,4 +38,4 @@ Legacy plugin `settle`/`restore` metadata actions remain for backward compatibil
 
 `create_router` accepts independent `archives_reader(profile, offset, limit)` and `archive_reader(profile, id)` test injections. Existing ordinary `sessions_reader` injections retain their four-positional-argument contract.
 
-Run `npm run test:backend`. `tests/test_archives.py` uses real scratch native databases for compression root/tip archival, rich metadata, archive readback/restoration, archives created elsewhere, hidden recovery, cron/internal pre-pagination filtering, exact-ID false-positive rejection, profile assertions, and native byte-preservation checks. Native archive writes in these tests are fixture setup only, with `notify=False` so native archive lifecycle hooks do not load real profile plugins. No deployment or live-history writes are required.
+Run `npm run test:backend`. `tests/test_archives.py` uses real scratch native databases for compression root/tip archival, rich metadata, archive readback/restoration, archives created elsewhere, hidden recovery, cron/internal pre-pagination filtering, exact-ID false-positive rejection, profile assertions, and native byte-preservation checks. Native archive writes in these tests are fixture setup only, with `notify=False` so native archive lifecycle hooks do not load real profile plugins. No deployment or live-history writes are required. `tests/test_delete_endpoint.py` runs `POST /sessions/{id}/archive` through core's real HTTP edit on scratch stores, both offline and owned by a session authority.

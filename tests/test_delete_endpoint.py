@@ -320,6 +320,85 @@ class DeleteEndpoint(unittest.TestCase):
             self.assertEqual(response.json()["detail"], "native_rename_verification_failed")
         self.assertIsNone(self.title("target"))
 
+    def archive(self, sid="target", body=None, query=None):
+        return self.client.post(f"{PREFIX}/sessions/{sid}/archive?{query or 'profile=' + self.profile}",
+                                json={"archived": True} if body is None else body)
+
+    def stored(self, sid="target", home=None):
+        with closing(NativeStore((home or self.home) / "state.db")) as db:
+            row = db.get_session(sid)
+            assert row is not None
+            return bool(row["archived"]), bool(row["pinned"])
+
+    def test_archive_of_unopened_history_uses_native_http_and_exact_readback(self):
+        # No runtime and no Desktop revision: the stored revision fences core's own edit.
+        with closing(NativeWriter(self.home / "state.db")) as db:
+            db.set_session_pinned("target", True)
+        response = self.archive()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json(), {"ok": True, "profile": self.profile, "session_id": "target", "archived": True})
+        # Archiving releases the durable keep, as Desktop's own sidebar sends it.
+        self.assertEqual(self.stored("target"), (True, False))
+        self.assertEqual(self.stored("target-longer"), (False, False))
+        self.assertEqual(self.stored("target", self.homes["other-profile"]), (False, False))
+        # A repeat is a fresh, revision-fenced idempotent write.
+        self.assertEqual(self.archive().status_code, 200)
+        response = self.archive(body={"archived": False})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["archived"], False)
+        self.assertEqual(self.stored("target"), (False, False))
+        self.assertFalse((self.home / "plugin-data").exists())
+
+    def test_archive_refuses_missing_prefix_invalid_and_unauthorized_requests(self):
+        for sid in ("targ", "missing"):
+            self.assertEqual(self.archive(sid).status_code, 404)
+        for body in ({}, {"archived": "true"}, {"archived": 1}, {"archived": True, "pinned": False}, {"archived": True, "expected_revision": 0}):
+            with self.subTest(body=body):
+                self.assertEqual(self.archive(body=body).status_code, 422)
+        self.assertEqual(self.archive(query="profile=exact-profile&profile=other-profile").status_code, 422)
+        self.hosted = True
+        response = self.archive()
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["detail"], "native_archive_context_unavailable")
+        self.hosted = None
+        for actor in (SessionActor("fixture", str(self.homes["other-profile"]), frozenset({"session:control"}), "http"),
+                      SessionActor("fixture", str(self.home), frozenset({"session:read"}), "http")):
+            with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(None, actor)):
+                self.assertEqual(self.archive().status_code, 403)
+        self.owner_forward.assert_not_called()
+        self.assertEqual(self.stored("target"), (False, False))
+
+    def test_archive_rejects_invalid_receipt_and_mismatched_readback(self):
+        for receipt in ({"ok": False, "session_id": "target"}, {"ok": True}, {"ok": True, "session_id": "target-longer"}):
+            with self.subTest(receipt=receipt), patch("hermes_cli.web_routers.sessions.rename_session_endpoint", new=AsyncMock(return_value=receipt)):
+                response = self.archive()
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.json()["detail"], "native_archive_receipt_invalid")
+        with patch("hermes_cli.web_routers.sessions.rename_session_endpoint", new=AsyncMock(return_value={"ok": True, "session_id": "target"})):
+            response = self.archive()
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(response.json()["detail"], "native_archive_verification_failed")
+        self.assertEqual(self.stored("target"), (False, False))
+
+    def test_authority_backed_archive_of_a_session_no_client_opened_uses_native_owner(self):
+        from gateway.session_authority import LiveSession, SessionAuthority
+        with closing(NativeWriter(self.home / "state.db")) as db:
+            epoch = db.store.runtime.begin_epoch(instance_id="scratch-owner")
+            authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id=str(self.home),
+                                         instance_id="scratch-owner", persistence=db.store, epoch=epoch)
+            authority.sessions["target"] = LiveSession(None, "fixture-route")
+            self.app.state.session_authority = authority
+            with patch("hermes_cli.web_server_sessions._mutate_offline_store", side_effect=AssertionError("no second writer")):
+                archived, restored = self.archive(), self.archive(body={"archived": False})
+            self.assertEqual(archived.status_code, 200, archived.text)
+            self.assertEqual(restored.status_code, 200, restored.text)
+            row = db.get_session("target")
+            assert row is not None
+            self.assertFalse(row["archived"])
+            self.assertEqual(row["runtime_revision"], 2)
+        self.owner_forward.assert_not_called()
+
 
     def test_authority_backed_deletion_uses_native_owner_not_offline_writer(self):
         from gateway.session_authority import LiveSession, SessionAuthority

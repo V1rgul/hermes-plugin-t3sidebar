@@ -88,26 +88,9 @@ export const host = {
       control.afterMove?.();
       return { cwd: params.cwd, branch: null, git_repo_root: null };
     }
-    if (method === 'session.title') {
-      const live = control.live.find(item => item.id === params.session_id);
-      if (!live) throw new Error('fixture live runtime missing');
-      const row = control.rows.find(item => item.id === live.session_key || item._lineage_root_id === live.session_key || item._lineage_ids?.includes(live.session_key));
-      if (!row) throw new Error('fixture stored title missing');
-      if (control.renameError) throw new Error('fixture rename unavailable');
-      if (params.title !== undefined) {
-        control.afterRename?.();
-        if (!control.dropRename && !control.renamePending) row.title = params.title;
-        return { title: params.title, pending: !!control.renamePending };
-      }
-      return { title: row.title, session_key: control.renameWrongId || live.session_key };
-    }
-    if (method === 'session.archive') {
-      if (control.archiveError) throw new Error('fixture archive RPC unavailable');
-      const rows = [...control.rows, ...(control.extra || [])].filter(row => row.id === params.session_id || row._lineage_root_id === params.session_id || row._lineage_ids?.includes(params.session_id));
-      if (!rows.length) throw new Error('fixture stored session missing');
-      if (!control.dropArchiveWrite) for (const row of rows) row.archived = params.archived;
-      control.afterArchive?.();
-      return { archived: params.archived, session_key: params.session_id };
+    if (method === 'session.title' || method === 'session.archive') {
+      // Desktop's gateway protocol sends these only at a revision learned by opening the session; the plugin edits through its companion instead.
+      throw new Error('Session revision unavailable; reopen the session before editing metadata');
     }
     if (method === 'projects.tree') { if (control.projectError) throw new Error('fixture projects unavailable'); return { projects: clone(control.projects) }; }
     if (method === 'projects.list') {
@@ -235,14 +218,15 @@ export const ctx = {
     }
     if (path.endsWith('/title') && options?.method === 'POST') {
       const id = decodeURIComponent(path.slice('/sessions/'.length, -'/title'.length));
-      if (control.storedRenameError) throw new Error('fixture stored rename unavailable');
+      if (control.renameError) throw new Error('fixture rename unavailable');
       const row = [...control.rows, ...(control.extra || [])].find(item => item.id === id);
       if (!row) throw new Error('session_not_found');
-      // Core collapses whitespace; the companion reports the stored value.
+      // Core collapses whitespace; the companion reports the stored value after reading it back.
       const title = options.body.title.trim().replace(/\s+/g, ' ');
-      if (!control.dropStoredRename) row.title = title;
-      control.afterStoredRename?.();
-      return { ok: true, profile: control.storedRenameProfile || host.state.profile.get(), session_id: control.storedRenameWrongId || id, title };
+      if (!control.dropRename) row.title = title;
+      control.afterRename?.();
+      if (control.dropRename) throw new Error('503: {"detail":"native_rename_verification_failed"}');
+      return { ok: true, profile: control.renameProfile || host.state.profile.get(), session_id: control.renameWrongId || id, title };
     }
     if (path.endsWith('/delete') && options?.method === 'POST') {
       const id = decodeURIComponent(path.slice('/sessions/'.length, -'/delete'.length)), params = options.body;
@@ -289,6 +273,17 @@ export const ctx = {
       const row = [...control.rows, ...(control.extra || [])].find(row => row.id === id || row._lineage_root_id === id || row._lineage_ids?.includes(id));
       const value = { profile: host.state.profile.get(), session_id: id, exists: !!row, runtime_revision: row ? row.runtime_revision ?? 0 : 0, runtime_generation: row ? row.runtime_generation ?? 0 : null };
       return { ...value, ...control.snapshotOverride };
+    }
+    if (path.endsWith('/archive') && options?.method === 'POST') {
+      const id = decodeURIComponent(path.slice('/sessions/'.length, -'/archive'.length)), archived = options.body.archived;
+      if (control.archiveError) throw new Error('fixture archive unavailable');
+      const rows = [...control.rows, ...(control.extra || [])].filter(row => row.id === id || row._lineage_root_id === id || row._lineage_ids?.includes(id));
+      if (!rows.length) throw new Error('404: {"detail":"session_not_found"}');
+      if (!control.dropArchiveWrite) for (const row of rows) row.archived = archived;
+      control.afterArchive?.();
+      // The companion reads the stored flag back before answering.
+      if (control.dropArchiveWrite) throw new Error('503: {"detail":"native_archive_verification_failed"}');
+      return { ok: true, profile: control.archiveProfile || host.state.profile.get(), session_id: control.archiveWrongId || id, archived: control.archiveWrongFlag ? !archived : archived };
     }
     if (path.endsWith('/archive')) {
       if (control.archiveReadError) throw new Error('fixture archive readback unavailable');

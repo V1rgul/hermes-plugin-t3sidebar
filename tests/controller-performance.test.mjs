@@ -32,22 +32,18 @@ function fixture(t, action, { verify = true } = {}) {
   client.setQueryData([...prefix, 'archives'], archived);
   client.setQueryData([...prefix, 'metadata'], structuredClone(mock.control.metadata));
   const initialData = client.getQueryData([...prefix, suffix]);
-  let refreshFinished = false, refreshStarted = false, archiveReads = 0, snapshots = 0;
+  let refreshFinished = false, refreshStarted = false, snapshots = 0;
   const observer = new QueryObserver(client, { queryKey: [...prefix, suffix], initialData, staleTime: Infinity,
     queryFn: async () => { refreshStarted = true; await refresh.wait(); refreshFinished = true; return initialData; } });
   const unsubscribe = observer.subscribe(() => {});
+  // The companion's archive and title edits read the stored value back before answering.
   const rest = async (path, options) => {
     const value = await mock.ctx.rest(path, options);
-    const isVerification = path === '/state' && !native || path.endsWith('/archive') && ++archiveReads === 2 || path.endsWith('/snapshot') && ++snapshots === 2;
+    const isVerification = path === '/state' && !native || /\/(archive|title)$/.test(path) && options?.method === 'POST' || path.endsWith('/snapshot') && ++snapshots === 2;
     if (verify && isVerification) await verification.wait();
     return value;
   };
   const envHost = { ...mock.host,
-    async requestProfile(route, method, params) {
-      const value = await mock.host.requestProfile(route, method, params);
-      if (verify && method === 'session.title' && params.title === undefined) await verification.wait();
-      return value;
-    },
     async openSession(...args) {
       const result = await mock.host.openSession(...args);
       if (verify && action === 'open') await verification.wait();
@@ -110,7 +106,7 @@ for (const [action, flag] of [['pin', 'dropWrite'], ['archive', 'dropArchiveWrit
     const before = f.client.getQueryData([...f.prefix, 'sessions']);
     const operation = track(f.run()); await turn();
     assert.equal(operation.settled, true, 'refresh must not delay errors either');
-    assert.match(operation.error?.message || '', /did not confirm|still exists/);
+    assert.match(operation.error?.message || '', /did not confirm|still exists|verification_failed/);
     assert.equal(f.refreshStarted, true);
     assert.equal(f.refreshFinished, false);
     assert.deepEqual(f.client.getQueryData([...f.prefix, 'sessions']), before);

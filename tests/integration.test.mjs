@@ -37,17 +37,8 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 			removeQueries: options => pageCache.removeQueries(options), invalidateQueries: async () => {}
 		};
 		const route = { connectionId: 'fixture', profile: 'default', targetProfile: 'default' };
-		const rpcCalls = [];
-		const env = { capture: () => scope, routes: async () => [route], host: {
-			async requestProfile(target, method, params) {
-				assert.deepEqual(target, route); assert.equal(method, 'session.archive');
-				rpcCalls.push({ method, params });
-				const response = await fetch(`http://127.0.0.1:${Number(line)}/fixture/native-archive`, {
-					method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...params, profile: target.targetProfile })
-				});
-				assert.equal(response.status, 200); return response.json();
-			}
-		} };
+		// No RPC: archiving goes through the companion's native HTTP edit, which the fixture applies to its scratch history.
+		const env = { capture: () => scope, routes: async () => [route], host: {} };
 		const controller = createController({ rest }, client, env);
 		const offline = await controller.metadata(scope);
 		assert.deepEqual(offline.sessions, {});
@@ -96,7 +87,8 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 		assert.equal((await rest('/sessions/durable/archive')).archived, false);
 		assert.equal((await reopened.archives(scope)).sessions.some(row => row.id === 'durable'), false);
 		assert.equal((await reopened.list(scope)).sessions.some(row => row.id === 'durable'), true);
-		assert.deepEqual(rpcCalls.map(call => call.params.archived), [true, false]);
+		const edits = await (await fetch(`http://127.0.0.1:${Number(line)}/fixture/edits`)).json();
+		assert.deepEqual(edits, [{ session_id: 'durable', archived: true, pinned: false }, { session_id: 'durable', archived: false }]);
 		reopened.dispose();
 		const wake_at = Date.now() / 1000 + 0.25;
 		await controller.mutate(scope, 'durable', { action: 'snooze', wake_at });

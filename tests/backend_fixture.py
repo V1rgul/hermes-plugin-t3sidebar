@@ -52,13 +52,19 @@ with tempfile.TemporaryDirectory(prefix="hermes-t3sidebar-http-") as directory:
 		completion_store.record(params["session_id"], params["turn_id"])
 		return {"ok": True}
 
-	@app.post("/fixture/native-archive")
-	def native_archive(params: dict):
-		# Test-only RPC transport adapter: native lineage mutation in this scratch DB.
-		assert params["profile"] == "default" and type(params["archived"]) is bool
+	edits = []
+	async def native_sidebar_edit(request, profile, session_id, kind, **fields):
+		# Test-only stand-in for core's authenticated PATCH /api/sessions/{id}: the native lineage archive write, in this scratch DB.
+		assert profile == "default" and kind == "archive" and type(fields["archived"]) is bool
 		with closing(NativeWriter(db_path)) as writer:
-			assert writer.set_session_archived(params["session_id"], params["archived"], notify=False)
-		return {"session_key": params["session_id"], "archived": params["archived"]}
+			assert writer.set_session_archived(session_id, fields["archived"], notify=False)
+		edits.append({"session_id": session_id, **fields})
+		return {"ok": True, "session_id": session_id, "operation": "sidebar"}
+	module.native_sidebar_edit = native_sidebar_edit
+
+	@app.get("/fixture/edits")
+	def native_edits():
+		return edits
 
 	app.include_router(module.create_router(Path(directory) / "state.sqlite3", profile_reader=lambda: "default", runtime_reader=runtime_reader), prefix="/api/plugins/hermes-t3sidebar")
 	with socket.socket() as listener:

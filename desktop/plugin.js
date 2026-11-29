@@ -940,8 +940,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         if (native) {
           const route = await routeFor(scope), archived = payload.action === 'archive';
           const before = await archiveFlag(scope, route, id); // Unsupported/missing durable rows cannot be written.
-          await fenced(scope, () => env.host.requestProfile(route, 'session.archive', { session_id: id, archived }));
-          if (await archiveFlag(scope, route, id) !== archived) throw new Error('The server did not confirm this native archive change. Refresh and retry.');
+          // Native authenticated HTTP, as the native sidebar archives: Desktop's gateway protocol refuses the session.archive RPC for a session this window has not opened.
+          const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/archive`, { method: 'POST', body: { archived } }));
+          if (saved?.ok !== true || saved.profile !== (route?.targetProfile || scope.profile) || saved.session_id !== id || saved.archived !== archived) throw new Error('The server did not confirm this native archive change. Refresh and retry.');
           updateRows(scope, new Set([id]), { archived }, archived);
           let state;
           try {
@@ -991,28 +992,15 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       try {
         const route = await routeFor(scope);
         const ids = new Set(aliases(row));
-        if (!row.runtimeId) {
-          if (row._liveOnly) throw new Error('This unsaved session has no stored history to rename.');
-          // No live runtime (typically archived or older history): the session.title RPC cannot reach it,
-          // so rename the listed stored row through native authenticated HTTP, as the native sidebar does.
-          await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
-          const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(row.id)}/title`, { method: 'POST', body: { title } }));
-          if (saved?.ok !== true || saved.profile !== (route?.targetProfile || scope.profile) || saved.session_id !== row.id || typeof saved.title !== 'string' || !saved.title) {
-            throw new Error('The server did not confirm this session title. Refresh and retry.');
-          }
-          updateRows(scope, ids, { title: saved.title });
-          return saved.title;
-        }
-        const live = qualified(await fenced(scope, () => ctx.rest('/runtime')), scope, route);
-        const matches = live.sessions.filter(item => ids.has(item.session_key) && typeof item.id === 'string' && item.id !== item.session_key);
-        if (matches.length !== 1 || matches[0].id !== row.runtimeId) throw new Error('Rename requires the same live runtime. Open the thread and retry.');
+        if (row._liveOnly) throw new Error('This unsaved session has no stored history to rename.');
+        // Native authenticated HTTP, as the native sidebar renames: Desktop's gateway protocol refuses the session.title RPC for a session this window has not opened.
         await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
-        const result = await fenced(scope, () => env.host.requestProfile(route, 'session.title', { session_id: row.runtimeId, title }));
-        if (result?.pending) throw new Error('Rename is pending; it has not been confirmed saved. Refresh before retrying.');
-        const saved = await fenced(scope, () => env.host.requestProfile(route, 'session.title', { session_id: row.runtimeId }));
-        if (result?.title !== title || saved?.title !== title || !ids.has(saved?.session_key)) throw new Error('The server did not confirm this session title. Refresh and retry.');
-        updateRows(scope, ids, { title });
-        return title;
+        const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(row.id)}/title`, { method: 'POST', body: { title } }));
+        if (saved?.ok !== true || saved.profile !== (route?.targetProfile || scope.profile) || saved.session_id !== row.id || typeof saved.title !== 'string' || !saved.title) {
+          throw new Error('The server did not confirm this session title. Refresh and retry.');
+        }
+        updateRows(scope, ids, { title: saved.title });
+        return saved.title;
       } finally {
         writing = false;
         if (!disposed && sameScope(scope, env.capture())) {
@@ -2472,7 +2460,7 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
         h('input', { type: 'text', value: title, autoFocus: true, 'aria-label': 'Session title', disabled: busy, onChange: event => setTitle(event.target.value), onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); setRenaming(false); } } }),
         h(IconButton, { type: 'submit', label: 'Save rename', name: 'Check', glyph: '✓', disabled: busy || !title.trim() }))
         : h('span', { className: 'sf-menu-heading' }, sessionTitle(row)),
-      renaming ? null : h(MenuIcon, { label: 'Rename', name: 'Pencil', glyph: '✎', disabled: busy || (row._liveOnly && !row.runtimeId), reason: 'This unsaved session cannot be renamed yet.',
+      renaming ? null : h(MenuIcon, { label: 'Rename', name: 'Pencil', glyph: '✎', disabled: busy || row._liveOnly, reason: 'This unsaved session cannot be renamed yet.',
         onClick: () => { setTitle(row.title || ''); setRenaming(true); } }),
       renaming ? null : h(MenuIcon, { label: 'Rename with AutoTitler', name: 'PencilAi', glyph: '✎', disabled: busy || row._liveOnly || autotitler.data !== true,
         reason: row._liveOnly ? 'This unsaved session has no stored history to title yet.' : autotitlerReason, onClick: () => void perform(() => controller.autotitlerRename(scope, row)) })),
