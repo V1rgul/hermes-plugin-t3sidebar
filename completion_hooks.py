@@ -18,6 +18,7 @@ from threading import RLock
 import time
 
 from .completion_state import CompletionStore, validate_session_id
+from .gateway_processes import gateway_runner, owed_processes
 
 
 log = logging.getLogger(__name__)
@@ -144,8 +145,11 @@ def heartbeat_fired_at(home, aliases):
 
 
 def awaits_processes(owners):
-	"""Native predicate: a background process started by these task/session ids will still report back into the conversation."""
+	"""A background process started by these task/session ids will still report back into the conversation: in a gateway, a completion its notify watcher still owes; elsewhere the native registry predicate."""
 	try:
+		runner = gateway_runner()
+		if runner is not None:
+			return any(owner in owners for _, owner in owed_processes(runner))
 		from tools.process_registry import process_registry
 		from tools.process_registry_awaiting import awaits_notification
 

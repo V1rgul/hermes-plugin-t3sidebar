@@ -50,6 +50,7 @@ usage_limits = _load_sibling("hermes_t3sidebar_shared_modules", "shared_modules.
 banked_reset = _load_sibling("hermes_t3sidebar_banked_reset", "banked_reset.py")
 native_store = _load_sibling("hermes_t3sidebar_native_store", "native_store.py")
 session_drafts = _load_sibling("hermes_t3sidebar_session_drafts", "session_drafts.py")
+gateway_processes = _load_sibling("hermes_t3sidebar_gateway_processes", "gateway_processes.py")
 
 
 def session_db_path() -> Path:
@@ -795,34 +796,33 @@ def authority_runtime_rows(db_path, rows):
 RUNTIME_FIELDS = frozenset({"id", "session_key", "status", "current", "last_active", "started_at", "message_count", "model", "title", "source"})
 
 
-def authority_activity(authority, ref):
-	"""``(awaiting_processes, compacting)`` of one in-process authority session, ``(None, None)`` when unknown.
+def authority_activity(authority, ref, owed, db_path):
+	"""``(awaiting_processes, compacting)`` of one in-process authority session; None for what is unknown.
 
-	Read like native ``process.list``: in a worker thread, the session's agent looked up under its event lock. Call it only after the native subagent read admitted the session, which also refuses a managed worker, whose agent lives in another interpreter. Native authority rows expose neither fact, while the gateway runs these agents and their background processes in this process. The agent records every task id its processes were spawned under, so compression rotating the session id loses none; the current physical id is added, as the native standalone predicate adds the current key. Only the process registry the gateway already loaded is read: one imported here would be empty, which would read as nothing pending.
+	The session's agent is looked up like native ``process.list``: in a worker thread, under its event lock. Call it only after the native subagent read admitted the session, which also refuses a managed worker, whose agent lives in another interpreter. ``owed`` is what the gateway still owes (``gateway_processes``), or None when unknown. A process belongs to the session as native ``process.list`` decides it, by its route key and its spawning owner: the route keeps another profile's identical session id out. Owners are the task ids the live agent spawned under and the current physical id; when only an older id could match, the compression lineage of that id is added, so a process outlives both compression and the eviction of the agent that remembered its owner, while reset and branch predecessors stay out.
 	"""
-	import sys
 	from gateway.session_ancillary import locked_projection, physical_target
 
 	def owners():
-		target = physical_target(authority, ref)
+		live, target = authority.sessions[ref.session_id], physical_target(authority, ref)
 		agent = authority.agent(ref)
 		# A cached agent of another conversation must not lend its processes or activity.
 		if agent is not None and getattr(agent, "session_id", None) != target:
 			return None
-		return {*getattr(agent, "_process_owner_task_ids", ()), target} - {None, ""}, agent
+		return {live.route, target}, {*getattr(agent, "_process_owner_task_ids", ()), target} - {None, ""}, target, agent
 
 	found = locked_projection(authority, authority.sessions[ref.session_id], ref, owners)
 	if found is None:
 		return None, None
-	ids, agent = found
-	module = sys.modules.get("tools.process_registry")
-	awaiting = False
-	if module is not None:
-		from tools.process_registry_awaiting import awaits_notification
-
-		# Outside the event lock, which every streamed token takes: the predicate takes the registry's own locks.
-		awaiting = bool(awaits_notification(module.process_registry, ids))
-	return awaiting, agent is not None and runtime_compacting({}, agent)
+	keys, ids, target, agent = found
+	compacting = agent is not None and runtime_compacting({}, agent)
+	if owed is None:
+		return None, compacting
+	candidates = {owner for key, owner in owed if key in keys}
+	if candidates and not candidates & ids:
+		with native_store.NativeStore(db_path) as db:
+			ids |= set(db.compression_lineage(target))
+	return bool(candidates & ids), compacting
 
 
 async def native_runtime(request, profile):
@@ -857,6 +857,13 @@ async def native_runtime(request, profile):
 	connection = SimpleNamespace(authority=authority, actor=reader)
 	value = await active_list(connection, None, {})
 	value["sessions"] = await asyncio.to_thread(authority_runtime_rows, db_path, value["sessions"])
+	try:
+		# On the loop, which owns the gateway's watcher set.
+		owed = gateway_processes.owed_processes(authority.runner)
+	except Exception as exc:
+		# Unknown, never idle.
+		owed = None
+		log.debug("Gateway process watchers unavailable (%s)", type(exc).__name__)
 	for row in value["sessions"]:
 		# Unknown until read below; unknown never means idle.
 		row["running_subagents"] = row["awaiting_processes"] = row["compacting"] = None
@@ -869,7 +876,7 @@ async def native_runtime(request, profile):
 			projection = await read(connection, ref, {"session_id": row["id"], "profile": profile}, kind="subagents")
 			row["running_subagents"] = running_subagent_count(projection.get("subagents"))
 			# Only after the native read authorized this session for the reader and refused a stale route or a managed worker (see authority_activity).
-			row["awaiting_processes"], row["compacting"] = await asyncio.to_thread(authority_activity, authority, ref)
+			row["awaiting_processes"], row["compacting"] = await asyncio.to_thread(authority_activity, authority, ref, owed, db_path)
 		except Exception as exc:
 			# Unsupported worker projections, stale generations, missing seams or
 			# authority failures cannot turn unknown into idle or retain an old count.

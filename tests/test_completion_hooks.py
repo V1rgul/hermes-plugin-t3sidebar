@@ -452,6 +452,41 @@ class CompletionHookTests(unittest.TestCase):
 		self.end(turn="fast-result")
 		self.assertFalse(self.runs()["human"]["pending"])
 
+	def test_in_a_gateway_a_process_is_owed_until_its_watcher_admits_the_completion_turn(self):
+		# The gateway delivers completions through per-process watchers and drops the registry queue's copy only every two seconds: a fast completion turn can end with its own completion still queued.
+		from tools.process_registry import ProcessSession, process_registry
+
+		watchers, completions = set(), queue.Queue()
+		process = ProcessSession(id="proc_build", command="build", owner_task_id="task", session_key="route", started_at=1, notify_on_complete=True)
+		for patcher in (patch.object(process_registry, "_running", {"proc_build": process}), patch.object(process_registry, "_finished", {}),
+				patch.object(process_registry, "completion_queue", completions),
+				patch.object(hooks, "gateway_runner", return_value=SimpleNamespace(_live_process_watchers=watchers))):
+			patcher.start()
+			self.addCleanup(patcher.stop)
+		# Another conversation's process, still owed throughout, never holds this one.
+		process_registry._running["proc_other"] = ProcessSession(id="proc_other", command="serve", owner_task_id="other-task", session_key="other-route", started_at=1, notify_on_complete=True)
+		watchers.update({"proc_build", "proc_other"})
+		self.begin(turn="user")
+		start = self.runs()["human"]["started_at"]
+		self.end(turn="user")
+		self.assertTrue(self.runs()["human"]["pending"])
+		self.assertEqual(self.markers(), {})
+		# Exited and admitted: the watcher retired, its completion not yet dropped from the queue.
+		process.exited = True
+		process._completion_event.set()
+		completions.put({"type": "completion", "session_id": "proc_build", "owner_task_id": "task"})
+		watchers.discard("proc_build")
+		self.begin(turn="process-notice")
+		self.end(turn="process-notice")
+		self.assertFalse(self.runs()["human"]["pending"])
+		self.assertEqual(self.markers()["human"]["done_token"], "process-notice")
+		time.sleep(0.01)
+		self.begin(turn="next-user")
+		self.assertGreater(self.runs()["human"]["started_at"], start)
+		# Outside a gateway, the queued completion is the registry predicate's evidence.
+		with patch.object(hooks, "gateway_runner", return_value=None):
+			self.assertTrue(hooks.awaits_processes({"task"}))
+
 	def test_done_waits_for_work_that_reports_back(self):
 		# A notifying background process: the notice's turn, not this one, completes the work.
 		self.begin(turn="user")

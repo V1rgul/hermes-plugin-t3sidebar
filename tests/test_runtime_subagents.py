@@ -41,12 +41,17 @@ class AuthoritySubagents(unittest.TestCase):
 			event_stream=SimpleNamespace(lock=RLock()))
 		self.entry = SimpleNamespace(session_id="durable")
 		store = SimpleNamespace(_lock=RLock(), _entries={"runtime-route": self.entry})
+		# The gateway's live notify watchers (process ids), as GatewayRunner keeps them.
+		self.watchers = set()
 		self.authority = SimpleNamespace(profile_id=str(self.home), sessions={"durable": self.live},
-			persistence=self.db, runner=SimpleNamespace(session_store=store), agent=lambda ref: self.parent,
+			persistence=self.db, runner=SimpleNamespace(session_store=store, _live_process_watchers=self.watchers), agent=lambda ref: self.parent,
 			authorize=self.authorize)
 		self.authorizations = []
 		self.rows: list[dict] = [{"id": "durable", "session_key": "durable", "status": "idle", "source": "cli"}]
 		self.children = {}
+		self.processes = {}
+		self.start_patch(patch.object(process_registry, "_running", self.processes))
+		self.start_patch(patch.object(process_registry, "_finished", {}))
 		self.start_patch(patch.object(registry, "_active_subagents", self.children))
 		self.start_patch(patch.object(registry, "_active_subagents_lock", RLock()))
 		self.start_patch(patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(self.authority, self.actor)))
@@ -242,31 +247,64 @@ class AuthoritySubagents(unittest.TestCase):
 		row = self.runtime()["sessions"][0]
 		return row["awaiting_processes"], row["compacting"]
 
-	def test_awaited_background_processes_use_the_native_notification_predicate(self):
-		# Real registry predicate with synthetic tracked processes, keyed by the raw spawning task id as native close() kills by.
-		running = {}
-		self.start_patch(patch.object(process_registry, "_running", running))
+	def process(self, name, owner, *, route="runtime-route", watched=True, **fields):
+		# A notify process as the gateway tracks it: registered in the registry and, while its completion is owed, in the runner's live watcher set.
+		process = ProcessSession(id=name, command="private-" + name, owner_task_id=owner, session_key=route, started_at=1, notify_on_complete=True, **fields)
+		self.processes[name] = process
+		if watched:
+			self.watchers.add(name)
+		return process
+
+	def point_at(self, sid):
+		# The live conversation now runs as sid on the same route, its agent evicted.
+		self.rows[:] = [{"id": sid, "session_key": sid, "status": "idle", "source": "cli"}]
+		self.authority.sessions = {sid: self.live}
+		self.entry.session_id = sid
+		self.authority.agent = lambda ref: None
+		self.authority.authorize = lambda actor, ref, capability: self.assertEqual((ref.session_id, capability), (sid, "session:read"))
+
+	def test_owed_completions_follow_the_gateway_process_watchers(self):
 		self.parent._process_owner_task_ids = {"pre-compression-task"}
 		self.assertEqual(self.activity(), (False, False))
-		running["proc_server"] = ProcessSession(id="proc_server", command="serve", owner_task_id="pre-compression-task", started_at=1)
-		self.assertEqual(self.activity(), (False, False), "a background server that never reports back is not work")
-		# Owned only through a task id the agent recorded before compression rotated its session id.
-		running["proc_build"] = ProcessSession(id="proc_build", command="private-build", owner_task_id="pre-compression-task", started_at=1, notify_on_complete=True)
-		self.assertEqual(self.activity(), (True, False))
-		self.assertNotIn("private-build", str(self.runtime()))
-		running["proc_build"].exited = True
-		running["proc_build"]._completion_event.set()
+		# A completion already delivered (or never watched) is owed nothing, running or not.
+		build = self.process("proc_build", "durable", watched=False)
 		self.assertEqual(self.activity(), (False, False))
-		running["proc_other"] = ProcessSession(id="proc_other", command="build", owner_task_id="someone-else", started_at=1, notify_on_complete=True)
-		self.assertEqual(self.activity(), (False, False))
-		# An evicted agent still leaves the session's own id, which its turns spawn under.
-		running["proc_watch"] = ProcessSession(id="proc_watch", command="tail", owner_task_id="durable", started_at=1, watch_patterns=["ERROR"])
-		self.authority.agent = lambda ref: None
+		self.watchers.add("proc_build")
 		self.assertEqual(self.activity(), (True, False))
+		self.assertNotIn("private-", str(self.runtime()))
+		# Exited, its follow-up turn not admitted yet: the watcher still owes it.
+		build.exited = True
+		build._completion_event.set()
+		self.assertEqual(self.activity(), (True, False))
+		self.watchers.discard("proc_build")
+		self.assertEqual(self.activity(), (False, False))
+		# Owned through a task id the live agent recorded before compression rotated its session id.
+		self.process("proc_rotated", "pre-compression-task")
+		self.assertEqual(self.activity(), (True, False))
+		self.watchers.discard("proc_rotated")
+		# Another owner, or the same session id on another profile's route, lends nothing.
+		self.process("proc_other", "someone-else")
+		self.process("proc_foreign", "durable", route="other-profile-route")
+		self.assertEqual(self.activity(), (False, False))
+		# A watch-only process delivers a turn only on a match: the gateway arms no watcher for it.
+		self.processes["proc_tail"] = ProcessSession(id="proc_tail", command="tail", owner_task_id="durable", session_key="runtime-route", started_at=1, watch_patterns=["ERROR"])
+		self.assertEqual(self.activity(), (False, False))
 
-	def test_activity_is_unknown_without_authorization_a_matching_agent_or_a_working_predicate(self):
-		running = {"proc_build": ProcessSession(id="proc_build", command="build", owner_task_id="durable", started_at=1, notify_on_complete=True)}
-		self.start_patch(patch.object(process_registry, "_running", running))
+	def test_evicted_agent_keeps_processes_of_its_compression_lineage_but_not_of_a_reset(self):
+		from persistence.conversation.sessions import SessionLineageKind
+
+		with closing(NativeWriter(self.home / "state.db")) as db:
+			db.end_session("durable", "compression")
+			db.create_session("continued", "cli", parent_session_id="durable")
+			db.create_session("after-reset", "cli", parent_session_id="durable", lineage_kind=SessionLineageKind.RESET)
+		self.process("proc_build", "durable")
+		self.point_at("continued")
+		self.assertEqual(self.activity(), (True, False))
+		self.point_at("after-reset")
+		self.assertEqual(self.activity(), (False, False))
+
+	def test_activity_is_unknown_without_authorization_a_matching_agent_or_the_watcher_read(self):
+		self.process("proc_build", "durable")
 		self.assertEqual(self.activity(), (True, False))
 		with patch.object(ancillary, "read", AsyncMock(side_effect=AuthorityRefusal("permission_denied"))):
 			self.assertEqual(self.activity(), (None, None), "only a session the native read admitted is inspected")
@@ -279,8 +317,8 @@ class AuthoritySubagents(unittest.TestCase):
 		with patch.object(ancillary, "read", AsyncMock(return_value={"subagents": []})):
 			self.assertEqual(self.activity(), (None, None), "a cached agent of another conversation lends nothing")
 		self.parent.session_id = "durable"
-		with patch("tools.process_registry_awaiting.awaits_notification", side_effect=RuntimeError):
-			self.assertEqual(self.activity(), (None, None))
+		with patch("gateway.restart_when_idle.process_units", side_effect=RuntimeError):
+			self.assertEqual(self.activity(), (None, False))
 		self.assertEqual(self.activity(), (True, False))
 
 	def test_compacting_follows_the_native_compaction_heartbeat_on_the_live_agent(self):
