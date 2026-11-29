@@ -72,7 +72,7 @@ class SubagentDiagnostics(unittest.TestCase):
 	def test_failed_authority_projection_stays_unknown_and_names_its_class(self):
 		with self.assertLogs(backend.__name__, "DEBUG") as logs, patch.object(subagent_fixture.ancillary, "read", AsyncMock(side_effect=AuthorityRefusal(SECRET))):
 			self.assertIsNone(self.count())
-		self.assertIn("Subagent projection unavailable (AuthorityRefusal)", [record.getMessage() for record in logs.records])
+		self.assertIn("Runtime projection unavailable (AuthorityRefusal)", [record.getMessage() for record in logs.records])
 		self.assertNotIn(SECRET, "\n".join(logs.output))
 
 

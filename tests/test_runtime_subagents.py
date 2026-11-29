@@ -17,6 +17,7 @@ from persistence import AuthorityRefusal
 from persistence_assembly import open_persistence, profile_scope
 import gateway.session_ancillary as ancillary
 import tools.delegate_tool_registry as registry
+from tools.process_registry import ProcessSession, process_registry
 
 from test_backend import backend
 from native_fixture import NativeWriter, native_fixture
@@ -236,3 +237,62 @@ class AuthoritySubagents(unittest.TestCase):
 		with patch.object(ancillary, "read", wraps=ancillary.read) as read:
 			self.assertEqual(len(self.runtime()["sessions"]), 1)
 			self.assertEqual(read.call_count, 1)
+
+	def activity(self):
+		row = self.runtime()["sessions"][0]
+		return row["awaiting_processes"], row["compacting"]
+
+	def test_awaited_background_processes_use_the_native_notification_predicate(self):
+		# Real registry predicate with synthetic tracked processes, keyed by the raw spawning task id as native close() kills by.
+		running = {}
+		self.start_patch(patch.object(process_registry, "_running", running))
+		self.parent._process_owner_task_ids = {"pre-compression-task"}
+		self.assertEqual(self.activity(), (False, False))
+		running["proc_server"] = ProcessSession(id="proc_server", command="serve", owner_task_id="pre-compression-task", started_at=1)
+		self.assertEqual(self.activity(), (False, False), "a background server that never reports back is not work")
+		# Owned only through a task id the agent recorded before compression rotated its session id.
+		running["proc_build"] = ProcessSession(id="proc_build", command="private-build", owner_task_id="pre-compression-task", started_at=1, notify_on_complete=True)
+		self.assertEqual(self.activity(), (True, False))
+		self.assertNotIn("private-build", str(self.runtime()))
+		running["proc_build"].exited = True
+		running["proc_build"]._completion_event.set()
+		self.assertEqual(self.activity(), (False, False))
+		running["proc_other"] = ProcessSession(id="proc_other", command="build", owner_task_id="someone-else", started_at=1, notify_on_complete=True)
+		self.assertEqual(self.activity(), (False, False))
+		# An evicted agent still leaves the session's own id, which its turns spawn under.
+		running["proc_watch"] = ProcessSession(id="proc_watch", command="tail", owner_task_id="durable", started_at=1, watch_patterns=["ERROR"])
+		self.authority.agent = lambda ref: None
+		self.assertEqual(self.activity(), (True, False))
+
+	def test_activity_is_unknown_without_authorization_a_matching_agent_or_a_working_predicate(self):
+		running = {"proc_build": ProcessSession(id="proc_build", command="build", owner_task_id="durable", started_at=1, notify_on_complete=True)}
+		self.start_patch(patch.object(process_registry, "_running", running))
+		self.assertEqual(self.activity(), (True, False))
+		with patch.object(ancillary, "read", AsyncMock(side_effect=AuthorityRefusal("permission_denied"))):
+			self.assertEqual(self.activity(), (None, None), "only a session the native read admitted is inspected")
+		with patch("gateway.session_managed_worker.managed_policy", return_value=object()):
+			self.assertEqual(self.activity(), (None, None))
+		self.entry.session_id = "replacement-conversation"
+		self.assertEqual(self.activity(), (None, None))
+		self.entry.session_id = "durable"
+		self.parent.session_id = "another-conversation"
+		with patch.object(ancillary, "read", AsyncMock(return_value={"subagents": []})):
+			self.assertEqual(self.activity(), (None, None), "a cached agent of another conversation lends nothing")
+		self.parent.session_id = "durable"
+		with patch("tools.process_registry_awaiting.awaits_notification", side_effect=RuntimeError):
+			self.assertEqual(self.activity(), (None, None))
+		self.assertEqual(self.activity(), (True, False))
+
+	def test_compacting_follows_the_native_compaction_heartbeat_on_the_live_agent(self):
+		from agent.conversation_compression import _CompressionActivityHeartbeat
+		from agent.session_activity import ActivityProvenance
+
+		self.assertEqual(self.activity(), (False, False))
+		self.parent._touch_activity = lambda desc, provenance=None, force_persist=False: (
+			setattr(self.parent, "_last_activity_desc", desc), setattr(self.parent, "_last_activity_provenance", provenance or ActivityProvenance.UNKNOWN))
+		heartbeat = _CompressionActivityHeartbeat(self.parent, interval_seconds=3600).start()
+		try:
+			self.assertEqual(self.activity(), (False, True))
+		finally:
+			heartbeat.stop()
+		self.assertEqual(self.activity(), (False, False), "its stop stamp is not a running compaction")

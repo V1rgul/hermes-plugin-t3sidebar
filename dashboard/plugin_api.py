@@ -795,6 +795,36 @@ def authority_runtime_rows(db_path, rows):
 RUNTIME_FIELDS = frozenset({"id", "session_key", "status", "current", "last_active", "started_at", "message_count", "model", "title", "source"})
 
 
+def authority_activity(authority, ref):
+	"""``(awaiting_processes, compacting)`` of one in-process authority session, ``(None, None)`` when unknown.
+
+	Read like native ``process.list``: in a worker thread, the session's agent looked up under its event lock. Call it only after the native subagent read admitted the session, which also refuses a managed worker, whose agent lives in another interpreter. Native authority rows expose neither fact, while the gateway runs these agents and their background processes in this process. The agent records every task id its processes were spawned under, so compression rotating the session id loses none; the current physical id is added, as the native standalone predicate adds the current key. Only the process registry the gateway already loaded is read: one imported here would be empty, which would read as nothing pending.
+	"""
+	import sys
+	from gateway.session_ancillary import locked_projection, physical_target
+
+	def owners():
+		target = physical_target(authority, ref)
+		agent = authority.agent(ref)
+		# A cached agent of another conversation must not lend its processes or activity.
+		if agent is not None and getattr(agent, "session_id", None) != target:
+			return None
+		return {*getattr(agent, "_process_owner_task_ids", ()), target} - {None, ""}, agent
+
+	found = locked_projection(authority, authority.sessions[ref.session_id], ref, owners)
+	if found is None:
+		return None, None
+	ids, agent = found
+	module = sys.modules.get("tools.process_registry")
+	awaiting = False
+	if module is not None:
+		from tools.process_registry_awaiting import awaits_notification
+
+		# Outside the event lock, which every streamed token takes: the predicate takes the registry's own locks.
+		awaiting = bool(awaits_notification(module.process_registry, ids))
+	return awaiting, agent is not None and runtime_compacting({}, agent)
+
+
 async def native_runtime(request, profile):
 	# Hosted admission carries no parent actor/authority or same-process chats.
 	# Do not invent a principal or probe private loopbacks from the plugin host.
@@ -828,24 +858,23 @@ async def native_runtime(request, profile):
 	value = await active_list(connection, None, {})
 	value["sessions"] = await asyncio.to_thread(authority_runtime_rows, db_path, value["sessions"])
 	for row in value["sessions"]:
-		row["running_subagents"] = None
-		# Authority rows expose no process ownership; unknown never means idle.
-		row["awaiting_processes"] = None
-		# Nor any agent activity: compaction is unknown.
-		row["compacting"] = None
+		# Unknown until read below; unknown never means idle.
+		row["running_subagents"] = row["awaiting_processes"] = row["compacting"] = None
 		# Authority rows carry no turn start; Desktop falls back to the hook-recorded open turn.
 		row["turn_started_at"] = None
 		try:
 			from gateway.session_ancillary import read
 
-			projection = await read(connection, SessionRef(reader.profile_id, row["id"]),
-				{"session_id": row["id"], "profile": profile}, kind="subagents")
+			ref = SessionRef(reader.profile_id, row["id"])
+			projection = await read(connection, ref, {"session_id": row["id"], "profile": profile}, kind="subagents")
 			row["running_subagents"] = running_subagent_count(projection.get("subagents"))
+			# Only after the native read authorized this session for the reader and refused a stale route or a managed worker (see authority_activity).
+			row["awaiting_processes"], row["compacting"] = await asyncio.to_thread(authority_activity, authority, ref)
 		except Exception as exc:
 			# Unsupported worker projections, stale generations, missing seams or
 			# authority failures cannot turn unknown into idle or retain an old count.
 			# Cancellation (BaseException) still cancels the request.
-			log.debug("Subagent projection unavailable (%s)", type(exc).__name__)
+			log.debug("Runtime projection unavailable (%s)", type(exc).__name__)
 	return value
 
 
