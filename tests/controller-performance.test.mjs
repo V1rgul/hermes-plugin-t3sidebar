@@ -262,3 +262,92 @@ test('disposal rejects shared route waiters before any native action', async t =
   assert.equal(calls, 1);
   assert.equal(mock.calls.some(call => ['open', 'new'].includes(call[0])), false);
 });
+
+// The six GET-only reads use their route only to validate the answer's profile, so the GET does not wait for discovery.
+const ROUTED_READS = {
+  list: (c, scope) => c.list(scope),
+  archives: (c, scope) => c.archives(scope),
+  runtime: (c, scope) => c.runtime(scope),
+  expanded: (c, scope) => c.expanded(scope, 1),
+  stats: (c, scope) => c.stats(scope, { id: 'design' }),
+  projectHome: (c, scope) => c.projectHome(scope)
+};
+function readFixture(t, { routes, rest = mock.ctx.rest } = {}) {
+  mock.reset();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const controller = createController({ ...mock.ctx, rest }, client, { capture: captureScope, routes, host: mock.host });
+  t.after(() => { controller.dispose(); client.clear(); });
+  return { client, controller, scope: captureScope() };
+}
+
+test('a polled read sends its GET during route discovery and finishes after the slower of the two, not their sum', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delay = (ms, value) => new Promise(resolve => setTimeout(() => resolve(value), ms));
+  for (const [name, read] of Object.entries(ROUTED_READS)) {
+    let now = 0, resolvedAt = null, sentAt = null;
+    const f = readFixture(t, {
+      routes: async () => { const routes = await delay(100, mock.host.profileRoutes()); resolvedAt = now; return routes; },
+      rest: async (path, options) => { sentAt ??= now; await delay(100); return mock.ctx.rest(path, options); }
+    });
+    const operation = track(read(f.controller, f.scope));
+    while (!operation.settled && now < 1000) { for (let step = 0; step < 20; step++) await turn(); if (operation.settled) break; t.mock.timers.tick(10); now += 10; }
+    assert.equal(operation.error, undefined, name);
+    assert.equal(sentAt, 0, `${name} sends its GET before discovery resolves (at ${resolvedAt} ms)`);
+    assert.equal(now, 100, `${name} settles after max(discovery, GET) = 100 ms of fake time, not their sum`);
+  }
+});
+
+test('an early GET is never accepted, cached or published before its route confirms the profile', async t => {
+  for (const [name, read] of Object.entries(ROUTED_READS)) await t.test(name, async t => {
+    const discovery = gate();
+    t.after(discovery.release);
+    let answered = 0;
+    const f = readFixture(t, {
+      routes: async () => { await discovery.wait(); return [{ ...(await mock.host.profileRoutes())[0], targetProfile: 'other' }]; },
+      rest: async (path, options) => { const value = await mock.ctx.rest(path, options); answered++; return value; }
+    });
+    const before = f.client.getQueryCache().getAll().length;
+    const operation = track(read(f.controller, f.scope));
+    await discovery.started;
+    for (let step = 0; step < 20; step++) await turn();
+    assert.equal(answered, 1, 'the GET was answered while discovery is still pending');
+    assert.equal(operation.settled, false, 'nothing is returned before the route is known');
+    assert.equal(f.client.getQueryCache().getAll().filter(query => query.state.data !== undefined).length, before, 'nothing is cached before the route is known');
+    discovery.release(); await operation.done;
+    if (name === 'list') {
+      // As before, a refused companion listing falls back to the native one, through the discovered route and its target profile.
+      assert.equal(operation.error, undefined);
+      assert.equal(operation.value.capped, true);
+      const fallback = mock.calls.find(call => call[0] === 'list');
+      assert.equal(fallback[1].targetProfile, 'other'); assert.equal(fallback[2].profile, 'other');
+    } else {
+      assert.ok(operation.error, `${name} must reject an answer for another profile`);
+      assert.equal(f.client.getQueryCache().getAll().filter(query => query.state.data !== undefined).length, before, 'nothing is cached after the refusal');
+    }
+  });
+});
+
+test('a failed discovery wins over the early GET, whether it succeeded or failed, and the GET cannot escape unhandled', async t => {
+  const unhandled = [], listener = reason => unhandled.push(reason);
+  process.on('unhandledRejection', listener);
+  t.after(() => process.off('unhandledRejection', listener));
+  for (const getFails of [false, true]) for (const [name, read] of Object.entries(ROUTED_READS)) {
+    const discovery = gate();
+    t.after(discovery.release);
+    let answered = 0;
+    const f = readFixture(t, {
+      routes: async () => { await discovery.wait(); throw new Error('route discovery failed'); },
+      rest: async (path, options) => { answered++; if (getFails) throw new Error('fixture GET failed'); return mock.ctx.rest(path, options); }
+    });
+    const operation = track(read(f.controller, f.scope));
+    await discovery.started;
+    for (let step = 0; step < 20; step++) await turn();
+    assert.equal(answered, 1, name);
+    discovery.release(); await operation.done;
+    assert.match(operation.error?.message || '', /route discovery failed/, `${name} with a ${getFails ? 'failed' : 'successful'} GET`);
+    assert.equal(mock.calls.some(call => call[0] === 'list'), false, 'no fallback listing without a route');
+    assert.equal(f.client.getQueryCache().getAll().some(query => query.state.data !== undefined), false, 'nothing cached');
+  }
+  await turn(); await turn();
+  assert.deepEqual(unhandled, []);
+});

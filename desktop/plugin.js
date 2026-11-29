@@ -748,6 +748,16 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     try { return currentRoute(scope, await fenced(scope, () => pending.work)); }
     finally { if (pendingRoutes === pending) pendingRoutes = null; }
   }
+  // A GET-only read sends its request while the route inventory is still being discovered: its route only validates the answer's profile, and
+  // host.profileRoutes() waits for the slowest Desktop connection. Discovery still decides first: its failure wins whatever the request did, and
+  // the answer is handed over, as a getter that returns or throws it, only once the route is known. The request receives the discovery for a
+  // query function that must validate before React Query caches its value.
+  async function withRoute(scope, request) {
+    const discovery = routeFor(scope);
+    const answer = request(discovery).then(value => () => value, error => () => { throw error; });
+    const route = await discovery;
+    return [route, await answer];
+  }
   // The scope is always the active source and profile, which host.request and a route-less openSession reach directly, as the native Sessions list does. A click must not wait for routeFor: host.profileRoutes() enumerates every registry source and waits for the slowest (Desktop allows each 10 s), which delayed every open and project list by seconds while one source was unreachable. The epoch fence still refuses the work after a source or profile switch.
   const activeRequest = (scope, method, params) => fenced(scope, () => env.host.request(method, params));
   // Without a route, the tree comes from the active backend; an operation that already holds a route reuses it.
@@ -861,9 +871,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async list(scope) {
       const ticket = generation;
       readTicket(scope, ticket);
-      const route = await routeFor(scope);
+      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/sessions?offset=0&limit=${HISTORY_PAGE_SIZE}`)));
       try {
-        const value = qualified(await fenced(scope, () => ctx.rest(`/sessions?offset=0&limit=${HISTORY_PAGE_SIZE}`)), scope, route);
+        const value = qualified(answer(), scope, route);
         readTicket(scope, ticket); return value;
       } catch (error) {
         readTicket(scope, ticket);
@@ -875,7 +885,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async archives(scope, pages = 0) {
       const ticket = generation;
       readTicket(scope, ticket);
-      const route = await routeFor(scope), sessions = [];
+      const request = (offset, limit) => fenced(scope, () => ctx.rest(`/archives?offset=${offset}&limit=${limit}`));
+      // Only the head page goes out alongside discovery; older pages follow it as before.
+      const [route, head] = await withRoute(scope, () => request(0, ARCHIVE_FIRST_PAGE_SIZE)), sessions = [];
       let has_more = true;
       for (let page = 0; page <= pages && has_more; page++) {
         const offset = page ? ARCHIVE_FIRST_PAGE_SIZE + (page - 1) * HISTORY_PAGE_SIZE : 0;
@@ -883,7 +895,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         const pageKey = [...scopeKey(scope), 'archive-page', offset];
         const previous = page ? client.getQueryData?.(pageKey) : null;
         const read = async () => {
-          const value = qualified(await fenced(scope, () => ctx.rest(`/archives?offset=${offset}&limit=${limit}`)), scope, route);
+          const value = qualified(page ? await request(offset, limit) : head(), scope, route);
           readTicket(scope, ticket);
           if (typeof value.has_more !== 'boolean' || value.sessions.some(row => row.archived !== true)) throw new Error('Invalid native archive listing response.');
           return value;
@@ -904,18 +916,20 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       return { sessions, has_more };
     },
     async runtime(scope) {
-      const route = await routeFor(scope);
-      return qualified(await fenced(scope, () => ctx.rest('/runtime')), scope, route);
+      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest('/runtime')));
+      return qualified(answer(), scope, route);
     },
     async expanded(scope, pages) {
       const ticket = generation;
       readTicket(scope, ticket);
-      const route = await routeFor(scope), sessions = [];
+      // The query function validates against the route before React Query caches a page, so the first page can go out alongside discovery.
+      const read = (offset, route) => fenced(scope, () => client.fetchQuery({ queryKey: [...scopeKey(scope), 'page', offset], staleTime: Infinity, gcTime: HISTORY_PAGE_GC_MS,
+        queryFn: async () => { const raw = await fenced(scope, () => ctx.rest(`/sessions?offset=${offset}&limit=${HISTORY_PAGE_SIZE}`)); const value = qualified(raw, scope, await route); readTicket(scope, ticket); return value; } }));
+      const [route, first] = await withRoute(scope, discovery => pages >= 1 ? read(HISTORY_PAGE_SIZE, discovery) : Promise.resolve()), sessions = [];
       let has_more = true;
       for (let page = 1; page <= pages && has_more; page++) {
         const offset = page * HISTORY_PAGE_SIZE;
-        const value = await fenced(scope, () => client.fetchQuery({ queryKey: [...scopeKey(scope), 'page', offset], staleTime: Infinity, gcTime: HISTORY_PAGE_GC_MS,
-          queryFn: async () => { const value = qualified(await fenced(scope, () => ctx.rest(`/sessions?offset=${offset}&limit=${HISTORY_PAGE_SIZE}`)), scope, route); readTicket(scope, ticket); return value; } }));
+        const value = page === 1 ? first() : await read(offset, route);
         readTicket(scope, ticket);
         sessions.push(...value.sessions); has_more = value.has_more;
       }
@@ -1132,8 +1146,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     // The session menu's figures, read only while the menu is open; the response carries the displayed figures and nothing else.
     async stats(scope, row) {
       check(scope);
-      const route = await routeFor(scope), id = durableId(row);
-      const value = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/stats`));
+      const id = durableId(row);
+      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/stats`)));
+      const value = answer();
       if (value?.profile !== (route?.targetProfile || scope.profile) || value?.id !== id) throw new Error('The server did not confirm this session\'s statistics.');
       const count = item => Number.isInteger(item) && item >= 0 ? item : null;
       return { tokens: { main: count(value.tokens?.main), subagents: count(value.tokens?.subagents), hermes: count(value.tokens?.hermes) },
@@ -1377,8 +1392,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     },
 
     async projectHome(scope) {
-      const route = await routeFor(scope);
-      const value = await fenced(scope, () => ctx.rest('/environment'));
+      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest('/environment')));
+      const value = answer();
       if (value?.profile !== (route?.targetProfile || scope.profile) || typeof value.home !== 'string' || !value.home) throw new Error('Current-profile backend home path unavailable.');
       return value.home;
     },

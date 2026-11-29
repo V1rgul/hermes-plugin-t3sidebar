@@ -1072,7 +1072,8 @@ test('async route discovery fences list/new across switches and ABA', async () =
       const pending = method === 'list' ? c.list(original) : c.newChat(original);
       current = aba ? { ...original, epoch: 3 } : { ...original, connectionId: 'b', epoch: 2 };
       finish([{ connectionId: 'a', profile: 'default' }]);
-      await assert.rejects(pending, /Source\/profile changed/); assert.deepEqual(effects, []); c.dispose();
+      // list sends its GET alongside discovery, before the switch; its answer is discarded and no fallback listing or chat follows.
+      await assert.rejects(pending, /Source\/profile changed/); assert.deepEqual(effects, method === 'list' ? ['rest'] : []); c.dispose();
     }
   }
 });
