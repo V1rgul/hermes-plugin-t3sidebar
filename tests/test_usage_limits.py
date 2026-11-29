@@ -1250,8 +1250,13 @@ class XaiLimitsTests(NoNetworkTestCase):
 		# Another period is keyed by its duration, read from the billing period when the current one is missing.
 		monthly = {"config": {"creditUsagePercent": 50, "billingPeriodStart": "2026-11-01T00:00:00+00:00", "billingPeriodEnd": "2026-12-01T00:00:00+00:00"}}
 		self.assertEqual(limits.xai_snapshot(monthly, NOW)["windows"], [window("w2592000", 50.0, dt_epoch("2026-12-01T00:00:00+00:00"), "Usage pool", 2592000)])
-		# No usage value is no window, never a 0 % one; a body that is not a credits body is no snapshot.
-		self.assertEqual(limits.xai_snapshot({"config": {"currentPeriod": XAI_BODY["config"]["currentPeriod"]}}, NOW)["windows"], [])
+		# Until the period's first use xAI's protobuf JSON drops creditUsagePercent and productUsage (live shape, wrapped zeros kept): the pool is 0 % used and still resets at the period's end.
+		unused = {"config": {key: value for key, value in XAI_BODY["config"].items() if key not in ("creditUsagePercent", "productUsage")}}
+		self.assertEqual(limits.xai_snapshot(unused, NOW)["windows"], [window("weekly", 0.0, dt_epoch("2026-11-21T07:12:58.017604+00:00"), "Weekly pool", 604800)])
+		# An omitted value without a period to date it, or a value that is not a number, gives no window; a body that is not a credits body is no snapshot.
+		self.assertEqual(limits.xai_snapshot({"config": {"onDemandUsed": {"val": 0}}}, NOW)["windows"], [])
+		for used in ("3", None):
+			self.assertEqual(limits.xai_snapshot({"config": {**XAI_BODY["config"], "creditUsagePercent": used}}, NOW)["windows"], [])
 		for body in (None, [], {"config": "broken"}, {"monthlyLimit": 0}):
 			self.assertIsNone(limits.xai_snapshot(body, NOW))
 

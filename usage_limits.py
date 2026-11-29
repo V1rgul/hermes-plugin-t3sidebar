@@ -570,7 +570,8 @@ def xai_snapshot(payload, fetched_at):
 	if end is None:
 		start, end = _iso_epoch(config.get("billingPeriodStart")), _iso_epoch(config.get("billingPeriodEnd"))
 	seconds = 604800 if weekly else (_positive_int(round(end - start)) if start is not None and end is not None else None)
-	used = _finite(config.get("creditUsagePercent"))
+	# The body is protobuf JSON, which drops a scalar at its default: until the period's first use, creditUsagePercent is absent (like an empty productUsage) while the message-wrapped zeros remain. A period without it is therefore 0 % used; a value of another type stays unreadable.
+	used = _finite(config.get("creditUsagePercent", 0.0 if end is not None else None))
 	windows = []
 	if used is not None:
 		label = "Weekly pool" if weekly else "Usage pool"
