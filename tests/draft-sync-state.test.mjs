@@ -220,6 +220,29 @@ test('reopening a draft deletes only the version it copied: a newer one received
 	assert.deepEqual(server, { gone: 'Edited elsewhere', 'fixture-created': 'Reopen me' });
 });
 
+test('a folder draft reopens without waiting for route discovery, while a Home draft still discovers its route', async () => {
+	let calls = 0, release;
+	const inventory = new Promise(resolve => { release = resolve; });
+	const routes = () => { calls++; return inventory.then(() => mock.host.profileRoutes()); };
+	const settle = async work => { const status = { settled: false }; work.then(() => { status.settled = true; }, error => { status.error = error; status.settled = true; }); for (let step = 0; step < 50 && !status.settled; step++) await new Promise(setImmediate); return status; };
+	store({ cursor: 3, known: { gone: { text: 'Reopen me', cwd: '/robot', project: null, edited_at: 100, seen: null },
+		home: { text: 'Home text', cwd: null, project: null, edited_at: 100, seen: null } }, pending: {} });
+	const controller = createController(mock.ctx, mock.queryClient, { capture: captureScope, routes, host: mock.host }), scope = captureScope();
+	controllers.push(controller);
+	const folder = await settle(controller.openDraft(scope, { id: 'gone', _draftOnly: true, _liveOnly: true, cwd: '/robot' }));
+	assert.equal(folder.settled, true, 'a folder draft must not wait for the route inventory');
+	assert.equal(folder.error, undefined);
+	assert.equal(calls, 0);
+	assert.equal(mock.control.mountedDrafts['fixture-created'], 'Reopen me');
+	const homeWork = controller.openDraft(scope, { id: 'home', _draftOnly: true, _liveOnly: true, cwd: null });
+	assert.equal((await settle(homeWork)).settled, false, 'a Home draft opens its chat through the discovered route');
+	assert.equal(calls, 1);
+	release();
+	await homeWork;
+	assert.equal(mock.control.mountedDrafts.new, 'Home text');
+	assert.deepEqual(mock.calls.find(call => call[0] === 'new'), ['new', (await mock.host.profileRoutes())[0]]);
+});
+
 test('deleting a session forgets its local draft: no draft card returns and its pending edit is never sent', async () => {
 	store({ cursor: 3, known: { readme: { text: 'synced', cwd: '/projects/docs', project: null, edited_at: 100, seen: null } },
 		pending: { readme: change('unsent edit', Date.now() / 1000), design: change('kept', Date.now() / 1000) } });

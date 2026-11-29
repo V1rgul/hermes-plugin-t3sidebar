@@ -206,6 +206,21 @@ test('opening a session and reading projects never wait for route discovery', as
   assert.deepEqual(mock.calls.find(call => call[2] === 'projects.tree').slice(0, 2), ['request', null]);
 });
 
+test('pin and snooze never wait for route discovery', async t => {
+  // Their POST and /state readback go to the active backend; the scope fence, not a route, refuses a switch.
+  let calls = 0;
+  const f = routedFixture(t, () => { calls++; return new Promise(() => {}); });
+  for (const payload of [{ action: 'pin' }, { action: 'snooze', wake_at: Math.floor(Date.now() / 1000) + 3600 }]) {
+    const operation = track(f.controller.mutate(f.scope, 'design', payload));
+    for (let step = 0; step < 50 && !operation.settled; step++) await turn();
+    assert.equal(operation.settled, true, `${payload.action} must not wait for the route inventory`);
+    assert.equal(operation.error, undefined);
+  }
+  assert.equal(calls, 0);
+  const saved = f.client.getQueryData([...scopeKey(f.scope), 'metadata']).sessions.design;
+  assert.equal(saved.pinned, true); assert.equal(saved.state, 'snoozed');
+});
+
 test('failed route discovery is shared and removed so a subsequent action can retry', async t => {
   const discovery = gate(); let calls = 0;
   t.after(discovery.release);

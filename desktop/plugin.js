@@ -959,7 +959,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           check(scope); client.setQueryData(key, state);
           return { archived, before };
         }
-        if (['pin', 'snooze'].includes(payload.action)) await routeFor(scope);
         try { await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}`, { method: 'POST', body: payload })); }
         catch (error) {
           // The companion refuses pinning or snoozing an archived session itself (HTTP 409 native_session_archived); the transport reports it as "409: <body>".
@@ -1102,11 +1101,16 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       // The version copied is its text in its folder, where it reopens: a change to either during the handoff is newer content, and stays.
       const source = () => JSON.stringify([state.pending.has(id) ? state.pending.get(id).text : state.known.get(id)?.text, state.pending.get(id)?.cwd ?? state.known.get(id)?.cwd ?? null]);
       const copied = source();
-      const route = await routeFor(scope); check(scope);
       let created = null;
-      if (cwd) created = await this.newChat(scope, { id: cwd, path: cwd }, `hermes-t3sidebar:draft:${id}:${draftHash(text)}`);
-      // A Home draft: the public SDK opens a fresh chat without a session id, so the text moves into it and leaves the server.
-      else await fenced(scope, () => env.host.newChat(route));
+      // Only the Home branch hands Desktop a route; a folder draft creates its session on the active backend, as a project's new chat does.
+      if (cwd) {
+        check(scope);
+        created = await this.newChat(scope, { id: cwd, path: cwd }, `hermes-t3sidebar:draft:${id}:${draftHash(text)}`);
+      } else {
+        const route = await routeFor(scope); check(scope);
+        // A Home draft: the public SDK opens a fresh chat without a session id, so the text moves into it and leaves the server.
+        await fenced(scope, () => env.host.newChat(route));
+      }
       const address = created ? created.stored_session_id : 'new';
       let written = false;
       for (let attempt = 0; attempt < 20 && !(written = await writeComposer(scope, address, text)); attempt++) await new Promise(resolve => setTimeout(resolve, 100));
