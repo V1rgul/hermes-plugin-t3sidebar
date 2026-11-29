@@ -530,13 +530,12 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
     if ((tokens.length || project !== '*') && !matchesFilters({ ...row, newSession }, tokens, project)) continue;
     // Runtime last_active is also a resume/reattach clock, not conversation progress.
     const activity = seconds(row.last_active || row.updated_at || row.started_at || row.created_at);
-    const runtimes = matches.filter(item => typeof item.id === 'string' && item.id && item.id !== item.session_key);
     // The Working badge follows the last snapshot even after a failed poll (status is then unknown, for action safety):
     // a solid ring when the conversation's own turn runs, dashed when only subagents or a background command keep it busy,
     // and the running subagent count. Primitive fields keep card memoization exact.
     const working = observed === 'working';
     result[section].push({ ...row, key: durableId(row), meta, completion: metadata.completions?.[durableId(row)] || null, runStartedAt: workingSince(observed, matches, metadata.runs?.[durableId(row)]), section, status, woke, newSession, drafted,
-      runtimeId: runtimes.length === 1 ? runtimes[0].id : null, activity,
+      activity,
       working, workingMain: working && matches.some(ownTurn), workingSubagents: working ? displayedSubagents(matches) : null,
       workingCompacting: working && matches.some(i => i.compacting === true) });
   }
