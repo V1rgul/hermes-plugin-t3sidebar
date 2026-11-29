@@ -351,3 +351,60 @@ test('a failed discovery wins over the early GET, whether it succeeded or failed
   await turn(); await turn();
   assert.deepEqual(unhandled, []);
 });
+
+// A delete reports every compression segment and delegated child it removed; each must be verified absent before the action succeeds.
+function deleteFixture(t, { stillThere = null, failing = null } = {}) {
+  const f = fixture(t, 'delete', { verify: false });
+  const children = Array.from({ length: 19 }, (_, index) => `child-${index}`);
+  const counts = { posts: 0, snapshots: 0, inFlight: 0, maxInFlight: 0, posted: false };
+  let lingering = stillThere;
+  f.controller.dispose();
+  const rest = async (path, options) => {
+    if (path.endsWith('/delete') && options?.method === 'POST') {
+      counts.posts++; counts.posted = true; counts.snapshots = 0;
+      const value = await mock.ctx.rest(path, options);
+      return { ...value, deleted_ids: [...value.deleted_ids, ...children] };
+    }
+    if (!path.endsWith('/snapshot') || !counts.posted) return mock.ctx.rest(path, options);
+    counts.snapshots++; counts.inFlight++; counts.maxInFlight = Math.max(counts.maxInFlight, counts.inFlight);
+    try {
+      if (path === `/sessions/${failing}/snapshot`) throw new Error('fixture snapshot read failed');
+      for (let step = 0; step < 3; step++) await turn();
+      const value = await mock.ctx.rest(path, options);
+      return path === `/sessions/${lingering}/snapshot` ? { ...value, exists: true, runtime_revision: 0, runtime_generation: 0 } : value;
+    } finally { counts.inFlight--; }
+  };
+  const controller = createController({ ...mock.ctx, rest }, f.client, { capture: captureScope, routes: mock.host.profileRoutes, host: mock.host });
+  t.after(() => controller.dispose());
+  return { ...f, controller, counts, children, settle() { lingering = null; } };
+}
+
+test('delete verifies its deleted ids concurrently, at most eight at a time', async t => {
+  const f = deleteFixture(t);
+  await f.controller.delete(f.scope, f.row);
+  assert.equal(f.counts.snapshots, 20, 'every deleted id is read back once');
+  assert.ok(f.counts.maxInFlight > 1, `snapshots overlap (max ${f.counts.maxInFlight} in flight)`);
+  assert.ok(f.counts.maxInFlight <= 8, `at most eight snapshots in flight (max ${f.counts.maxInFlight})`);
+  assert.equal(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), false);
+});
+
+test('one deleted id still present in the middle of a chunk fails the delete and keeps the exact retry identity', async t => {
+  const f = deleteFixture(t, { stillThere: 'child-10' });
+  await assert.rejects(f.controller.delete(f.scope, f.row), /stored history still exists/);
+  assert.ok(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), 'nothing published as deleted');
+  f.settle();
+  await f.controller.delete(f.scope, f.row);
+  const writes = mock.calls.filter(call => call[0] === 'rest' && call[1].endsWith('/delete'));
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1][2].body, writes[0][2].body, 'the retry repeats the same request identity');
+  assert.equal(f.counts.snapshots, 20);
+  assert.equal(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), false);
+});
+
+test('when verification finds two problems, the first deleted id in order decides the error, as when they were read one by one', async t => {
+  // child-5's read fails at once, before the slower answer that child-3 still exists.
+  const f = deleteFixture(t, { stillThere: 'child-3', failing: 'child-5' });
+  await assert.rejects(f.controller.delete(f.scope, f.row), /stored history still exists/);
+  const g = deleteFixture(t, { stillThere: 'child-5', failing: 'child-3' });
+  await assert.rejects(g.controller.delete(g.scope, g.row), /fixture snapshot read failed/);
+});

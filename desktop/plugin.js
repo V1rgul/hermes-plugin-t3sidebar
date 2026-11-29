@@ -25,6 +25,8 @@ const draftFits = text => text.length <= DRAFT_TEXT_LIMIT || [...text].length <=
 export const draftSyncKey = scope => ['hermes-t3sidebar-draft-sync', scope.connectionId, scope.profile, scope.epoch];
 const ARCHIVE_TAIL_STALE_MS = 30000;
 const HISTORY_PAGE_GC_MS = 300000;
+// Snapshot reads a delete sends at once to verify the sessions it removed (compression segments and delegated children).
+const DELETE_VERIFY_CHUNK = 8;
 const tokenFormatter = Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 0 });
 const millionTokenFormatter = Intl.NumberFormat('en', { useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const shortDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'short' });
@@ -1214,8 +1216,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
             !result.deleted_ids.every(item => typeof item === 'string' && item.length > 0) || new Set(result.deleted_ids).size !== result.deleted_ids.length) {
             throw new Error('The server did not confirm this exact session deletion.');
           }
-          for (const deletedId of result.deleted_ids) {
-            if ((await deleteSnapshot(scope, route, deletedId)).exists) throw new Error('Deletion was acknowledged, but stored history still exists. Retry to verify.');
+          // Read back in bounded chunks while polls are held off. Every read of a chunk settles, then the ids are judged in order, so the
+          // first failing id decides the error exactly as when they were read one by one.
+          for (let start = 0; start < result.deleted_ids.length; start += DELETE_VERIFY_CHUNK) {
+            const chunk = result.deleted_ids.slice(start, start + DELETE_VERIFY_CHUNK);
+            for (const snapshot of await Promise.allSettled(chunk.map(deletedId => deleteSnapshot(scope, route, deletedId)))) {
+              if (snapshot.status === 'rejected') throw snapshot.reason;
+              if (snapshot.value.exists) throw new Error('Deletion was acknowledged, but stored history still exists. Retry to verify.');
+            }
           }
           deletedIds = result.deleted_ids;
         }
