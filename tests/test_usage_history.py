@@ -569,6 +569,41 @@ class UsageHistoryTests(unittest.TestCase):
 			self.assertIsInstance(entry["model"], str)
 		self.assertIsNone(payload["by_provider"][0]["model"])
 
+	def messages_marker(self):
+		with closing(sqlite3.connect(self.db.path)) as conn:
+			marker = history._change_marker(conn, {"messages"})
+			return marker[1], conn.execute("SELECT MAX(id), COUNT(*) FROM messages").fetchone()
+
+	def test_the_messages_marker_reads_the_newest_id_and_the_row_count_through_every_change(self):
+		# The plain aggregate is the definition; the marker must match it as the table empties, grows and loses rows below and at its newest id.
+		self.assertEqual(self.messages_marker(), ((None, 0), (None, 0)))
+		self.db.session("s1")
+		for index in range(5):
+			self.db.message("s1", "user", self.now - 100 + index)
+		self.assertEqual(self.messages_marker(), ((5, 5), (5, 5)))
+		self.db.run("DELETE FROM messages WHERE id = 2")
+		self.assertEqual(self.messages_marker(), ((5, 4), (5, 4)))
+		self.db.run("DELETE FROM messages WHERE id = 5")
+		self.assertEqual(self.messages_marker(), ((4, 3), (4, 3)))
+		self.db.run("DELETE FROM messages")
+		self.assertEqual(self.messages_marker(), ((None, 0), (None, 0)))
+
+	def test_the_messages_marker_does_not_visit_every_message(self):
+		self.db.session("s1")
+		with closing(sqlite3.connect(self.db.path)) as conn, conn:
+			conn.executemany("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s1', 'user', '', ?)", [(self.now - index,) for index in range(5000)])
+		with closing(sqlite3.connect(self.db.path)) as conn:
+			steps = [0]
+
+			def step():
+				steps[0] += 1
+				return 0
+			conn.set_progress_handler(step, 1)
+			marker = history._change_marker(conn, {"messages"})
+		self.assertEqual(marker[1], (5000, 5000))
+		# A seek and a b-tree count take a few dozen VM steps whatever the size; a combined aggregate takes several per row.
+		self.assertLess(steps[0], 200)
+
 
 @unittest.skipUnless(importlib.util.find_spec("agent") is not None, "Hermes agent package not importable")
 class HermesPricingTests(unittest.TestCase):
