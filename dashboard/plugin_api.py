@@ -831,6 +831,10 @@ def authority_activity(authority, ref, owed, db_path):
 	return bool(candidates & ids), compacting
 
 
+# Live sessions /runtime reads at once; each read takes the session's event lock and a worker thread.
+RUNTIME_ROW_CONCURRENCY = 4
+
+
 async def native_runtime(request, profile):
 	# Hosted admission carries no parent actor/authority or same-process chats.
 	# Do not invent a principal or probe private loopbacks from the plugin host.
@@ -870,24 +874,36 @@ async def native_runtime(request, profile):
 		# Unknown, never idle.
 		owed = None
 		log.debug("Gateway process watchers unavailable (%s)", type(exc).__name__)
-	for row in value["sessions"]:
+	gate = asyncio.Semaphore(RUNTIME_ROW_CONCURRENCY)
+
+	async def project(row):
 		# Unknown until read below; unknown never means idle.
 		row["running_subagents"] = row["awaiting_processes"] = row["compacting"] = None
 		# Authority rows carry no turn start; Desktop falls back to the hook-recorded open turn.
 		row["turn_started_at"] = None
-		try:
-			from gateway.session_ancillary import read
+		async with gate:
+			try:
+				from gateway.session_ancillary import read
 
-			ref = SessionRef(reader.profile_id, row["id"])
-			projection = await read(connection, ref, {"session_id": row["id"], "profile": profile}, kind="subagents")
-			row["running_subagents"] = running_subagent_count(projection.get("subagents"))
-			# Only after the native read authorized this session for the reader and refused a stale route or a managed worker (see authority_activity).
-			row["awaiting_processes"], row["compacting"] = await asyncio.to_thread(authority_activity, authority, ref, owed, db_path)
-		except Exception as exc:
-			# Unsupported worker projections, stale generations, missing seams or
-			# authority failures cannot turn unknown into idle or retain an old count.
-			# Cancellation (BaseException) still cancels the request.
-			log.debug("Runtime projection unavailable (%s)", type(exc).__name__)
+				ref = SessionRef(reader.profile_id, row["id"])
+				projection = await read(connection, ref, {"session_id": row["id"], "profile": profile}, kind="subagents")
+				row["running_subagents"] = running_subagent_count(projection.get("subagents"))
+				# Only after the native read authorized this session for the reader and refused a stale route or a managed worker (see authority_activity).
+				row["awaiting_processes"], row["compacting"] = await asyncio.to_thread(authority_activity, authority, ref, owed, db_path)
+			except Exception as exc:
+				# Unsupported worker projections, stale generations, missing seams or
+				# authority failures cannot turn unknown into idle or retain an old count.
+				# Cancellation (BaseException) still cancels the request.
+				log.debug("Runtime projection unavailable (%s)", type(exc).__name__)
+
+	tasks = [asyncio.ensure_future(project(row)) for row in value["sessions"]]
+	try:
+		await asyncio.gather(*tasks)
+	except BaseException:
+		# A row's cancellation fails the whole request; gather leaves the other rows running, so stop them too.
+		for task in tasks:
+			task.cancel()
+		raise
 	return value
 
 
