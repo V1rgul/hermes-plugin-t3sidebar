@@ -423,6 +423,11 @@ function matchesFilters(row, tokens, project, index) {
   return tokens.every(token => text.includes(token));
 }
 export function mergeRows(rich, extra = [], live = [], extraRich = false, archives = []) {
+  return overlayLive(mergeStored(rich, extra, extraRich, archives), live);
+}
+// The stored half of the merge: ordered history rows and every alias they cover. Runtime polls change far more often than history, so the
+// sidebar keeps this result while overlayLive applies each new runtime snapshot to it.
+export function mergeStored(rich, extra = [], extraRich = false, archives = []) {
   const rows = new Map(), aliasIndex = new Map(), order = new Map();
   let sequence = 0;
   // Archive feed wins over stale active pages, and remains rich/project-filterable.
@@ -453,16 +458,21 @@ export function mergeRows(rich, extra = [], live = [], extraRich = false, archiv
       aliasIndex.get(alias).add(key);
     }
   }
-  const known = new Set([...rows.values()].flatMap(aliases)), byStoredId = new Map();
+  const stored = [...rows.values()];
+  return { rows: stored, known: new Set(stored.flatMap(aliases)) };
+}
+// The live half: runtimes lend stored rows what they lack and add live-only rows, without changing the stored result they read. A stored
+// row's key is one of its own aliases, so a live-only row never replaces one and always comes after them.
+export function overlayLive({ rows, known }, live = []) {
+  const byStoredId = new Map(), liveOnly = [], added = new Set();
   for (const item of live) {
     if (!visibleSource(item) || !item.session_key) continue;
     // Ambiguous runtimes cannot lend one another workspace/provider metadata.
     byStoredId.set(item.session_key, byStoredId.has(item.session_key) ? null : item);
-    if (known.has(item.session_key)) continue;
-    const row = { ...item, id: item.session_key, _limited: !knownWorkspace(item), _liveOnly: true };
-    rows.set(row.id, row); known.add(row.id);
+    if (known.has(item.session_key) || added.has(item.session_key)) continue;
+    liveOnly.push({ ...item, id: item.session_key, _limited: !knownWorkspace(item), _liveOnly: true }); added.add(item.session_key);
   }
-  return [...rows.values()].map(row => {
+  return (liveOnly.length ? [...rows, ...liveOnly] : rows).map(row => {
     const runtime = byStoredId.get(row.resolved_id || row.id);
     if (!runtime) return row;
     // Unknown runtime evidence must not erase stored facts. Workspace is one
@@ -3139,7 +3149,9 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const archivedRows = archives.data?.sessions || EMPTY_ROWS;
   const serverDrafts = drafts.data || EMPTY_ROWS;
   // Draft-view changes (every focused composer check) reuse the merged history; only its own inputs merge it again.
-  const merged = useMemo(() => mergeRows(rich, extra, live, true, archivedRows), [rich, extra, live, archivedRows]);
+  // A runtime poll overlays the stored merge, which only history, older pages and archives rebuild.
+  const stored = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
+  const merged = useMemo(() => overlayLive(stored, live), [stored, live]);
   const rows = useMemo(() => withDraftRows(merged, serverDrafts), [merged, serverDrafts]);
   const draftIds = useMemo(() => new Set(serverDrafts.map(draft => draft.session_id)), [serverDrafts]);
   const runtimeKnown = !!runtime.data, runtimeStale = runtimeKnown && runtime.isError;

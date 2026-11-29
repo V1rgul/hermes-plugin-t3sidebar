@@ -54,6 +54,29 @@ test('a draft-view change does not merge history, runtimes and archives again', 
 	assert.equal(reads, 0, 'the draft change reuses the merged history');
 });
 
+test('a runtime-only change overlays the merged stored history without merging it again', async () => {
+	await mount();
+	let reads = 0;
+	// As above: the getter counts every pass of the stored merge over this row.
+	class CountedRow { constructor(fields) { Object.assign(this, fields); } get source() { reads++; return 'desktop'; } }
+	const scope = captureScope();
+	await act(async () => mock.queryClient.setQueryData([...scopeKey(scope), 'sessions'], previous => ({ ...previous,
+		sessions: [...previous.sessions, new CountedRow({ id: 'counted', title: 'Counted history', cwd: '/projects/docs', message_count: 2, last_active: Date.now() / 1000 - 60 })] })));
+	await tick();
+	assert.equal(row('counted').closest('section').getAttribute('aria-label'), 'Ready');
+	assert.ok(reads > 0, 'the stored merge visits the row when history changes');
+	reads = 0;
+	// Working to Waiting and back, as runtime polls report it: only the live overlay changes.
+	for (const status of ['working', 'waiting']) {
+		await act(async () => mock.queryClient.setQueryData([...scopeKey(scope), 'runtime'], previous => ({ ...previous,
+			sessions: [...previous.sessions.filter(item => item.session_key !== 'counted'), { id: 'runtime-counted', session_key: 'counted', status, last_active: Date.now() / 1000 }] })));
+		await tick();
+		assert.equal(row('counted').closest('section').getAttribute('aria-label'), status === 'working' ? 'Working' : 'Ready', `the card follows its ${status} runtime`);
+		if (status === 'waiting') assert.match(row('counted').textContent, /Input/, 'the waiting badge');
+	}
+	assert.equal(reads, 0, 'a runtime-only change visits no stored row in the stored merge');
+});
+
 test('search keystrokes do not render the empty-session draft observers again', async () => {
 	mock.control.rows.push({ id: 'fresh', source: 'desktop', message_count: 0, cwd: '/projects/docs', project: { id: 'synthetic:/projects/docs', name: 'docs', cwd: '/projects/docs', is_home: false }, last_active: Date.now() / 1000 - 30 });
 	// A server draft keeps the empty session listed without asking its observer; the search below hides its card.
