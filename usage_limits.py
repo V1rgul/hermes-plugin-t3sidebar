@@ -1547,6 +1547,59 @@ class _Admission:
 		self.flight = None
 
 
+class _Flight:
+	"""One admitted collection. Its outcome is stored before anyone waiting on it wakes, so the request that started it reads the result rather than an end without one."""
+
+	def __init__(self):
+		self._lock = threading.Lock()
+		self._done = threading.Event()
+		self._waiters = []
+		self.outcome = None
+
+	def is_set(self):
+		return self._done.is_set()
+
+	def wait(self, timeout=None):
+		return self._done.wait(timeout)
+
+	def set(self, outcome=None):
+		with self._lock:
+			if self._done.is_set():
+				return
+			self.outcome = outcome
+			self._done.set()
+			waiters, self._waiters = self._waiters, []
+		for loop, future in waiters:
+			try:
+				loop.call_soon_threadsafe(_wake, future)
+			except RuntimeError:
+				# That waiter's loop has closed; nobody is left to wake.
+				pass
+
+	async def wait_async(self):
+		"""Wait on the caller's event loop, woken by the thread that ends the collection; cancelling the wait leaves the collection alone."""
+		import asyncio
+
+		loop = asyncio.get_running_loop()
+		# Registered under the same lock as the end, so a waiter that arrives as it ends is either already done or still woken.
+		with self._lock:
+			if self._done.is_set():
+				return
+			future = loop.create_future()
+			self._waiters.append((loop, future))
+		try:
+			await future
+		finally:
+			with self._lock:
+				if (loop, future) in self._waiters:
+					self._waiters.remove((loop, future))
+
+
+def _wake(future):
+	if not future.done():
+		future.set_result(None)
+
+
 _ADMISSIONS_LOCK = threading.Lock()
 _ADMISSIONS = {}
 
@@ -1619,7 +1672,7 @@ class LimitsSampler:
 				spacing = self.cooldown_s if mode == "manual" else min(self.cooldown_s, self.interval_s)
 				if admission.began is not None and self.monotonic() - admission.began < spacing:
 					return ("cooldown" if mode == "manual" else "skipped"), None
-			admission.flight = threading.Event()
+			admission.flight = _Flight()
 			return "run", admission.flight
 
 	def is_running(self):
@@ -1683,21 +1736,26 @@ class LimitsSampler:
 
 	def _run_admitted(self, flight):
 		admission = self._admission()
+		outcome = None
 		try:
 			with admission.cond:
 				admission.began, admission.began_at = self.monotonic(), float(self.clock())
-			return self._collect_and_record()
+			outcome = self._collect_and_record()
+			return outcome
+		except BaseException as exc:
+			outcome = {"error": f"collector_failed:{type(exc).__name__}"}
+			raise
 		finally:
-			self._release(flight)
+			self._release(flight, outcome)
 
-	def _release(self, flight):
-		"""End an admitted collection, run or not: later callers may be admitted, and everyone waiting on it wakes."""
+	def _release(self, flight, outcome=None):
+		"""End an admitted collection, run or not: later callers may be admitted, and everyone waiting on it wakes, after ``outcome`` is stored on the flight."""
 		admission = self._admission()
 		with admission.cond:
 			if admission.flight is flight:
 				admission.flight = None
 			admission.cond.notify_all()
-		flight.set()
+		flight.set(outcome)
 
 	def _collect_and_record(self):
 		home = self.home or Path(self.home_resolver())
@@ -1741,17 +1799,15 @@ class LimitsSampler:
 		return self._collect_answer(decision, result)
 
 	async def collect_now_async(self):
-		"""``collect_now`` for the HTTP route. The collection runs in a thread of its own, started at once: it never waits in the executor that other routes share, and a cancelled request (a closed page) cannot stop it before it starts and releases its admission. Every request, the one that started it included, waits for its end on the event loop."""
-		import asyncio
-
+		"""``collect_now`` for the HTTP route. The collection runs in a thread of its own, started at once: it never waits in the executor that other routes share, and a cancelled request (a closed page) cannot stop it before it starts and releases its admission. Every request, the one that started it included, waits for its end on the event loop, woken by that thread; the one that started it reads the outcome the thread stored on the flight before waking anyone."""
 		decision, flight = self.admit("manual")
-		result = {}
 		if decision == "run":
 			def work():
 				try:
-					result.update(self._run_admitted(flight) or {})
-				except Exception as exc:
-					result["error"] = f"collector_failed:{type(exc).__name__}"
+					self._run_admitted(flight)
+				except Exception:
+					# Already stored on the flight as the collection's outcome.
+					pass
 			# Copies the request's context like asyncio.to_thread would, so profile-scoped values follow the collection.
 			thread = threading.Thread(target=contextvars.copy_context().run, args=(work,), name="t3sidebar-limits-collect", daemon=True)
 			try:
@@ -1760,6 +1816,5 @@ class LimitsSampler:
 				self._release(flight)
 				raise
 		if flight is not None:
-			while not flight.is_set():
-				await asyncio.sleep(0.2)
-		return self._collect_answer(decision, result)
+			await flight.wait_async()
+		return self._collect_answer(decision, flight.outcome if decision == "run" else None)

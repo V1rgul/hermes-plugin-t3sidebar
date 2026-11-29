@@ -804,6 +804,100 @@ class SamplerTests(unittest.TestCase):
 		self.assertFalse(forced.is_alive())
 		self.assertEqual(len(calls), 2)
 
+	def paused_after_release(self, sampler):
+		"""Hold the collection's worker thread just after it releases its waiters, before its own result can travel any further."""
+		gate = threading.Event()
+		self.addCleanup(gate.set)
+		original = sampler._release
+
+		def release(flight, *args, **kwargs):
+			original(flight, *args, **kwargs)
+			if threading.current_thread().name == "t3sidebar-limits-collect":
+				gate.wait(5)
+		sampler._release = release
+		return gate
+
+	def test_the_async_request_that_ran_a_failed_collection_reports_its_failure_even_before_its_worker_returns(self):
+		def broken():
+			raise ValueError("token=abc")
+		sampler = self.sampler(broken, cooldown_s=30)
+		gate = self.paused_after_release(sampler)
+
+		async def refresh():
+			return await asyncio.wait_for(sampler.collect_now_async(), 5)
+		try:
+			answer = asyncio.run(refresh())
+		finally:
+			gate.set()
+		self.assertEqual((answer["status"], answer["error"]), ("collected", "collector_failed:ValueError"))
+
+	def test_a_joiner_of_a_failed_async_collection_starts_none_and_only_reports_that_it_joined(self):
+		calls = []
+		entered, release = threading.Event(), threading.Event()
+		self.addCleanup(release.set)
+
+		def collector():
+			calls.append(1)
+			entered.set()
+			release.wait(5)
+			raise ValueError("token=abc")
+		sampler = self.sampler(collector, cooldown_s=30)
+
+		async def both():
+			first = asyncio.create_task(sampler.collect_now_async())
+			while not entered.is_set():
+				await asyncio.sleep(0.01)
+			second = asyncio.create_task(sampler.collect_now_async())
+			await asyncio.sleep(0.05)
+			self.assertFalse(second.done(), "the joiner waits for the collection under way")
+			release.set()
+			return await asyncio.wait_for(asyncio.gather(first, second), 5)
+		first, second = asyncio.run(both())
+		self.assertEqual((first["status"], first["error"]), ("collected", "collector_failed:ValueError"))
+		self.assertEqual((second["status"], second["error"], len(calls)), ("joined", None, 1))
+
+	def test_cancelling_the_request_that_started_a_collection_strands_neither_it_nor_a_joiner(self):
+		calls = []
+		collector, entered, release = self.held_collector(calls)
+		sampler = self.sampler(collector, cooldown_s=30)
+
+		async def scenario():
+			first = asyncio.create_task(sampler.collect_now_async())
+			while not entered.is_set():
+				await asyncio.sleep(0.01)
+			second = asyncio.create_task(sampler.collect_now_async())
+			await asyncio.sleep(0.05)
+			first.cancel()
+			with self.assertRaises(asyncio.CancelledError):
+				await first
+			self.assertFalse(second.done())
+			release.set()
+			return await asyncio.wait_for(second, 5)
+		joined = asyncio.run(scenario())
+		self.assertEqual((joined["status"], len(calls)), ("joined", 1))
+		# The collection ended and released its admission: a forced reading starts at once.
+		forced = threading.Thread(target=sampler.run_once)
+		forced.start()
+		forced.join(5)
+		self.assertFalse(forced.is_alive())
+		self.assertEqual(len(calls), 2)
+
+	def test_an_async_waiter_registered_as_the_collection_ends_is_still_woken(self):
+		# Registration and the end race on purpose; a lost wake-up would hang that waiter until wait_for gives up.
+		for _ in range(50):
+			sampler = self.sampler(lambda: [], cooldown_s=0)
+			decision, flight = sampler.admit("manual")
+			self.assertEqual(decision, "run")
+			ender = threading.Thread(target=sampler._run_admitted, args=(flight,))
+
+			async def join():
+				self.assertEqual(sampler.admit("manual")[0], "joined")
+				ender.start()
+				return await asyncio.wait_for(flight.wait_async(), 5)
+			asyncio.run(join())
+			ender.join(5)
+			self.assertTrue(flight.is_set())
+
 	def test_the_cooldown_counts_from_when_the_collection_really_begins(self):
 		clock = [100.0]
 		sampler = self.sampler(lambda: [], cooldown_s=30, monotonic=lambda: clock[0], clock=lambda: NOW + clock[0])
