@@ -1131,10 +1131,10 @@ def native_archive(profile, session_id):
 
 	db = open_session_db(profile, read_only=True)
 	try:
-		row = db.get_session(session_id)
-		if row is None:
+		archived = db.session_archived(session_id)
+		if archived is None:
 			raise HTTPException(404, "session_not_found")
-		return {"id": session_id, "archived": bool(row["archived"])}
+		return {"id": session_id, "archived": bool(archived)}
 	finally:
 		db.close()
 
@@ -1168,7 +1168,7 @@ def tokens_sum(rows):
 def session_stats(db, session_id):
 	"""The session menu's figures for a conversation's stored segments and its delegated subagents, and nothing else."""
 	connection = db.connection
-	if db.get_session(session_id) is None:
+	if not db.session_exists(session_id):
 		raise HTTPException(404, "session_not_found")
 	chain = list(dict.fromkeys(db.compression_lineage(session_id) or [session_id]))
 	# A private cursor, so the native connection keeps its own row factory.
@@ -1278,8 +1278,7 @@ def native_title(profile, session_id):
 
 	db = open_session_db(profile, read_only=True)
 	try:
-		row = db.get_session(session_id)
-		return None if row is None else row.get("title")
+		return db.session_title(session_id)
 	finally:
 		db.close()
 

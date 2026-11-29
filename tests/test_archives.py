@@ -128,19 +128,44 @@ class NativeArchives(unittest.TestCase):
 			for endpoint in ("/archives", "/sessions/target/archive"):
 				self.assertEqual(client.get(endpoint).status_code, 503)
 
-	def test_exact_reader_uses_public_get_session_and_closes_on_missing(self):
-		for rows in ({"exact": {"archived": 1, "system_prompt": "must-not-return"}}, {}):
+	def test_exact_reader_uses_the_narrow_public_archive_read_and_closes_on_missing(self):
+		for archived in (True, None):
 			db = Mock()
-			db.get_session.return_value = rows.get("exact")
+			db.session_archived.return_value = archived
 			with patch.object(backend, "open_session_db", return_value=db):
-				if rows:
+				if archived is not None:
 					self.assertEqual(backend.native_archive("profile", "exact"), {"id": "exact", "archived": True})
 				else:
 					with self.assertRaises(HTTPException) as error:
 						backend.native_archive("profile", "exact")
 					self.assertEqual(error.exception.status_code, 404)
-			db.get_session.assert_called_once_with("exact")
+			db.session_archived.assert_called_once_with("exact")
+			db.get_session.assert_not_called()
 			db.close.assert_called_once()
+
+	def test_archive_flag_and_title_are_read_without_the_full_record_by_exact_id(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("exact", "cli", system_prompt="private-prompt " * 20000)
+			db.set_session_archived("exact", True, notify=False)
+			db.set_session_title("exact", "Stored title")
+			db.create_session("exact-longer", "cli")
+			db.set_session_title("exact-longer", "Longer title")
+			db.create_session("untitled", "cli")
+		before = self.db_path.read_bytes()
+		# The full record joins the stored prompt and tool snapshots; none of these reads needs it.
+		with patch.object(backend, "open_session_db", side_effect=self.open_db), \
+			patch.object(NativeStore, "get_session", side_effect=AssertionError("full record read")):
+			self.assertEqual(backend.native_archive(self.profile, "exact"), {"id": "exact", "archived": True})
+			self.assertEqual(backend.native_archive(self.profile, "exact-longer"), {"id": "exact-longer", "archived": False})
+			for missing in ("exac", "absent", "Stored title"):
+				with self.assertRaises(HTTPException) as error:
+					backend.native_archive(self.profile, missing)
+				self.assertEqual((error.exception.status_code, error.exception.detail), (404, "session_not_found"))
+			self.assertEqual(backend.native_title(self.profile, "exact"), "Stored title")
+			self.assertEqual(backend.native_title(self.profile, "exact-longer"), "Longer title")
+			for none in ("untitled", "exac", "absent", "Stored title"):
+				self.assertIsNone(backend.native_title(self.profile, none), none)
+		self.assertEqual(self.db_path.read_bytes(), before)
 
 	def test_query_policy_injections_and_per_request_profile_isolation(self):
 		archives = Mock(return_value={"sessions": [], "offset": 2, "limit": 3, "has_more": False})

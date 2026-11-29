@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from test_backend import backend
@@ -111,6 +111,18 @@ class SessionStats(unittest.TestCase):
 			self.assertTrue(all(call.kwargs["read_only"] for call in opened.call_args_list))
 			self.assertEqual(client.get("/api/sessions/absent/stats").status_code, 404)
 			self.assertEqual(client.get("/api/sessions/present/stats?profile=foreign").status_code, 422)
+
+	def test_existence_is_checked_without_the_full_record_by_exact_id(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("present", "desktop", system_prompt="private-prompt " * 20000)
+			db.create_session("present-longer", "desktop")
+			db.update_token_counts("present", input_tokens=3, output_tokens=4, model="fixture", absolute=True)
+		with patch.object(NativeStore, "get_session", side_effect=AssertionError("full record read")):
+			self.assertEqual(self.stats("present")["tokens"]["main"], 7)
+			for missing in ("presen", "absent"):
+				with self.assertRaises(HTTPException) as error:
+					self.stats(missing)
+				self.assertEqual((error.exception.status_code, error.exception.detail), (404, "session_not_found"))
 
 
 if __name__ == "__main__":
