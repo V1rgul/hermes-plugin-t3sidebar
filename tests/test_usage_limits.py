@@ -940,6 +940,109 @@ class SamplerTests(unittest.TestCase):
 		self.assertEqual(past["sampler"]["next_collect_at"], NOW)
 
 
+class FlightTests(unittest.TestCase):
+	"""``_Flight``, one admitted collection's outcome and the wake-up of everyone waiting on it."""
+
+	def test_the_outcome_is_readable_as_soon_as_the_end_is_observable(self):
+		flight, outcome = limits._Flight(), {"error": "collector_failed:ValueError"}
+		observable, resume, seen = threading.Event(), threading.Event(), []
+		mark = flight._done.set
+
+		def held():
+			# The setter stops right after the end became observable, before it can do anything more.
+			mark()
+			observable.set()
+			resume.wait(5)
+		with patch.object(flight._done, "set", held):
+			setter = threading.Thread(target=flight.set, args=(outcome,))
+			setter.start()
+			try:
+				self.assertTrue(observable.wait(5))
+				self.assertTrue(flight.wait(timeout=0))
+				seen.append(flight.outcome)
+			finally:
+				resume.set()
+				setter.join(5)
+		self.assertIs(seen[0], outcome)
+
+	def test_a_closed_loop_registered_first_does_not_keep_a_live_loop_from_waking(self):
+		flight, outcome = limits._Flight(), {"error": None}
+		# A waiter parked on a loop that has since closed, ahead of the live one.
+		dead = asyncio.new_event_loop()
+		parked = flight.wait_async()
+
+		async def park():
+			parked.send(None)
+		dead.run_until_complete(park())
+		dead.close()
+		self.addCleanup(parked.close)
+
+		async def live():
+			waiter = asyncio.create_task(flight.wait_async())
+			await asyncio.sleep(0)
+			self.assertEqual([loop for loop, _ in flight._waiters], [dead, asyncio.get_running_loop()])
+			ender = threading.Thread(target=flight.set, args=(outcome,))
+			ender.start()
+			ender.join(5)
+			await asyncio.wait_for(waiter, 5)
+			return flight.outcome
+		self.assertIs(asyncio.run(live()), outcome)
+
+	def test_a_cancelled_waiter_withdraws_only_its_own_registration_while_the_collection_runs(self):
+		flight = limits._Flight()
+
+		async def scenario():
+			waiters = [asyncio.create_task(flight.wait_async()) for _ in range(3)]
+			await asyncio.sleep(0)
+			futures = [future for _, future in flight._waiters]
+			waiters[0].cancel()
+			with self.assertRaises(asyncio.CancelledError):
+				await waiters[0]
+			# The collection has not ended: the two others stay registered, and only them.
+			remaining = [future for _, future in flight._waiters]
+			flight.set()
+			await asyncio.wait_for(asyncio.gather(*waiters[1:]), 5)
+			return futures, remaining
+		futures, remaining = asyncio.run(scenario())
+		self.assertEqual((len(futures), remaining), (3, futures[1:]))
+
+	def test_an_async_waiter_is_woken_by_a_callback_on_its_own_loop_and_never_polls(self):
+		flight, calls = limits._Flight(), []
+
+		async def scenario():
+			loop = asyncio.get_running_loop()
+
+			async def turn():
+				# One pass of the loop, without asyncio.sleep, which the waiter must not use.
+				passed = loop.create_future()
+				loop.call_soon(passed.set_result, None)
+				await passed
+
+			async def no_sleep(delay, result=None):
+				raise AssertionError("the waiter polled")
+			forward = loop.call_soon_threadsafe
+
+			def spy(callback, *args, **kwargs):
+				calls.append(callback)
+				return forward(callback, *args, **kwargs)
+			with patch.object(asyncio, "sleep", no_sleep):
+				waiter = asyncio.create_task(flight.wait_async())
+				await turn()
+				registered = [owner is loop for owner, _ in flight._waiters]
+				with patch.object(loop, "call_soon_threadsafe", spy):
+					ender = threading.Thread(target=flight.set)
+					ender.start()
+					ender.join(5)
+				# The wake-up is already queued on this loop: a few passes deliver it, however long a poll would sleep.
+				for _ in range(3):
+					await turn()
+				woken = waiter.done()
+				await asyncio.wait_for(waiter, 5)
+			return registered, woken
+		self.assertEqual(asyncio.run(scenario()), ([True], True))
+		self.assertEqual(calls, [limits._wake])
+
+
 class CreditTests(unittest.TestCase):
 	def test_normalizes_codex_credit_list_to_status_and_times(self):
 		body = {"available_count": 2, "total_earned_count": 9, "credits": [
