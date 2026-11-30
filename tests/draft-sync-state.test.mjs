@@ -314,22 +314,6 @@ async function countingWrites(work) {
 	return writes;
 }
 
-test('a quiet sync writes nothing to storage: no change sent or received, the same cursor and an unchanged composer', async () => {
-	mock.control.serverDrafts = [{ session_id: 'design', text: 'synced text', cwd: '/projects/hermes-t3sidebar', project: null, seq: 4, edited_at: Date.now() / 1000 }];
-	const scope = captureScope(), controller = make(), focus = () => target('design');
-	mock.control.mountedDrafts.design = '';
-	await controller.syncDrafts(scope, focus);
-	assert.equal(stored().known.design.text, 'synced text');
-	assert.equal(mock.control.mountedDrafts.design, 'synced text', 'the focused composer took the draft');
-	const writes = await countingWrites(async () => { for (let poll = 0; poll < 3; poll++) await controller.syncDrafts(scope, focus); });
-	assert.equal(mock.control.draftSyncs.length, 4, 'every poll still syncs');
-	assert.equal(writes, 0);
-	// Any change is still stored: a draft received from another client.
-	Object.assign(mock.control.serverDrafts[0], { text: 'edited elsewhere', seq: 5, edited_at: Date.now() / 1000 });
-	assert.equal(await countingWrites(() => controller.syncDrafts(scope, focus)), 1);
-	assert.equal(stored().known.design.text, 'edited elsewhere');
-});
-
 test('a sync that only advances the cursor is stored, so a restart asks from the new cursor', async () => {
 	store({ cursor: 3, known: {}, pending: {} });
 	mock.control.draftSeq = 3;
@@ -380,4 +364,25 @@ test('a multi-batch sync interrupted after its first batch has stored that batch
 	assert.equal(mock.control.draftSyncs.at(-1).since, 200);
 	assert.equal(mock.control.draftSyncs.at(-1).changes.length, 50);
 	assert.equal(mock.control.serverDrafts.length, 250);
+});
+
+test('a local-only draft whose save Desktop silently dropped is stored again by the next quiet sync, so a restart still has it', async () => {
+	// Desktop's plugin storage catches a failed localStorage write (quota, permission) and returns as if it had stored the value.
+	let blocked = true, attempts = 0;
+	const storage = { get: mock.ctx.storage.get, set(key, value) { attempts++; try { if (blocked) throw new Error('QuotaExceededError'); mock.ctx.storage.set(key, value); } catch (_) { /* swallowed, as Desktop does */ } } };
+	const scope = captureScope(), controller = createController({ ...mock.ctx, storage });
+	controllers.push(controller);
+	// Too long for the companion: it stays here, pending, and is never acknowledged.
+	mock.control.mountedDrafts.design = 'x'.repeat(200_001);
+	await controller.noteDraft(scope, target('design'));
+	assert.deepEqual(controller.localDrafts(scope).map(draft => draft.session_id), ['design']);
+	assert.equal(stored(), null, 'the first save was lost');
+	blocked = false;
+	await controller.syncDrafts(scope);
+	assert.deepEqual(mock.control.draftSyncs.at(-1).changes, [], 'nothing was sent or received: a quiet sync');
+	assert.equal(attempts, 2, 'the quiet sync wrote the state again');
+	controller.dispose();
+	const restarted = createController({ ...mock.ctx, storage });
+	controllers.push(restarted);
+	assert.deepEqual(restarted.localDrafts(scope).map(draft => draft.session_id), ['design']);
 });
