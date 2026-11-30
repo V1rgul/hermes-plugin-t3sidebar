@@ -142,6 +142,98 @@ class AuthoritySubagents(unittest.TestCase):
 			with self.assertRaises(asyncio.CancelledError):
 				self.runtime()
 
+	def drafts(self, count):
+		# Live rows without stored history: the authority lists them and each gets its own native read.
+		self.rows[:] = [{"id": f"live-{index}", "session_key": f"live-{index}", "status": "idle", "source": "desktop", "message_count": 0} for index in range(count)]
+		return [row["id"] for row in self.rows]
+
+	def test_activity_is_read_only_after_its_own_row_was_admitted_by_the_native_read(self):
+		self.drafts(6)
+		events = []
+
+		async def read(connection, ref, params, *, kind):
+			index = int(ref.session_id.rsplit("-", 1)[1])
+			# Uneven delays, which would interleave rows read concurrently; odd rows are refused.
+			await asyncio.sleep(0.01 * (6 - index))
+			if index % 2:
+				events.append(("refused", ref.session_id))
+				raise AuthorityRefusal("permission_denied")
+			events.append(("admitted", ref.session_id))
+			return {"subagents": []}
+
+		def authority_activity(authority, ref, owed, db_path):
+			events.append(("activity", ref.session_id))
+			return True, False
+		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity):
+			rows = self.runtime()["sessions"]
+		self.assertEqual([row["awaiting_processes"] for row in rows], [True, None] * 3)
+		self.assertEqual([(row["running_subagents"], row["compacting"]) for row in rows], [(0, False), (None, None)] * 3)
+		activity = [sid for kind, sid in events if kind == "activity"]
+		self.assertEqual(sorted(activity), ["live-0", "live-2", "live-4"])
+		for sid in activity:
+			self.assertLess(events.index(("admitted", sid)), events.index(("activity", sid)))
+
+	def test_rows_are_read_one_after_another(self):
+		# Decided, not accidental: concurrent rows were withdrawn because the worker thread of a row's read cannot be cancelled.
+		ids = self.drafts(3)
+		events = []
+
+		async def read(connection, ref, params, *, kind):
+			events.append(("read", ref.session_id))
+			return {"subagents": []}
+
+		def authority_activity(authority, ref, owed, db_path):
+			events.append(("activity", ref.session_id))
+			return False, False
+
+		real = asyncio.to_thread
+
+		async def to_thread(fn, *args, **kwargs):
+			value = await real(fn, *args, **kwargs)
+			if fn is authority_activity:
+				events.append(("returned", args[1].session_id))
+			return value
+		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity), patch.object(asyncio, "to_thread", to_thread):
+			self.runtime()
+		self.assertEqual(events, [(kind, sid) for sid in ids for kind in ("read", "activity", "returned")])
+
+	def in_flight_reads(self, cancel_from):
+		"""Rows whose reads hang until cancelled; ``cancel_from`` row's own read raises CancelledError instead."""
+		started, pending = [], set()
+
+		async def read(connection, ref, params, *, kind):
+			started.append(ref.session_id)
+			pending.add(ref.session_id)
+			try:
+				if ref.session_id == cancel_from:
+					await asyncio.sleep(0.05)
+					raise asyncio.CancelledError()
+				await asyncio.sleep(30)
+				return {"subagents": []}
+			finally:
+				pending.discard(ref.session_id)
+		return read, started, pending
+
+	def test_cancelling_the_request_cancels_every_row_in_flight(self):
+		self.drafts(6)
+		read, started, pending = self.in_flight_reads(None)
+
+		async def scenario():
+			task = asyncio.ensure_future(backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile"))
+			while not started:
+				await asyncio.sleep(0.01)
+			await asyncio.sleep(0.05)
+			task.cancel()
+			with self.assertRaises(asyncio.CancelledError):
+				await task
+			for _ in range(3):
+				await asyncio.sleep(0)
+			return set(pending)
+		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", side_effect=AssertionError("no activity")):
+			left = asyncio.run(asyncio.wait_for(scenario(), 5))
+		self.assertEqual(left, set())
+		self.assertTrue(started)
+
 	def test_retired_ghost_is_excluded_before_ancillary_read_but_absent_draft_is_not_deleted(self):
 		with closing(NativeWriter(self.home / "state.db")) as db:
 			db.create_session("retired", "desktop")

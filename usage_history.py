@@ -174,7 +174,8 @@ def _change_marker(conn, tables):
 	# PRAGMA data_version is per connection and this connection is new every time, so derive a cheap content marker instead: new or rewritten messages bump max(id), usage updates bump last_seen and the call/token totals, and deletions shrink the counts.
 	marker = [tuple(sorted(tables & {"messages", "session_model_usage", "sessions"}))]
 	if "messages" in tables:
-		marker.append(conn.execute("SELECT MAX(id), COUNT(*) FROM messages").fetchone())
+		# Two scalar subqueries keep SQLite's fast paths, a seek to the last rowid and a b-tree count; one combined aggregate visits every row on each request, cache hits included.
+		marker.append(conn.execute("SELECT (SELECT MAX(id) FROM messages), (SELECT COUNT(*) FROM messages)").fetchone())
 	if "session_model_usage" in tables:
 		marker.append(conn.execute(
 			"SELECT COUNT(*), MAX(last_seen), TOTAL(api_call_count), TOTAL(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens) FROM session_model_usage"

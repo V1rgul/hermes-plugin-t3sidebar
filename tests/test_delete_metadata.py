@@ -78,6 +78,21 @@ class DeletedSessionMetadata(unittest.TestCase):
 			self.delete()
 		self.assertEqual([record.getMessage() for record in logs.records], ["Metadata of deleted sessions was not cleared (OperationalError)"])
 
+	def test_the_store_guards_accept_a_valid_id_of_any_str_type(self):
+		class SessionIdText(str):
+			pass
+
+		# As the inline checks is_session_id replaced: any str matching the pattern, unlike the two validators that require exactly str.
+		self.store.mutate(SessionIdText("target"), backend.SessionAction(action="pin"))
+		self.assertEqual(self.keys()["sessions"], ["target"])
+		self.store.forget([SessionIdText("target")])
+		self.assertEqual(self.keys()["sessions"], [])
+		for invalid in (SessionIdText("bad id"), b"target"):
+			with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+				self.store.mutate(invalid, backend.SessionAction(action="pin"))
+			with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+				self.store.forget([invalid])
+
 
 if __name__ == "__main__":
 	unittest.main()

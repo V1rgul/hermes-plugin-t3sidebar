@@ -67,6 +67,28 @@ class StoreTests(unittest.TestCase):
 		self.assertEqual(self.store.record(newer, checked_at=NOW + 900), 1)
 		self.assertEqual([row[0] for row in self.rows()], [NOW - 60, NOW + 250])
 
+	def test_the_payload_reads_samples_extras_and_status_from_one_snapshot(self):
+		self.store.record(codex(account("7ad3ca", NOW - 60, [window("weekly", 40.0, NOW + 1000)])), checked_at=NOW)
+		self.store.write_status({"interval_s": 300.0, "started_at": NOW - 600, "last_run_at": NOW - 60, "last_error": None})
+		connect, opened = sqlite3.connect, []
+
+		def write_meanwhile(statement):
+			# The sampler records a new status between the payload's reads.
+			if statement.startswith("SELECT provider, error FROM limit_provider_status"):
+				with closing(connect(self.path, timeout=5)) as writer, writer:
+					writer.execute("UPDATE limit_sampler_status SET last_error = 'store_failed:OperationalError'")
+
+		def reader(*args, **kwargs):
+			connection = connect(*args, **kwargs)
+			opened.append(args)
+			connection.set_trace_callback(write_meanwhile)
+			return connection
+		with patch.object(limits.sqlite3, "connect", reader):
+			payload = limits.limits_payload(self.store, hours=24, now=NOW, sampler_status=None)
+		self.assertEqual(len(opened), 1, "one reader")
+		self.assertIsNone(payload["sampler"]["last_error"], "the status of the snapshot the samples came from")
+		self.assertEqual(self.store.read_status()["last_error"], "store_failed:OperationalError")
+
 	def test_multi_account_pool_payload(self):
 		self.store.record(codex(
 			account("7ad3ca", NOW - 100, [window("five_hour", 10.0, NOW + 3600, "Session", 18000), window("weekly", 42.0, NOW + 9000, "Weekly", 604800)],
@@ -170,10 +192,10 @@ class StoreTests(unittest.TestCase):
 		self.store.record(codex(account("gone01", NOW - 50 * 3600, [window("weekly", 30.0, NOW - 3600)], label="Old seat")), checked_at=NOW - 50 * 3600)
 		self.store.record(codex(account("gone01", NOW - 50 * 3600, [window("weekly", 30.0, NOW - 3600)], label="Old seat", error="refresh_failed")), checked_at=NOW - 26 * 3600)
 		self.store.record(codex(account("dead01", None, [], error="refresh_failed")), checked_at=NOW - 60 * 3600)
-		full = self.store.read_rows
+		full, payload = self.store.read_rows, self.store.read_payload
 		for hours in (1, 24, 168):
 			windowed = limits.limits_payload(self.store, hours=hours, now=NOW)
-			with patch.object(self.store, "read_rows", lambda since=None: full(None)):
+			with patch.object(self.store, "read_payload", lambda since, **kwargs: payload(None, **kwargs)):
 				self.assertEqual(windowed, limits.limits_payload(self.store, hours=hours, now=NOW), hours)
 		gone = next(a for a in windowed["providers"][0]["accounts"] if a["id"] == "gone01")
 		self.assertEqual((gone["label"], gone["error"], gone["windows"][0]["used_percent"]), ("Old seat", "refresh_failed", 30.0))
@@ -192,10 +214,10 @@ class StoreTests(unittest.TestCase):
 		self.store.record(codex(account("gone01", NOW - 11 * 86400, [window("weekly", 30.0, NOW - 3600)], label="Renamed seat", error="refresh_failed")), checked_at=NOW - 10 * 86400)
 		self.store.record(codex(account("dead01", None, [], error="refresh_failed")), checked_at=NOW - 11.5 * 86400)
 		self.store.record(codex(account("live01", NOW - 30, [window("weekly", 99.0, NOW + 1000)]), account("live02", NOW - 30, [window("weekly", 51.0, NOW + 2000)], error="refresh_failed")), checked_at=NOW - 30)
-		full = self.store.read_rows
+		full, payload = self.store.read_rows, self.store.read_payload
 		for hours in (1, 6, 168):
 			windowed = limits.limits_payload(self.store, hours=hours, now=NOW)
-			with patch.object(self.store, "read_rows", lambda since=None: full(None)):
+			with patch.object(self.store, "read_payload", lambda since, **kwargs: payload(None, **kwargs)):
 				self.assertEqual(windowed, limits.limits_payload(self.store, hours=hours, now=NOW), hours)
 		accounts = {a["id"]: a for a in windowed["providers"][0]["accounts"]}
 		self.assertEqual((accounts["gone01"]["label"], accounts["gone01"]["error"], [w["key"] for w in accounts["gone01"]["windows"]]), ("Renamed seat", "refresh_failed", ["weekly", "five_hour"]))
@@ -365,7 +387,7 @@ class CollectorTests(unittest.TestCase):
 			"anthropic": [],
 		}
 		fetched = []
-		with patch.object(limits, "_native_symbols", return_value=self.symbols(pool, fetched)):
+		with patch.object(limits, "native_symbols", return_value=self.symbols(pool, fetched)):
 			readings = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
 		# An emptied pool key is reported as logged out; a provider outside the vetted set is never sampled.
 		self.assertEqual([(r["provider"], r["error"], r["accounts"]) for r in readings[:1]], [("anthropic", "logged_out", [])])
@@ -409,14 +431,14 @@ class CollectorTests(unittest.TestCase):
 		symbols = self.symbols(pool, fetched)
 		symbols["_pool_entry_route_base_url"] = lambda provider, entry: entry.runtime_base_url
 		symbols["_pool_entry_host"] = lambda provider, entry: entry.runtime_base_url.rstrip("/")
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
 		self.assertEqual([a["id"] for a in reading["accounts"]], ["proxy0", "proxy1"])
 		self.assertEqual(sorted(kwargs["base_url"] for _provider, kwargs in fetched), ["https://proxy-a.example.invalid/v1", "https://proxy-b.example.invalid/v1"])
 
 	def test_a_fetch_still_running_is_reported_as_a_timeout(self):
 		pool = {"openai-codex": [{"id": "7c202b", "priority": 0, "access_token": "tok-a"}, {"id": "slow01", "priority": 1, "access_token": "slow"}]}
-		with patch.object(limits, "_native_symbols", return_value=self.symbols(pool)):
+		with patch.object(limits, "native_symbols", return_value=self.symbols(pool)):
 			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=0.5)
 		self.assertEqual([(a["id"], a["error"]) for a in reading["accounts"]], [("7c202b", None), ("slow01", "timeout")])
 
@@ -428,7 +450,7 @@ class CollectorTests(unittest.TestCase):
 		symbols["fetch_account_usage"] = lambda provider, **kwargs: seen.append(home.get())
 		token = home.set("profile-a")
 		try:
-			with patch.object(limits, "_native_symbols", return_value=symbols):
+			with patch.object(limits, "native_symbols", return_value=symbols):
 				limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
 		finally:
 			home.reset(token)
@@ -451,7 +473,7 @@ class CollectorTests(unittest.TestCase):
 		now = [1_800_000_000.0]
 		symbols = dict(self.symbols(pool), _codex_backend_urls=lambda base: (None, None, None), _codex_headers=lambda token, account: {})
 		collect = lambda: limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5, clock=lambda: now[0], credits_fetcher=fetch)
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = collect()
 			# Duplicates of an account and dead credentials are never asked; a failed read leaves no list.
 			self.assertEqual(calls, ["tok-a", "tok-b"])
@@ -473,7 +495,7 @@ class CollectorTests(unittest.TestCase):
 		self.assertFalse(limits.pool_credits_available({}))
 		# Without them no credit list is read at all; the accounts keep their usage readings.
 		pool = {"openai-codex": [{"id": "7c202b", "label": "a", "priority": 0, "access_token": "tok-a"}]}
-		with patch.object(limits, "_native_symbols", return_value=self.symbols(pool)):
+		with patch.object(limits, "native_symbols", return_value=self.symbols(pool)):
 			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5, credits_fetcher=lambda base_url, token: self.fail("no list without the helpers"))
 		self.assertEqual((reading["accounts"][0]["error"], "credits" in reading["accounts"][0]), (None, False))
 		# A store that kept the former switch drops its table at the next write; the sampler collects with no setting.
@@ -495,11 +517,11 @@ class CollectorTests(unittest.TestCase):
 	def test_missing_native_symbol_reports_unavailable(self):
 		symbols = self.symbols({"openai-codex": [{"id": "7ad3ca", "access_token": "x"}]})
 		symbols["fetch_account_usage"] = None
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1)
 		self.assertEqual((reading["error"], reading["accounts"]), ("unavailable", []))
 		symbols["read_credential_pool"] = None
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			with self.assertRaises(RuntimeError):
 				limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1)
 
@@ -510,7 +532,7 @@ class CollectorTests(unittest.TestCase):
 				fetched = []
 				symbols = self.symbols({"openai-codex": [{"id": "7ad3ca", "access_token": "proxy-key", "base_url": "https://chatgpt.com/backend-api/codex"}]}, fetched)
 				symbols[name] = None
-				with patch.object(limits, "_native_symbols", return_value=symbols):
+				with patch.object(limits, "native_symbols", return_value=symbols):
 					(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1, credits_fetcher=lambda *args: self.fail("credit list fetched"))
 				self.assertEqual((reading["error"], reading["accounts"], fetched), ("unavailable", [], []))
 
@@ -546,7 +568,7 @@ class CollectorTests(unittest.TestCase):
 		})
 		functions = {fn.name: fn for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)}
 		users = {name for name, fn in functions.items() if any(isinstance(node, ast.Constant) and node.value == "fetch_account_usage" for node in ast.walk(fn))}
-		self.assertEqual(users, {"_native_symbols", "_collect_claude_code", "collect_native"})
+		self.assertEqual(users, {"native_symbols", "_collect_claude_code", "collect_native"})
 		# Pool accounts are only ever fetched read-only with their own token; the refreshing paths (an expired Claude Code login, fetched without a token, and an expired xAI entry, handed to Hermes's pool refresh) stay inside their own functions.
 		(pooled,) = [node for node in ast.walk(functions["_fetch_accounts"]) if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "fetch"]
 		self.assertEqual({keyword.arg for keyword in pooled.keywords}, {"base_url", "api_key", "read_only", "identity_id"})
@@ -567,7 +589,7 @@ class CollectorTests(unittest.TestCase):
 			found = [n.id for n in ast.walk(node) if isinstance(n, ast.Name)] + [n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)]
 			return collections.Counter(found + [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)])
 		# Hermes's xAI pool refresh is reached only from the xAI refresh, which the collection calls for expired entries alone.
-		allowed = {"load_pool": {"_native_symbols", "collect_native", "_refresh_xai_entries"}, "try_refresh_matching": {"_refresh_xai_entries"}}
+		allowed = {"load_pool": {"native_symbols", "collect_native", "_refresh_xai_entries"}, "try_refresh_matching": {"_refresh_xai_entries"}}
 		for name, owners in allowed.items():
 			self.assertEqual({fn for fn in functions if names(functions[fn])[name]}, owners)
 			self.assertEqual(names(tree)[name], sum(names(functions[fn])[name] for fn in owners))
@@ -804,6 +826,100 @@ class SamplerTests(unittest.TestCase):
 		self.assertFalse(forced.is_alive())
 		self.assertEqual(len(calls), 2)
 
+	def paused_after_release(self, sampler):
+		"""Hold the collection's worker thread just after it releases its waiters, before its own result can travel any further."""
+		gate = threading.Event()
+		self.addCleanup(gate.set)
+		original = sampler._release
+
+		def release(flight, *args, **kwargs):
+			original(flight, *args, **kwargs)
+			if threading.current_thread().name == "t3sidebar-limits-collect":
+				gate.wait(5)
+		sampler._release = release
+		return gate
+
+	def test_the_async_request_that_ran_a_failed_collection_reports_its_failure_even_before_its_worker_returns(self):
+		def broken():
+			raise ValueError("token=abc")
+		sampler = self.sampler(broken, cooldown_s=30)
+		gate = self.paused_after_release(sampler)
+
+		async def refresh():
+			return await asyncio.wait_for(sampler.collect_now_async(), 5)
+		try:
+			answer = asyncio.run(refresh())
+		finally:
+			gate.set()
+		self.assertEqual((answer["status"], answer["error"]), ("collected", "collector_failed:ValueError"))
+
+	def test_a_joiner_of_a_failed_async_collection_starts_none_and_only_reports_that_it_joined(self):
+		calls = []
+		entered, release = threading.Event(), threading.Event()
+		self.addCleanup(release.set)
+
+		def collector():
+			calls.append(1)
+			entered.set()
+			release.wait(5)
+			raise ValueError("token=abc")
+		sampler = self.sampler(collector, cooldown_s=30)
+
+		async def both():
+			first = asyncio.create_task(sampler.collect_now_async())
+			while not entered.is_set():
+				await asyncio.sleep(0.01)
+			second = asyncio.create_task(sampler.collect_now_async())
+			await asyncio.sleep(0.05)
+			self.assertFalse(second.done(), "the joiner waits for the collection under way")
+			release.set()
+			return await asyncio.wait_for(asyncio.gather(first, second), 5)
+		first, second = asyncio.run(both())
+		self.assertEqual((first["status"], first["error"]), ("collected", "collector_failed:ValueError"))
+		self.assertEqual((second["status"], second["error"], len(calls)), ("joined", None, 1))
+
+	def test_cancelling_the_request_that_started_a_collection_strands_neither_it_nor_a_joiner(self):
+		calls = []
+		collector, entered, release = self.held_collector(calls)
+		sampler = self.sampler(collector, cooldown_s=30)
+
+		async def scenario():
+			first = asyncio.create_task(sampler.collect_now_async())
+			while not entered.is_set():
+				await asyncio.sleep(0.01)
+			second = asyncio.create_task(sampler.collect_now_async())
+			await asyncio.sleep(0.05)
+			first.cancel()
+			with self.assertRaises(asyncio.CancelledError):
+				await first
+			self.assertFalse(second.done())
+			release.set()
+			return await asyncio.wait_for(second, 5)
+		joined = asyncio.run(scenario())
+		self.assertEqual((joined["status"], len(calls)), ("joined", 1))
+		# The collection ended and released its admission: a forced reading starts at once.
+		forced = threading.Thread(target=sampler.run_once)
+		forced.start()
+		forced.join(5)
+		self.assertFalse(forced.is_alive())
+		self.assertEqual(len(calls), 2)
+
+	def test_an_async_waiter_registered_as_the_collection_ends_is_still_woken(self):
+		# Registration and the end race on purpose; a lost wake-up would hang that waiter until wait_for gives up.
+		for _ in range(50):
+			sampler = self.sampler(lambda: [], cooldown_s=0)
+			decision, flight = sampler.admit("manual")
+			self.assertEqual(decision, "run")
+			ender = threading.Thread(target=sampler._run_admitted, args=(flight,))
+
+			async def join():
+				self.assertEqual(sampler.admit("manual")[0], "joined")
+				ender.start()
+				return await asyncio.wait_for(flight.wait_async(), 5)
+			asyncio.run(join())
+			ender.join(5)
+			self.assertTrue(flight.is_set())
+
 	def test_the_cooldown_counts_from_when_the_collection_really_begins(self):
 		clock = [100.0]
 		sampler = self.sampler(lambda: [], cooldown_s=30, monotonic=lambda: clock[0], clock=lambda: NOW + clock[0])
@@ -822,6 +938,112 @@ class SamplerTests(unittest.TestCase):
 		self.assertEqual(payload["sampler"], {"interval_s": 300.0, "started_at": 1.0, "last_run_at": 2.0, "last_error": None, "last_collect_at": 490.0, "next_collect_at": NOW + 12.5})
 		past = limits.limits_payload(self.store, hours=1, now=NOW, sampler_status={**status, "next_collect_at": 500.0})
 		self.assertEqual(past["sampler"]["next_collect_at"], NOW)
+
+
+class FlightTests(unittest.TestCase):
+	"""``_Flight``, one admitted collection's outcome and the wake-up of everyone waiting on it."""
+
+	def test_the_outcome_is_readable_as_soon_as_the_end_is_observable(self):
+		flight, outcome = limits._Flight(), {"error": "collector_failed:ValueError"}
+		observable, resume, seen, parked = threading.Event(), threading.Event(), [], []
+		mark = flight._done.set
+
+		def held():
+			# The setter stops right after the end became observable and stays parked until the observer has read the outcome.
+			mark()
+			observable.set()
+			parked.append(resume.wait(10))
+		with patch.object(flight._done, "set", held):
+			setter = threading.Thread(target=flight.set, args=(outcome,))
+			setter.start()
+			try:
+				self.assertTrue(observable.wait(5))
+				self.assertTrue(flight.wait(timeout=0))
+				seen.append(flight.outcome)
+			finally:
+				resume.set()
+				setter.join(10)
+		self.assertFalse(setter.is_alive())
+		# A gate that opened by timeout let the setter run on before the observation: that proves nothing, so it fails.
+		self.assertEqual(parked, [True], "the setter was released by timeout, not by the observer")
+		self.assertIs(seen[0], outcome)
+
+	def test_a_closed_loop_registered_first_does_not_keep_a_live_loop_from_waking(self):
+		flight, outcome = limits._Flight(), {"error": None}
+		# A waiter parked on a loop that has since closed, ahead of the live one.
+		dead = asyncio.new_event_loop()
+		parked = flight.wait_async()
+
+		async def park():
+			parked.send(None)
+		dead.run_until_complete(park())
+		dead.close()
+		self.addCleanup(parked.close)
+
+		async def live():
+			waiter = asyncio.create_task(flight.wait_async())
+			await asyncio.sleep(0)
+			self.assertEqual([loop for loop, _ in flight._waiters], [dead, asyncio.get_running_loop()])
+			ender = threading.Thread(target=flight.set, args=(outcome,))
+			ender.start()
+			ender.join(5)
+			await asyncio.wait_for(waiter, 5)
+			return flight.outcome
+		self.assertIs(asyncio.run(live()), outcome)
+
+	def test_a_cancelled_waiter_withdraws_only_its_own_registration_while_the_collection_runs(self):
+		flight = limits._Flight()
+
+		async def scenario():
+			waiters = [asyncio.create_task(flight.wait_async()) for _ in range(3)]
+			await asyncio.sleep(0)
+			futures = [future for _, future in flight._waiters]
+			waiters[0].cancel()
+			with self.assertRaises(asyncio.CancelledError):
+				await waiters[0]
+			# The collection has not ended: the two others stay registered, and only them.
+			remaining = [future for _, future in flight._waiters]
+			flight.set()
+			await asyncio.wait_for(asyncio.gather(*waiters[1:]), 5)
+			return futures, remaining
+		futures, remaining = asyncio.run(scenario())
+		self.assertEqual((len(futures), remaining), (3, futures[1:]))
+
+	def test_an_async_waiter_is_woken_by_a_callback_on_its_own_loop_and_never_polls(self):
+		flight, calls = limits._Flight(), []
+
+		async def scenario():
+			loop = asyncio.get_running_loop()
+
+			async def turn():
+				# One pass of the loop, without asyncio.sleep, which the waiter must not use.
+				passed = loop.create_future()
+				loop.call_soon(passed.set_result, None)
+				await passed
+
+			async def no_sleep(delay, result=None):
+				raise AssertionError("the waiter polled")
+			forward = loop.call_soon_threadsafe
+
+			def spy(callback, *args, **kwargs):
+				calls.append(callback)
+				return forward(callback, *args, **kwargs)
+			with patch.object(asyncio, "sleep", no_sleep):
+				waiter = asyncio.create_task(flight.wait_async())
+				await turn()
+				registered = [owner is loop for owner, _ in flight._waiters]
+				with patch.object(loop, "call_soon_threadsafe", spy):
+					ender = threading.Thread(target=flight.set)
+					ender.start()
+					ender.join(5)
+				# The wake-up is already queued on this loop: a few passes deliver it, however long a poll would sleep.
+				for _ in range(3):
+					await turn()
+				woken = waiter.done()
+				await asyncio.wait_for(waiter, 5)
+			return registered, woken
+		self.assertEqual(asyncio.run(scenario()), ([True], True))
+		self.assertEqual(calls, [limits._wake])
 
 
 class CreditTests(unittest.TestCase):
@@ -877,7 +1099,7 @@ class CreditTests(unittest.TestCase):
 			with closing(sqlite3.connect(path)) as connection:
 				connection.execute("DROP TABLE limit_credits")
 				connection.commit()
-			self.assertEqual(store.read_credits(), {})
+			self.assertEqual(store.read_account_extras()[0], {})
 
 
 NO_CLAUDE = lambda clock: None
@@ -917,7 +1139,7 @@ def collect_claude(pool, login, body=lambda token: USAGE_BODY, profile=None, ref
 	"""One collection with Anthropic's usage read answered by ``body``; Hermes's own fetch records its calls and reads Codex only."""
 	symbols = CollectorTests.symbols(CollectorTests(), pool, hermes_calls)
 	profile = profile or (lambda token: "default_claude_max_5x")
-	with patch.object(limits, "_native_symbols", return_value=symbols):
+	with patch.object(limits, "native_symbols", return_value=symbols):
 		return limits.collect_native(join_timeout=1, clock=clock, claude_login=login, claude_profile=profile, claude_refresher=refresher, anthropic_fetcher=body)
 
 
@@ -1137,7 +1359,7 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 		files = [{"token": "sk-ant-oat01-old", "expired": True}, {"token": "sk-ant-oat01-new", "expired": False}]
 		calls = []
 		symbols = CollectorTests.symbols(CollectorTests(), {}, calls)
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = limits.collect_native(join_timeout=1, claude_login=lambda clock: files.pop(0), claude_profile=lambda token: "default_claude_max_5x")
 		self.assertEqual((calls, self.network), ([("anthropic", {})], ["sk-ant-oat01-new"]))
 		# The recorded default read answered nothing, so the account reads as failed.
@@ -1168,10 +1390,10 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 			body = '{"claudeAiOauth": {"accessToken": "tok", "refreshToken": "r", "expiresAt": 2000000, "subscriptionType": "team", "rateLimitTier": "default_claude_max_5x"}}'
 			path.write_text(body, encoding="utf-8")
 			with patch.dict(limits.os.environ, {"CLAUDE_CONFIG_DIR": temp}):
-				self.assertEqual(limits._claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
-				self.assertTrue(limits._claude_code_login(clock=lambda: 3000.0)["expired"])
+				self.assertEqual(limits.claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
+				self.assertTrue(limits.claude_code_login(clock=lambda: 3000.0)["expired"])
 				path.write_text("{broken", encoding="utf-8")
-				self.assertIsNone(limits._claude_code_login())
+				self.assertIsNone(limits.claude_code_login())
 			path.write_text(body, encoding="utf-8")
 			self.assertEqual(path.read_text(encoding="utf-8"), body)
 
@@ -1181,7 +1403,7 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 			body = '{"claudeAiOauth": {"accessToken": "tok", "expiresAt": 2000000}}'
 			(Path(temp) / ".credentials.json").write_text(body, encoding="utf-8-sig")
 			with patch.dict(limits.os.environ, {"CLAUDE_CONFIG_DIR": temp}):
-				self.assertEqual(limits._claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
+				self.assertEqual(limits.claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
 
 
 def xai_jwt(tag):
@@ -1207,7 +1429,7 @@ def collect_xai(pool, body=lambda token: XAI_BODY, plan=lambda token: "X Premium
 		"_pool_entry_route_base_url": lambda provider, entry: entry.runtime_base_url, "_pool_entry_host": lambda provider, entry: entry.runtime_base_url,
 		"hermes_xai_user_agent": lambda: "Hermes-Agent/9.9.9", "_xai_access_token_is_expiring": lambda token, skew_seconds=0: token in expired,
 		"STATUS_EXHAUSTED": "exhausted", "list_profile_names": lambda: ["default"], **overrides})
-	with patch.object(limits, "_native_symbols", return_value=symbols), patch.object(limits, "_default_home", return_value=Path("/hermes-root" if root else "/hermes-root/profiles/work")), \
+	with patch.object(limits, "native_symbols", return_value=symbols), patch.object(limits, "_default_home", return_value=Path("/hermes-root" if root else "/hermes-root/profiles/work")), \
 			patch("hermes_constants.get_default_hermes_root", return_value=Path("/hermes-root")):
 		return limits.collect_native(join_timeout=1, clock=clock, claude_login=NO_CLAUDE, xai_fetcher=body, xai_profile=plan)
 

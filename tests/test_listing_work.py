@@ -90,8 +90,8 @@ class ProjectOwners(unittest.TestCase):
 
 	def test_a_draft_sync_flattens_the_catalog_once_whatever_its_number_of_drafts(self):
 		drafts = [{"session_id": f"d{index}", "text": "kept", "cwd": f"/work/repo/{index}"} for index in range(40)]
-		db = SimpleNamespace(close=lambda: None)
-		with patch.object(backend, "open_session_db", return_value=db), patch.object(backend, "card_projects", return_value=self.catalog):
+		# A synthetic store location: drafts need only its path, and no home is resolved.
+		with patch.object(backend, "session_db_path", return_value=Path("/synthetic/state.db")), patch.object(backend, "card_projects", return_value=self.catalog):
 			value = backend.native_drafts("default", drafts)
 		self.assertEqual(CountedProject.reads, len(self.catalog))
 		self.assertEqual({draft["project"]["id"] for draft in value}, {"outer"})

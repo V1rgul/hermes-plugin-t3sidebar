@@ -20,24 +20,15 @@ import uuid
 from typing import Annotated, Callable, Literal
 
 from types import SimpleNamespace
-from fastapi import APIRouter, HTTPException, Path as PathParameter, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path as PathParameter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 log = logging.getLogger(__name__)
 
 
-# Dashboard loads this file directly, without a reliable package name. Load exactly our fixed sibling ledger; no request or profile value controls code.
-_completion_spec = importlib.util.spec_from_file_location(
-	"hermes_t3sidebar_completion_state", Path(__file__).resolve().parents[1] / "completion_state.py")
-assert _completion_spec is not None and _completion_spec.loader is not None
-_completion_module = importlib.util.module_from_spec(_completion_spec)
-_completion_spec.loader.exec_module(_completion_module)
-CompletionStore = _completion_module.CompletionStore
-
-
 def _load_sibling(name, filename):
-	# Same fixed-path loading as the completion ledger: Usage page modules live beside it and are never chosen by a request.
+	# Dashboard loads this file directly, without a reliable package name. Load exactly our fixed sibling modules; no request or profile value controls code.
 	spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / filename)
 	assert spec is not None and spec.loader is not None
 	module = importlib.util.module_from_spec(spec)
@@ -45,6 +36,8 @@ def _load_sibling(name, filename):
 	return module
 
 
+_completion_module = _load_sibling("hermes_t3sidebar_completion_state", "completion_state.py")
+CompletionStore = _completion_module.CompletionStore
 usage_history = _load_sibling("hermes_t3sidebar_usage_history", "usage_history.py")
 usage_limits = _load_sibling("hermes_t3sidebar_shared_modules", "shared_modules.py").load_limits_module()
 banked_reset = _load_sibling("hermes_t3sidebar_banked_reset", "banked_reset.py")
@@ -60,8 +53,8 @@ def session_db_path() -> Path:
 	return get_hermes_home() / "state.db"
 
 
-def open_session_db(profile, *, read_only=True):
-	"""The served profile's session store through Hermes's public storage interface, read-only. ``profile`` is already asserted to be the served one by every caller; any failure to open is a generic 503."""
+def open_session_db(profile):
+	"""The served profile's session store through Hermes's public storage interface, always read-only. ``profile`` is already asserted to be the served one by every caller; any failure to open is a generic 503."""
 	path = session_db_path()
 	try:
 		# Hermes creates and migrates the store when the profile's gateway starts; an empty file was never initialized.
@@ -107,8 +100,15 @@ def ensure_limits_sampler():
 	return usage_limits.start_limits_sampler(usage_limits.LimitsStore(default_limits_path()))
 
 
-SESSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+# The completion ledger's definition. session_drafts keeps an identical copy: it is loaded by file path, outside any package, so it cannot import the ledger.
+SESSION_ID_PATTERN = _completion_module.SESSION_ID_PATTERN
 SessionId = Annotated[str, PathParameter(pattern=SESSION_ID_PATTERN, max_length=256)]
+
+
+def is_session_id(value):
+	return isinstance(value, str) and re.fullmatch(SESSION_ID_PATTERN, value) is not None
+
+
 Action = Literal["settle", "restore", "snooze", "pin", "unpin", "ack_wake", "ack_done"]
 
 
@@ -330,7 +330,7 @@ class HermesT3SidebarStore:
 
 		Delivery receipts stay, so a replayed end of their turns still cannot bring a Done back. Creates neither the store nor a table.
 		"""
-		if any(not isinstance(sid, str) or re.fullmatch(SESSION_ID_PATTERN, sid) is None for sid in session_ids):
+		if not all(is_session_id(sid) for sid in session_ids):
 			raise ValueError("invalid session id")
 		if not session_ids or not self.path.is_file():
 			return
@@ -350,7 +350,7 @@ class HermesT3SidebarStore:
 			connection.close()
 
 	def mutate(self, session_id: str, body: SessionAction) -> dict:
-		if not isinstance(session_id, str) or re.fullmatch(SESSION_ID_PATTERN, session_id) is None:
+		if not is_session_id(session_id):
 			raise ValueError("invalid session id")
 		return self._transaction(session_id, body)
 
@@ -649,6 +649,20 @@ def runtime_message_count(live_count, stored_count=None):
 	return max(counts) if counts else None
 
 
+def require_actor(request, actor, home, capability, *, missing):
+	"""The profile boundary of every native entry point: an actor whose profile path is absolute and resolves to the served ``home``, a native HTTP grant (when the request carries one) for that same home, and ``capability``. A missing actor is refused with ``missing``, a (status, code) pair each caller keeps as its contract; the other refusals are 403."""
+	if actor is None:
+		raise HTTPException(*missing)
+	owner = Path(actor.profile_id)
+	if not owner.is_absolute() or owner.resolve() != home:
+		raise HTTPException(403, "profile_mismatch")
+	native = getattr(request.state, "native_http_principal", None)
+	if native is not None and native.get("profile_id") != str(home):
+		raise HTTPException(403, "profile_mismatch")
+	if capability not in actor.capabilities:
+		raise HTTPException(403, "permission_denied")
+
+
 def standalone_runtime(request, profile, actor):
 	# Version-sensitive standalone seam: use ONLY this process's already-loaded
 	# server and the native exact-home snapshot, never import a fresh registry or
@@ -657,18 +671,9 @@ def standalone_runtime(request, profile, actor):
 	from hermes_constants import get_hermes_home
 
 	home = get_hermes_home().resolve()
-	if actor is None:
-		raise HTTPException(503, "session_authority_unavailable")
-	owner = Path(actor.profile_id)
-	if not owner.is_absolute() or owner.resolve() != home:
-		raise HTTPException(403, "profile_mismatch")
 	# The installed standalone resolver does not check a native grant's home
-	# (its authority-backed branch does), so retain that boundary here too.
-	native = getattr(request.state, "native_http_principal", None)
-	if native is not None and native.get("profile_id") != str(home):
-		raise HTTPException(403, "profile_mismatch")
-	if "session:read" not in actor.capabilities:
-		raise HTTPException(403, "permission_denied")
+	# (its authority-backed branch does), so the guard retains that boundary here too.
+	require_actor(request, actor, home, "session:read", missing=(503, "session_authority_unavailable"))
 	server = sys.modules.get("tui_gateway.server")
 	if server is None:
 		raise HTTPException(503, "standalone_runtime_unavailable")
@@ -724,12 +729,12 @@ def standalone_runtime(request, profile, actor):
 	if not rows:
 		return {"sessions": []}
 	# Persisted source facts win; native empty drafts have no DB row yet, so retain their source captured during the same exact-home native mapping.
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		if Path(db.db_path).resolve().parent != home:
 			raise HTTPException(403, "profile_mismatch")
 		stored = stored_rows(db, {row["session_key"] for row in rows})
-		projects = card_projects(db)
+		projects = card_projects(db.db_path)
 		owners = project_owners(projects)
 		visible = []
 		for row in rows:
@@ -781,7 +786,7 @@ def authority_runtime_rows(db_path, rows):
 			and not runtime_retired(with_db, row)]
 		stored = stored_rows(with_db, {row.get("session_key") or row["id"] for row in rows})
 		rows = [row for row in rows if not subagent_run(stored.get(row.get("session_key") or row["id"]))]
-		projects = card_projects(with_db) if rows else []
+		projects = card_projects(db_path) if rows else []
 		owners = project_owners(projects)
 		result = []
 		for row in rows:
@@ -849,15 +854,10 @@ async def native_runtime(request, profile):
 
 	home = get_hermes_home().resolve()
 	db_path = authority_store_path(authority)
-	if (actor is None or not Path(actor.profile_id).is_absolute()
-		or Path(actor.profile_id).resolve() != home or authority.profile_id != str(home)
-		or db_path is None or db_path.parent != home):
+	# The authority's store is checked before the actor's capability: a foreign authority is a profile mismatch whatever the actor may do.
+	if authority.profile_id != str(home) or db_path is None or db_path.parent != home:
 		raise HTTPException(403, "profile_mismatch")
-	native = getattr(request.state, "native_http_principal", None)
-	if native is not None and native.get("profile_id") != str(home):
-		raise HTTPException(403, "profile_mismatch")
-	if "session:read" not in actor.capabilities:
-		raise HTTPException(403, "permission_denied")
+	require_actor(request, actor, home, "session:read", missing=(403, "profile_mismatch"))
 	# Narrow the native actor instead of naming its class, which Hermes renamed (Principal -> SessionActor) without an alias.
 	reader = dataclasses.replace(actor, capabilities=frozenset({"session:read"}))
 	connection = SimpleNamespace(authority=authority, actor=reader)
@@ -870,6 +870,7 @@ async def native_runtime(request, profile):
 		# Unknown, never idle.
 		owed = None
 		log.debug("Gateway process watchers unavailable (%s)", type(exc).__name__)
+	# One row after another, deliberately: the worker thread asyncio.to_thread starts for a read cannot be cancelled, so concurrent rows would need a drain that also survives a later cancellation of the request. Two such designs failed review, the gain was only measured with a 50 ms stub read, and each request held up to four executor threads.
 	for row in value["sessions"]:
 		# Unknown until read below; unknown never means idle.
 		row["running_subagents"] = row["awaiting_processes"] = row["compacting"] = None
@@ -895,12 +896,11 @@ LIST_FIELDS = frozenset({"id", "source", "archived", "resolved_id", "title", "pr
 	"last_active", "started_at", "updated_at", "message_count", "unread", "_lineage_root_id", "_lineage_ids"})
 
 
-def card_projects(db):
-	"""Read this store's catalog once, without schema initialization or home lookup."""
-	db_path = getattr(db, "db_path", None)
-	if db_path is None:
+def card_projects(store_path):
+	"""Read the catalog beside this session store once, without opening the store, schema initialization or home lookup."""
+	if store_path is None:
 		return []
-	path = Path(db_path).resolve().parent / "projects.db"
+	path = Path(store_path).resolve().parent / "projects.db"
 	if not path.is_file():
 		return []
 	try:
@@ -1023,7 +1023,7 @@ def card_rows(db, rows):
 	billing_ids = {sid for row, provider in zip(rows, providers) if provider is None
 		for sid in [row["id"], *(row.get("_lineage_ids") or [])]}
 	billing = card_billing_providers(db, billing_ids) if billing_ids else {}
-	projects = card_projects(db) if rows else []
+	projects = card_projects(getattr(db, "db_path", None)) if rows else []
 	owners = project_owners(projects)
 	result = []
 	for row, tip, provider in zip(rows, tips, providers):
@@ -1051,6 +1051,11 @@ def card_rows(db, rows):
 	return result
 
 
+def row_aliases(row):
+	"""Every id a native listing row stands for: its own, its compression root and its lineage segments (absent ones as None)."""
+	return (row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or []))
+
+
 def native_listing(db, offset, limit, organized_ids, archived_only, excluded, trust_exhaustion):
 	"""The native page plus organized conversations outside it, keyed by compression root, and whether a short page's exhaustion stood in for an exact-ID search; with ``trust_exhaustion`` false it never does. The caller proves that its reads saw one generation."""
 	page = db.list_sessions_rich(limit=limit, offset=offset, include_archived=False, archived_only=archived_only, include_hidden=False, exclude_sources=excluded)
@@ -1058,8 +1063,7 @@ def native_listing(db, offset, limit, organized_ids, archived_only, excluded, tr
 	# Organization may be stored under any native compression/reset alias,
 	# not only the root used to deduplicate output. Cover newly backfilled
 	# aliases too, so multiple organized segments do not repeat rich queries.
-	covered = {sid for row in page for sid in
-		(row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or [])) if sid}
+	covered = {sid for row in page for sid in row_aliases(row) if sid}
 	relied = False
 	if offset == 0 and not archived_only:
 		pending = set(organized_ids) - covered
@@ -1070,8 +1074,7 @@ def native_listing(db, offset, limit, organized_ids, archived_only, excluded, tr
 		# unbounded history scan or a raw-ID visibility approximation.
 		if len(page) == limit and len(pending) >= 32:
 			lookahead = db.list_sessions_rich(limit=500, offset=limit, include_archived=False, include_hidden=False, exclude_sources=excluded)
-			lookahead_matches = {sid: row for row in lookahead for sid in
-				(row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or [])) if sid in pending}
+			lookahead_matches = {sid: row for row in lookahead for sid in row_aliases(row) if sid in pending}
 			# A short page exhausts this same native filtered listing. Full
 			# pages retain exact-ID recovery beyond the bounded lookahead.
 			exhausted = trust_exhaustion and len(lookahead) < 500
@@ -1092,7 +1095,7 @@ def native_listing(db, offset, limit, organized_ids, archived_only, excluded, tr
 					matches = db.list_sessions_rich(limit=500, offset=match_offset, id_query=sid, include_archived=False, include_hidden=False, exclude_sources=excluded)
 				found = False
 				for row in matches:
-					ids = {row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or [])}
+					ids = set(row_aliases(row))
 					if sid in ids:
 						rows[row.get("_lineage_root_id") or row["id"]] = row
 						covered.update(value for value in ids if value)
@@ -1108,7 +1111,7 @@ def native_sessions(profile, offset, limit, organized_ids, archived_only=False):
 
 	# The read-only store never migrates or repairs. Native rich projection
 	# owns compression roots, project/branch inheritance and visibility.
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		# A short page's exhaustion stands in for exact-ID searches only when admission, lookahead and backfill saw one generation, so a concurrent archive/reset cannot invalidate it halfway through the response. The snapshot proves that afterwards (with or without one read transaction); when it fails, the listing is read again with exact-ID recovery.
 		for trust_exhaustion in (True, False):
@@ -1129,12 +1132,12 @@ def native_archives(profile, offset, limit):
 def native_archive(profile, session_id):
 	"""Read an exact stored ID, never a title/key/substring or lineage alias."""
 
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
-		row = db.get_session(session_id)
-		if row is None:
+		archived = db.session_archived(session_id)
+		if archived is None:
 			raise HTTPException(404, "session_not_found")
-		return {"id": session_id, "archived": bool(row["archived"])}
+		return {"id": session_id, "archived": bool(archived)}
 	finally:
 		db.close()
 
@@ -1142,13 +1145,13 @@ def native_archive(profile, session_id):
 def native_workspace(profile, session_id):
 	"""Exact stored segment facts after a native move; no resume/title/alias resolution."""
 
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		row = db.get_session(session_id)
 		if row is None:
 			raise HTTPException(404, "session_not_found")
 		return {"id": session_id, **{key: row.get(key) for key in ("cwd", "git_branch", "git_repo_root")},
-			"project": card_project(row.get("cwd"), card_projects(db))}
+			"project": card_project(row.get("cwd"), card_projects(getattr(db, "db_path", None)))}
 	finally:
 		db.close()
 
@@ -1168,7 +1171,7 @@ def tokens_sum(rows):
 def session_stats(db, session_id):
 	"""The session menu's figures for a conversation's stored segments and its delegated subagents, and nothing else."""
 	connection = db.connection
-	if db.get_session(session_id) is None:
+	if not db.session_exists(session_id):
 		raise HTTPException(404, "session_not_found")
 	chain = list(dict.fromkeys(db.compression_lineage(session_id) or [session_id]))
 	# A private cursor, so the native connection keeps its own row factory.
@@ -1237,7 +1240,7 @@ def session_stats(db, session_id):
 
 def native_session_stats(profile, session_id):
 	"""Exact stored session id, read-only; no resume/title/alias resolution."""
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		return {"id": session_id, **session_stats(db, session_id)}
 	finally:
@@ -1256,16 +1259,7 @@ def native_control_guard(request, profile, unavailable):
 
 	home = get_hermes_home().resolve()
 	authority, actor = _session_mutation_context(request, profile)
-	if actor is None:
-		raise HTTPException(503, unavailable)
-	owner = Path(actor.profile_id)
-	if not owner.is_absolute() or owner.resolve() != home:
-		raise HTTPException(403, "profile_mismatch")
-	native = getattr(request.state, "native_http_principal", None)
-	if native is not None and native.get("profile_id") != str(home):
-		raise HTTPException(403, "profile_mismatch")
-	if "session:control" not in actor.capabilities:
-		raise HTTPException(403, "permission_denied")
+	require_actor(request, actor, home, "session:control", missing=(503, unavailable))
 	if authority is not None:
 		db_path = authority_store_path(authority)
 		if authority.profile_id != str(home) or db_path is None or db_path.parent != home:
@@ -1276,10 +1270,9 @@ def native_control_guard(request, profile, unavailable):
 def native_title(profile, session_id):
 	"""Exact read-only stored title; never resolve titles, prefixes or aliases."""
 
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
-		row = db.get_session(session_id)
-		return None if row is None else row.get("title")
+		return db.session_title(session_id)
 	finally:
 		db.close()
 
@@ -1293,7 +1286,7 @@ def native_delete_snapshot(profile, session_id):
 def native_delete_snapshots(profile, session_ids):
 	"""native_delete_snapshot of each id, in order, through one opening of the store."""
 
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		snapshots = []
 		for session_id in session_ids:
@@ -1333,7 +1326,7 @@ async def native_delete(request, profile, session_id, body):
 			or type(result.get("execution_generation")) is not int
 			or result["execution_generation"] != body.expected_generation
 			or not isinstance(deleted_ids, list) or session_id not in deleted_ids
-			or any(not isinstance(sid, str) or re.fullmatch(SESSION_ID_PATTERN, sid) is None for sid in deleted_ids)
+			or not all(is_session_id(sid) for sid in deleted_ids)
 			or len(set(deleted_ids)) != len(deleted_ids)):
 			raise HTTPException(503, "native_delete_receipt_invalid")
 	snapshots = await asyncio.to_thread(native_delete_snapshots, profile, deleted_ids)
@@ -1354,11 +1347,7 @@ def native_drafts(profile, drafts):
 	if not any(draft["text"] is not None and draft["cwd"] for draft in drafts):
 		return [{**draft, "project": None} for draft in drafts]
 	try:
-		db = open_session_db(profile)
-		try:
-			projects = card_projects(db)
-		finally:
-			db.close()
+		projects = card_projects(session_db_path())
 	except Exception:
 		projects = []
 	owners = project_owners(projects)
@@ -1407,12 +1396,32 @@ async def native_rename(request, profile, session_id, body):
 	return {"ok": True, "profile": profile, "session_id": session_id, "title": title}
 
 
+async def no_store(response: Response):
+	"""Every route's dependency: answers are live, per-profile state. FastAPI merges the headers of this response into each successful answer, exactly as the routes' own Response parameter did; an error it raises carries its own headers. Asynchronous, so setting a header never waits for a worker thread."""
+	response.headers["Cache-Control"] = "no-store"
+
+
+class unavailable:
+	"""A route body's failure mapping: an HTTPException passes through, any other Exception becomes 503 ``code``, and cancellation (a BaseException) propagates."""
+
+	def __init__(self, code):
+		self.code = code
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, kind, error, traceback):
+		if kind is not None and issubclass(kind, Exception) and not issubclass(kind, HTTPException):
+			raise HTTPException(503, self.code) from error
+		return False
+
+
 def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None) -> APIRouter:
 	"""Inject a temporary path and clock for tests; production accepts neither over HTTP.
 
 	``limits_sampler`` is a zero-argument starter returning the running sampler. Only the module-level production router passes one, so routers built by tests never sample live provider limits. ``limits_redeemer`` replaces the banked-reset redemption and ``anthropic_redeemer`` the Anthropic reset claim, so tests never reach Codex or Anthropic.
 	"""
-	api = APIRouter()
+	api = APIRouter(dependencies=[Depends(no_store)])
 	# Exposed so tests can assert which router samples without starting it.
 	api.t3sidebar_limits_sampler = limits_sampler
 
@@ -1443,28 +1452,21 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return profile
 
 	@api.get("/environment")
-	def get_environment(request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
+	def get_environment(request: Request):
 		return {"profile": listing_profile(request), "home": str(Path.home())}
 
 	@api.get("/runtime")
-	async def get_runtime(request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	async def get_runtime(request: Request):
+		with unavailable("native_runtime_unavailable"):
 			profile = listing_profile(request)
 			# Desktop polls this route constantly, so the sampler starts with the first connected client after a backend restart and then keeps sampling while Desktop is closed.
 			sampler()
 			value = await (runtime_reader or native_runtime)(request, profile)
 			return {**value, "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_runtime_unavailable") from exc
 
 	@api.get("/sessions")
-	def get_sessions(request: Request, response: Response, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_sessions(request: Request, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
+		with unavailable("native_session_listing_unavailable"):
 			profile = listing_profile(request, ("offset", "limit"))
 			if offset == 0:
 				ids = store().organized_ids()
@@ -1472,90 +1474,51 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 				ids = ()
 			value = (sessions_reader or native_sessions)(profile, offset, limit, ids)
 			return {**value, "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_session_listing_unavailable") from exc
 
 	@api.get("/archives")
-	def get_archives(request: Request, response: Response, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_archives(request: Request, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
+		with unavailable("native_archive_listing_unavailable"):
 			profile = listing_profile(request, ("offset", "limit"))
 			value = (archives_reader or native_archives)(profile, offset, limit)
 			return {**value, "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_archive_listing_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/archive")
-	def get_archive(session_id: SessionId, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_archive(session_id: SessionId, request: Request):
+		with unavailable("native_archive_state_unavailable"):
 			profile = listing_profile(request)
 			value = (archive_reader or native_archive)(profile, session_id)
 			return {"profile": profile, "id": session_id, "archived": value["archived"]}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_archive_state_unavailable") from exc
 
 	@api.post("/sessions/{session_id}/archive")
-	async def set_archive(session_id: SessionId, body: SessionArchive, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	async def set_archive(session_id: SessionId, body: SessionArchive, request: Request):
+		with unavailable("native_archive_unavailable"):
 			profile = listing_profile(request)
 			return await native_set_archived(request, profile, session_id, body)
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_archive_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/snapshot")
-	def get_delete_snapshot(session_id: SessionId, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_delete_snapshot(session_id: SessionId, request: Request):
+		with unavailable("native_session_snapshot_unavailable"):
 			profile = listing_profile(request)
 			return {**native_delete_snapshot(profile, session_id), "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_session_snapshot_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/workspace")
-	def get_workspace(session_id: SessionId, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_workspace(session_id: SessionId, request: Request):
+		with unavailable("native_workspace_state_unavailable"):
 			profile = listing_profile(request)
 			return {**native_workspace(profile, session_id), "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_workspace_state_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/stats")
-	def get_stats(session_id: SessionId, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_stats(session_id: SessionId, request: Request):
+		with unavailable("native_session_stats_unavailable"):
 			profile = listing_profile(request)
 			return {**native_session_stats(profile, session_id), "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_session_stats_unavailable") from exc
 
 	@api.post("/sessions/{session_id}/delete")
-	async def delete_session(session_id: SessionId, body: SessionDelete, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	async def delete_session(session_id: SessionId, body: SessionDelete, request: Request):
+		# Ambiguous failures must retain the original request for exact retry.
+		with unavailable("native_delete_unavailable"):
 			profile = listing_profile(request)
 			value = await native_delete(request, profile, session_id, body)
-		except HTTPException:
-			raise
-		except Exception as exc:
-			# Ambiguous failures must retain the original request for exact retry.
-			raise HTTPException(503, "native_delete_unavailable") from exc
 		try:
 			# A deleted session's draft would otherwise come back as a card that reopens it in a new session.
 			await asyncio.to_thread(drafts().delete, value["deleted_ids"])
@@ -1570,46 +1533,30 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return value
 
 	@api.post("/drafts/sync")
-	def sync_drafts(body: DraftSync, request: Request, response: Response):
+	def sync_drafts(body: DraftSync, request: Request):
 		# One call per client every sync slot: its changes go up, everything changed since its cursor comes back.
-		response.headers["Cache-Control"] = "no-store"
-		try:
+		with unavailable("drafts_sync_failed"):
 			profile = listing_profile(request)
 			value = drafts().sync(body.since, [change.model_dump(exclude_none=True) for change in body.changes], body.sent_at)
 			return {**value, "profile": profile, "drafts": native_drafts(profile, value["drafts"])}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "drafts_sync_failed") from exc
 
 	@api.post("/sessions/{session_id}/title")
-	async def rename_session(session_id: SessionId, body: SessionTitle, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	async def rename_session(session_id: SessionId, body: SessionTitle, request: Request):
+		with unavailable("native_rename_unavailable"):
 			profile = listing_profile(request)
 			return await native_rename(request, profile, session_id, body)
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_rename_unavailable") from exc
 
 	@api.get("/state", response_model=FlowState)
-	def get_state(request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
+	def get_state(request: Request):
 		listing_profile(request)
 		return store().state()
 
 	@api.post("/sessions/{session_id}", response_model=FlowState)
-	def update_session(session_id: SessionId, body: SessionAction, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
+	def update_session(session_id: SessionId, body: SessionAction, request: Request):
 		profile = listing_profile(request)
 		if body.action in ("pin", "snooze"):
-			try:
+			with unavailable("native_archive_state_unavailable"):
 				archive = (archive_reader or native_archive)(profile, session_id)
-			except HTTPException:
-				raise
-			except Exception as exc:
-				raise HTTPException(503, "native_archive_state_unavailable") from exc
 			if archive.get("id") != session_id or type(archive.get("archived")) is not bool:
 				raise HTTPException(503, "native_archive_state_unavailable")
 			if archive["archived"]:
@@ -1617,8 +1564,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return store().mutate(session_id, body)
 
 	@api.get("/usage/history")
-	async def get_usage_history(request: Request, response: Response, days: int = Query(7), tz: str = Query("UTC", min_length=1, max_length=64)):
-		response.headers["Cache-Control"] = "no-store"
+	async def get_usage_history(request: Request, days: int = Query(7), tz: str = Query("UTC", min_length=1, max_length=64)):
 		profile = listing_profile(request, ("days", "tz"))
 		db_path = history_db_path if history_db_path is not None else default_history_db_path(profile)
 		try:
@@ -1631,8 +1577,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return {**value, "profile": profile}
 
 	@api.get("/usage/limits")
-	def get_usage_limits(request: Request, response: Response, hours: int = Query(168, ge=1, le=usage_limits.MAX_HOURS)):
-		response.headers["Cache-Control"] = "no-store"
+	def get_usage_limits(request: Request, hours: int = Query(168, ge=1, le=usage_limits.MAX_HOURS)):
 		profile = listing_profile(request, ("hours",))
 		running = sampler()
 		limits_store = usage_limits.LimitsStore(limits_path if limits_path is not None else default_limits_path(), clock)
@@ -1647,7 +1592,6 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	@api.post("/usage/limits/collect")
 	async def collect_usage_limits(request: Request, response: Response):
 		# The page's Refresh: read every provider now, through the sampler, whose cooldown (shared by every client) refuses a collection started too soon after the previous one.
-		response.headers["Cache-Control"] = "no-store"
 		profile = listing_profile(request)
 		running = sampler()
 		if running is None:
@@ -1666,8 +1610,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return {**value, "profile": profile}
 
 	@api.post("/usage/limits/redeem")
-	async def redeem_banked_reset(body: BankedResetRedeem, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
+	async def redeem_banked_reset(body: BankedResetRedeem, request: Request):
 		profile = listing_profile(request)
 		if (body.provider == "anthropic") != (body.grant is not None):
 			raise HTTPException(422, "grant_mismatch")

@@ -394,7 +394,7 @@ class BackendTests(unittest.TestCase):
 			db._conn.commit()
 		before = path.read_bytes()
 		with patch.object(backend, "session_db_path", return_value=path):
-			with closing(backend.open_session_db("default", read_only=True)) as db:
+			with closing(backend.open_session_db("default")) as db:
 				self.assertEqual(db.get_session("s1")["source"], "cli")
 				with self.assertRaises(sqlite3.OperationalError):
 					db.connection.execute("DELETE FROM sessions")
@@ -405,7 +405,7 @@ class BackendTests(unittest.TestCase):
 				missing.touch()
 			with patch.object(backend, "session_db_path", return_value=missing):
 				with self.assertRaises(HTTPException) as raised:
-					backend.open_session_db("default", read_only=True)
+					backend.open_session_db("default")
 			self.assertEqual((raised.exception.status_code, raised.exception.detail), (503, "session_store_unavailable"))
 
 	def test_no_native_history_mutation_or_execution_dependencies(self):
@@ -438,7 +438,6 @@ class BackendTests(unittest.TestCase):
 		self.assertTrue(all(isinstance(node.ctx, ast.Load) for node in registry_reads))
 		self.assertNotIn("session_mutations", source)
 		self.assertNotIn("read_only=False", source)
-		self.assertIn("read_only=True", source)
 		self.assertNotIn("ATTACH", source)
 		# The served profile's store is named in one place only and opened through the plugin's read-only native reader.
 		self.assertEqual(source.count('"state.db"'), 1)

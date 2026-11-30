@@ -38,6 +38,28 @@ class NativeStore:
 		record = self.store.sessions.get(session_id)
 		return None if record is None else record.as_session_row()
 
+	def session_archived(self, session_id):
+		"""Whether the row of an exact id is archived, or None when no row has that id. Reads the listing columns only, not the stored prompt and tool snapshots ``get_session`` joins."""
+		try:
+			row = self.store.sessions.list_row(session_id)
+		except ValueError:
+			# A listing column that does not convert, such as a stored instant that is not a number (list_row's float()), fails the narrow read where the full record tolerates it: answer as the full read does, its own error included. The fallback is a second observation of the store, accepted only for such a row: store contention propagates as at the base, which answered 503 for it, and is not retried here; a missing column or any other storage error propagates too.
+			record = self.get_session(session_id)
+			return None if record is None else bool(record["archived"])
+		return None if row is None else row.archived
+
+	def session_exists(self, session_id):
+		"""Whether a row has exactly this id, read like ``session_archived``."""
+		try:
+			return self.store.sessions.list_row(session_id) is not None
+		except ValueError:
+			# Same case and same limit as in session_archived: only a listing column that does not convert.
+			return self.get_session(session_id) is not None
+
+	def session_title(self, session_id):
+		"""The stored title of an exact id; None when it is untitled or absent."""
+		return self.store.sessions.get_title(session_id)
+
 	def list_sessions_rich(self, *, limit, offset=0, id_query=None, include_archived=False, archived_only=False, include_hidden=False, exclude_sources=()):
 		"""Native rich listing, newest activity first, with compact rows and compression tips projected onto their roots, as the retired ``SessionDB.list_sessions_rich`` returned it. ``id_query`` is a substring match."""
 		from persistence.conversation.sessions import SessionOrder, SessionQuery, SessionWindow

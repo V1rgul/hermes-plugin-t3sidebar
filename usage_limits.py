@@ -83,7 +83,7 @@ _CLAUDE_VERSION = {"checked": float("-inf"), "version": None}
 _CLAUDE_VERSION_LOCK = threading.Lock()
 # Reset kinds as Claude Code groups its grants: one that gives back weekly usage is a Fable reset, else its declared type, else what it clears.
 RESET_KINDS = ("session", "weekly", "fable", "full")
-_GRANT_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,40}$")
+GRANT_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,40}$")
 _SLUG_PATTERN = re.compile(r"^[a-z0-9_]{1,40}$")
 MAX_GRANTS = 16
 # The windows Hermes maps from Anthropic's usage body, with Hermes's labels so their keys stay those of samples recorded through Hermes.
@@ -255,7 +255,7 @@ def normalize_credits(payload, now=None):
 
 def pool_credits_available(symbols=None):
 	"""Whether this Hermes still has the private Codex helpers the per-account credit lists need; without them no list is read."""
-	symbols = _native_symbols() if symbols is None else symbols
+	symbols = native_symbols() if symbols is None else symbols
 	return symbols.get("_codex_backend_urls") is not None and symbols.get("_codex_headers") is not None
 
 
@@ -369,7 +369,7 @@ def anthropic_reset_grants(payload):
 		return result
 	cooling = isinstance(block.get("cooldown_until"), str) and bool(block["cooldown_until"])
 	for grant in (block.get("grants") if isinstance(block.get("grants"), list) else [])[:MAX_GRANTS]:
-		if not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or not _GRANT_ID_PATTERN.fullmatch(grant["id"]):
+		if not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or not GRANT_ID_PATTERN.fullmatch(grant["id"]):
 			continue
 		left = grant.get("resets_left")
 		if grant.get("paused") is True or not isinstance(left, int) or isinstance(left, bool) or not 0 < left <= 1000:
@@ -583,7 +583,7 @@ def xai_snapshot(payload, fetched_at):
 # ─── Native adapters: every private Hermes symbol is imported here and degrades to None. ───
 
 
-def _native_symbols():
+def native_symbols():
 	symbols = {}
 
 	def take(module, name):
@@ -608,7 +608,7 @@ def _native_symbols():
 	return symbols
 
 
-def _claude_code_login(clock=time.time):
+def claude_code_login(clock=time.time):
 	"""Claude Code's OAuth login on this host as {token, expired}, or None. Read-only: honours CLAUDE_CONFIG_DIR like the CLI; refreshing is left to Hermes."""
 	config = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
 	path = (Path(config).expanduser() if config else Path.home() / ".claude") / ".credentials.json"
@@ -675,7 +675,7 @@ def _collect_claude_code(symbols, clock, login_reader, profile_fetcher=_fetch_cl
 		login.clear()
 
 
-def _route(symbols, provider, entry):
+def account_route(symbols, provider, entry):
 	"""(base_url, host) Hermes's model picker uses for this entry; only called once both helpers are known present."""
 	return symbols["_pool_entry_route_base_url"](provider, entry), symbols["_pool_entry_host"](provider, entry)
 
@@ -760,12 +760,12 @@ def _token_fingerprint(token):
 	return "fp:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
 
-def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher=None, claude_login=_claude_code_login, claude_profile=_fetch_claude_profile_plan, claude_refresher=None, anthropic_fetcher=None, xai_fetcher=None, xai_profile=None):
+def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher=None, claude_login=claude_code_login, claude_profile=_fetch_claude_profile_plan, claude_refresher=None, anthropic_fetcher=None, xai_fetcher=None, xai_profile=None):
 	"""Read every account of the vetted pooled providers: Codex through Hermes's read-only per-credential fetch, Anthropic and xAI Grok with their own usage reads.
 
 	Must run inside the target home's context: Hermes keys auth.json on the active home.
 	"""
-	symbols = _native_symbols()
+	symbols = native_symbols()
 	read_pool = symbols["read_credential_pool"]
 	if read_pool is None:
 		raise RuntimeError("unavailable")
@@ -846,7 +846,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 					account["error"] = "no_credential"
 					reading["accounts"].append(account)
 					continue
-				base_url, host = _route(symbols, provider, entry)
+				base_url, host = account_route(symbols, provider, entry)
 			except Exception:
 				account["error"] = "internal_error"
 				reading["accounts"].append(account)
@@ -899,7 +899,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 					entry = symbols["PooledCredential"].from_dict("xai-oauth", row)
 					dead = symbols["STATUS_DEAD"] is not None and getattr(entry, "last_status", None) == symbols["STATUS_DEAD"]
 					token = str(entry.runtime_api_key or "").strip()
-					base_url, host = _route(symbols, "xai-oauth", entry)
+					base_url, host = account_route(symbols, "xai-oauth", entry)
 				except Exception:
 					account["error"] = "internal_error"
 					continue
@@ -1101,12 +1101,15 @@ class LimitsStore:
 				raise
 
 	@contextmanager
-	def _reader(self):
+	def _reader(self, snapshot=False):
 		if not self.path.exists():
 			yield None
 			return
 		# mode=rw: never create the file from a read, but still able to open a WAL database whose -shm was cleaned up on close.
 		with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=rw", uri=True, timeout=30)) as connection:
+			if snapshot:
+				# One read transaction, so every read through this connection sees the same state of the store; closing the connection ends it.
+				connection.execute("BEGIN")
 			tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 			yield connection if "limit_samples" in tables else None
 
@@ -1216,10 +1219,12 @@ class LimitsStore:
 
 	def read_status(self):
 		with self._reader() as connection:
-			if connection is None:
-				return None
-			row = connection.execute(
-				"SELECT interval_s, started_at, last_run_at, last_error FROM limit_sampler_status WHERE id = 1").fetchone()
+			return None if connection is None else self._status(connection)
+
+	@staticmethod
+	def _status(connection):
+		row = connection.execute(
+			"SELECT interval_s, started_at, last_run_at, last_error FROM limit_sampler_status WHERE id = 1").fetchone()
 		if row is None:
 			return None
 		return {"interval_s": row[0], "started_at": row[1], "last_run_at": row[2], "last_error": row[3]}
@@ -1227,57 +1232,55 @@ class LimitsStore:
 	def read_rows(self, since=None):
 		"""Rows from ``since`` on, extended back per account to its newest window sample (or newest row without any) so the latest windows, label, priority and error stay exact for accounts that stopped sampling; ``None`` reads everything."""
 		with self._reader() as connection:
-			if connection is None:
-				return [], {}
-			columns = ("SELECT t, provider, account_id, account_label, priority, plan, banked_resets, window_key, window_label, "
-				"window_seconds, scope, model, used_percent, resets_at, error FROM limit_samples")
-			order = " ORDER BY provider, account_id, t, rowid"
-			if since is None:
-				rows = connection.execute(columns + order).fetchall()
-			else:
-				# Each account's own floor, so one account that stopped long ago does not pull every other account's older rows in; both lookups and the range read walk the (provider, account_id, t) index.
-				rows = connection.execute(
-					"SELECT s.t, s.provider, s.account_id, s.account_label, s.priority, s.plan, s.banked_resets, s.window_key, s.window_label, "
-					"s.window_seconds, s.scope, s.model, s.used_percent, s.resets_at, s.error "
-					"FROM (SELECT DISTINCT provider, account_id FROM limit_samples) a JOIN limit_samples s "
-					"ON s.provider = a.provider AND s.account_id = a.account_id AND s.t >= MIN(?, COALESCE("
-					"(SELECT w.t FROM limit_samples w WHERE w.provider = a.provider AND w.account_id = a.account_id AND w.window_key IS NOT NULL ORDER BY w.t DESC LIMIT 1), "
-					"(SELECT MAX(m.t) FROM limit_samples m WHERE m.provider = a.provider AND m.account_id = a.account_id))) "
-					"ORDER BY s.provider, s.account_id, s.t, s.rowid", (since,)).fetchall()
-			statuses = {provider: error for provider, error in connection.execute("SELECT provider, error FROM limit_provider_status")}
+			return ([], {}) if connection is None else self._rows(connection, since)
+
+	@staticmethod
+	def _rows(connection, since):
+		columns = ("SELECT t, provider, account_id, account_label, priority, plan, banked_resets, window_key, window_label, "
+			"window_seconds, scope, model, used_percent, resets_at, error FROM limit_samples")
+		order = " ORDER BY provider, account_id, t, rowid"
+		if since is None:
+			rows = connection.execute(columns + order).fetchall()
+		else:
+			# Each account's own floor, so one account that stopped long ago does not pull every other account's older rows in; both lookups and the range read walk the (provider, account_id, t) index.
+			rows = connection.execute(
+				"SELECT s.t, s.provider, s.account_id, s.account_label, s.priority, s.plan, s.banked_resets, s.window_key, s.window_label, "
+				"s.window_seconds, s.scope, s.model, s.used_percent, s.resets_at, s.error "
+				"FROM (SELECT DISTINCT provider, account_id FROM limit_samples) a JOIN limit_samples s "
+				"ON s.provider = a.provider AND s.account_id = a.account_id AND s.t >= MIN(?, COALESCE("
+				"(SELECT w.t FROM limit_samples w WHERE w.provider = a.provider AND w.account_id = a.account_id AND w.window_key IS NOT NULL ORDER BY w.t DESC LIMIT 1), "
+				"(SELECT MAX(m.t) FROM limit_samples m WHERE m.provider = a.provider AND m.account_id = a.account_id))) "
+				"ORDER BY s.provider, s.account_id, s.t, s.rowid", (since,)).fetchall()
+		statuses = {provider: error for provider, error in connection.execute("SELECT provider, error FROM limit_provider_status")}
 		return rows, statuses
 
 	def read_account_extras(self):
-		"""(credits, reset grants) through one connection, as ``read_credits`` and ``read_reset_grants`` return them; a table missing from an older store reads empty."""
+		"""(credits, reset grants) through one connection: ``{(provider, account_id): (credits_fetched_at, credits_json, applicable_count)}`` and ``{(provider, account_id): (fetched_at, grants_json, weekly_share_used)}``; a table missing from an older store reads empty."""
 		with self._reader() as connection:
-			if connection is None:
-				return {}, {}
+			return ({}, {}) if connection is None else self._account_extras(connection)
 
-			def rows(sql):
-				# One statement each: a store created before a table existed fails the read instead of being checked first.
-				try:
-					return connection.execute(sql).fetchall()
-				except sqlite3.OperationalError:
-					return []
-			credits = {(provider, account_id): (fetched, text, applicable) for provider, account_id, fetched, text, applicable in rows(
-				"SELECT provider, account_id, credits_fetched_at, credits_json, applicable_count FROM limit_credits")}
-			grants = {(provider, account_id): (fetched, text, share) for provider, account_id, fetched, text, share in rows(
-				"SELECT provider, account_id, fetched_at, grants_json, weekly_share_used FROM limit_reset_grants")}
+	@staticmethod
+	def _account_extras(connection):
+		def rows(sql):
+			# One statement each: a store created before a table existed fails the read instead of being checked first.
+			try:
+				return connection.execute(sql).fetchall()
+			except sqlite3.OperationalError:
+				return []
+		credits = {(provider, account_id): (fetched, text, applicable) for provider, account_id, fetched, text, applicable in rows(
+			"SELECT provider, account_id, credits_fetched_at, credits_json, applicable_count FROM limit_credits")}
+		grants = {(provider, account_id): (fetched, text, share) for provider, account_id, fetched, text, share in rows(
+			"SELECT provider, account_id, fetched_at, grants_json, weekly_share_used FROM limit_reset_grants")}
 		return credits, grants
 
-	def read_reset_grants(self):
-		"""{(provider, account_id): (fetched_at, grants_json, weekly_share_used)}; empty for a store created before the table existed."""
-		return self.read_account_extras()[1]
-
-	def read_credits(self):
-		"""{(provider, account_id): (credits_fetched_at, credits_json, applicable_count)}; empty for a store created before the table existed."""
-		with self._reader() as connection:
+	def read_payload(self, since, *, status):
+		"""What ``limits_payload`` reads, from one connection and one snapshot: ``read_rows(since)``, ``read_account_extras()`` and, when ``status`` is true, ``read_status()``, as ``(rows, statuses, credits, grants, status)``."""
+		with self._reader(snapshot=True) as connection:
 			if connection is None:
-				return {}
-			if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'limit_credits'").fetchone() is None:
-				return {}
-			return {(provider, account_id): (fetched, text, applicable) for provider, account_id, fetched, text, applicable in connection.execute(
-				"SELECT provider, account_id, credits_fetched_at, credits_json, applicable_count FROM limit_credits")}
+				return [], {}, {}, {}, None
+			rows, statuses = self._rows(connection, since)
+			credits, grants = self._account_extras(connection)
+			return rows, statuses, credits, grants, self._status(connection) if status else None
 
 
 def _status_error(value):
@@ -1327,7 +1330,7 @@ def _credits_block(row, now):
 
 def _clean_grant(grant):
 	"""One reset as stored and sent: only its id, kind, count, expiry, usability, reason and what it clears."""
-	if not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or not _GRANT_ID_PATTERN.fullmatch(grant["id"]) or grant.get("kind") not in RESET_KINDS:
+	if not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or not GRANT_ID_PATTERN.fullmatch(grant["id"]) or grant.get("kind") not in RESET_KINDS:
 		return None
 	left = grant.get("resets_left")
 	if not isinstance(left, int) or isinstance(left, bool) or not 0 < left <= 1000:
@@ -1381,8 +1384,7 @@ def limits_payload(store, *, hours, now, sampler_status=None):
 	if now is None:
 		raise ValueError("now must be a finite epoch timestamp")
 	since = now - hours * 3600.0
-	rows, statuses = store.read_rows(since)
-	credit_rows, grant_rows = store.read_account_extras()
+	rows, statuses, credit_rows, grant_rows, stored_status = store.read_payload(since, status=sampler_status is None)
 	providers = {}
 
 	def provider_block(slug):
@@ -1434,7 +1436,7 @@ def limits_payload(store, *, hours, now, sampler_status=None):
 		logged_out = block["error"] == "logged_out"
 		result.append({**block, "error": None if logged_out else block["error"], "auth": "logged_out" if logged_out else "ok", "auth_reason": None, "accounts": accounts, "history": history})
 	if sampler_status is None:
-		sampler_status = store.read_status()
+		sampler_status = stored_status
 	return {"generated_at": now, "sampler": _sampler_block(sampler_status, now), "providers": result}
 
 
@@ -1547,6 +1549,59 @@ class _Admission:
 		self.flight = None
 
 
+class _Flight:
+	"""One admitted collection. Its outcome is stored before anyone waiting on it wakes, so the request that started it reads the result rather than an end without one."""
+
+	def __init__(self):
+		self._lock = threading.Lock()
+		self._done = threading.Event()
+		self._waiters = []
+		self.outcome = None
+
+	def is_set(self):
+		return self._done.is_set()
+
+	def wait(self, timeout=None):
+		return self._done.wait(timeout)
+
+	def set(self, outcome=None):
+		with self._lock:
+			if self._done.is_set():
+				return
+			self.outcome = outcome
+			self._done.set()
+			waiters, self._waiters = self._waiters, []
+		for loop, future in waiters:
+			try:
+				loop.call_soon_threadsafe(_wake, future)
+			except RuntimeError:
+				# That waiter's loop has closed; nobody is left to wake.
+				pass
+
+	async def wait_async(self):
+		"""Wait on the caller's event loop, woken by the thread that ends the collection; cancelling the wait leaves the collection alone."""
+		import asyncio
+
+		loop = asyncio.get_running_loop()
+		# Registered under the same lock as the end, so a waiter that arrives as it ends is either already done or still woken.
+		with self._lock:
+			if self._done.is_set():
+				return
+			future = loop.create_future()
+			self._waiters.append((loop, future))
+		try:
+			await future
+		finally:
+			with self._lock:
+				if (loop, future) in self._waiters:
+					self._waiters.remove((loop, future))
+
+
+def _wake(future):
+	if not future.done():
+		future.set_result(None)
+
+
 _ADMISSIONS_LOCK = threading.Lock()
 _ADMISSIONS = {}
 
@@ -1619,7 +1674,7 @@ class LimitsSampler:
 				spacing = self.cooldown_s if mode == "manual" else min(self.cooldown_s, self.interval_s)
 				if admission.began is not None and self.monotonic() - admission.began < spacing:
 					return ("cooldown" if mode == "manual" else "skipped"), None
-			admission.flight = threading.Event()
+			admission.flight = _Flight()
 			return "run", admission.flight
 
 	def is_running(self):
@@ -1683,21 +1738,26 @@ class LimitsSampler:
 
 	def _run_admitted(self, flight):
 		admission = self._admission()
+		outcome = None
 		try:
 			with admission.cond:
 				admission.began, admission.began_at = self.monotonic(), float(self.clock())
-			return self._collect_and_record()
+			outcome = self._collect_and_record()
+			return outcome
+		except BaseException as exc:
+			outcome = {"error": f"collector_failed:{type(exc).__name__}"}
+			raise
 		finally:
-			self._release(flight)
+			self._release(flight, outcome)
 
-	def _release(self, flight):
-		"""End an admitted collection, run or not: later callers may be admitted, and everyone waiting on it wakes."""
+	def _release(self, flight, outcome=None):
+		"""End an admitted collection, run or not: later callers may be admitted, and everyone waiting on it wakes, after ``outcome`` is stored on the flight."""
 		admission = self._admission()
 		with admission.cond:
 			if admission.flight is flight:
 				admission.flight = None
 			admission.cond.notify_all()
-		flight.set()
+		flight.set(outcome)
 
 	def _collect_and_record(self):
 		home = self.home or Path(self.home_resolver())
@@ -1741,17 +1801,15 @@ class LimitsSampler:
 		return self._collect_answer(decision, result)
 
 	async def collect_now_async(self):
-		"""``collect_now`` for the HTTP route. The collection runs in a thread of its own, started at once: it never waits in the executor that other routes share, and a cancelled request (a closed page) cannot stop it before it starts and releases its admission. Every request, the one that started it included, waits for its end on the event loop."""
-		import asyncio
-
+		"""``collect_now`` for the HTTP route. The collection runs in a thread of its own, started at once: it never waits in the executor that other routes share, and a cancelled request (a closed page) cannot stop it before it starts and releases its admission. Every request, the one that started it included, waits for its end on the event loop, woken by that thread; the one that started it reads the outcome the thread stored on the flight before waking anyone."""
 		decision, flight = self.admit("manual")
-		result = {}
 		if decision == "run":
 			def work():
 				try:
-					result.update(self._run_admitted(flight) or {})
-				except Exception as exc:
-					result["error"] = f"collector_failed:{type(exc).__name__}"
+					self._run_admitted(flight)
+				except Exception:
+					# Already stored on the flight as the collection's outcome.
+					pass
 			# Copies the request's context like asyncio.to_thread would, so profile-scoped values follow the collection.
 			thread = threading.Thread(target=contextvars.copy_context().run, args=(work,), name="t3sidebar-limits-collect", daemon=True)
 			try:
@@ -1760,6 +1818,5 @@ class LimitsSampler:
 				self._release(flight)
 				raise
 		if flight is not None:
-			while not flight.is_set():
-				await asyncio.sleep(0.2)
-		return self._collect_answer(decision, result)
+			await flight.wait_async()
+		return self._collect_answer(decision, flight.outcome if decision == "run" else None)

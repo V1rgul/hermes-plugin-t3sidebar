@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -9,6 +10,7 @@ from unittest.mock import MagicMock, Mock, patch
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
+import persistence.sqlite._holder as sqlite_holder
 from hermes_cli import projects_db
 
 from test_backend import backend
@@ -32,9 +34,8 @@ class NativeArchives(unittest.TestCase):
 		self.addCleanup(client.close)
 		return client
 
-	def open_db(self, profile, *, read_only):
+	def open_db(self, profile):
 		self.assertEqual(profile, self.profile)
-		self.assertIs(read_only, True)
 		return NativeStore(self.db_path)
 
 	def test_compressed_archive_rich_metadata_and_restore_readback_are_readonly(self):
@@ -128,19 +129,178 @@ class NativeArchives(unittest.TestCase):
 			for endpoint in ("/archives", "/sessions/target/archive"):
 				self.assertEqual(client.get(endpoint).status_code, 503)
 
-	def test_exact_reader_uses_public_get_session_and_closes_on_missing(self):
-		for rows in ({"exact": {"archived": 1, "system_prompt": "must-not-return"}}, {}):
+	def test_exact_reader_uses_the_narrow_public_archive_read_and_closes_on_missing(self):
+		for archived in (True, None):
 			db = Mock()
-			db.get_session.return_value = rows.get("exact")
+			db.session_archived.return_value = archived
 			with patch.object(backend, "open_session_db", return_value=db):
-				if rows:
+				if archived is not None:
 					self.assertEqual(backend.native_archive("profile", "exact"), {"id": "exact", "archived": True})
 				else:
 					with self.assertRaises(HTTPException) as error:
 						backend.native_archive("profile", "exact")
 					self.assertEqual(error.exception.status_code, 404)
-			db.get_session.assert_called_once_with("exact")
+			db.session_archived.assert_called_once_with("exact")
+			db.get_session.assert_not_called()
 			db.close.assert_called_once()
+
+	def test_archive_flag_and_title_are_read_without_the_full_record_by_exact_id(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("exact", "cli", system_prompt="private-prompt " * 20000)
+			db.set_session_archived("exact", True, notify=False)
+			db.set_session_title("exact", "Stored title")
+			db.create_session("exact-longer", "cli")
+			db.set_session_title("exact-longer", "Longer title")
+			db.create_session("untitled", "cli")
+		before = self.db_path.read_bytes()
+		# The full record joins the stored prompt and tool snapshots; none of these reads needs it.
+		with patch.object(backend, "open_session_db", side_effect=self.open_db), \
+			patch.object(NativeStore, "get_session", side_effect=AssertionError("full record read")):
+			self.assertEqual(backend.native_archive(self.profile, "exact"), {"id": "exact", "archived": True})
+			self.assertEqual(backend.native_archive(self.profile, "exact-longer"), {"id": "exact-longer", "archived": False})
+			for missing in ("exac", "absent", "Stored title"):
+				with self.assertRaises(HTTPException) as error:
+					backend.native_archive(self.profile, missing)
+				self.assertEqual((error.exception.status_code, error.exception.detail), (404, "session_not_found"))
+			self.assertEqual(backend.native_title(self.profile, "exact"), "Stored title")
+			self.assertEqual(backend.native_title(self.profile, "exact-longer"), "Longer title")
+			for none in ("untitled", "exac", "absent", "Stored title"):
+				self.assertIsNone(backend.native_title(self.profile, none), none)
+		self.assertEqual(self.db_path.read_bytes(), before)
+
+	def test_a_row_whose_listing_columns_do_not_convert_still_reads_its_archive_flag_over_http(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("broken-time", "cli")
+			db.create_session("ordinary", "cli")
+			db.set_session_archived("ordinary", True, notify=False)
+		# SQLite keeps any value in a non-STRICT REAL column; the listing read cannot turn this one into an instant.
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id = 'broken-time'")
+			conn.commit()
+		client = self.client()
+		with patch.object(backend, "open_session_db", side_effect=self.open_db):
+			answers = {sid: (response.status_code, response.json()) for sid in ("broken-time", "ordinary", "absent")
+				for response in [client.get(f"/sessions/{sid}/archive")]}
+		self.assertEqual(answers, {
+			"broken-time": (200, {"profile": self.profile, "id": "broken-time", "archived": False}),
+			"ordinary": (200, {"profile": self.profile, "id": "ordinary", "archived": True}),
+			"absent": (404, {"detail": "session_not_found"})})
+
+	def traced_reads(self, reads, *, after_read=None, narrow_read=None):
+		"""Record each narrow (``list_row``) and full (``get``) read of the native sessions repository; ``after_read`` runs once each read ended, ``narrow_read`` replaces the narrow read's body."""
+		with closing(NativeStore(self.db_path)) as db:
+			repository = type(db.store.sessions)
+
+		def traced(name, real):
+			def read(sessions, *args, **kwargs):
+				reads.append(name)
+				try:
+					return (narrow_read or real)(sessions, *args, **kwargs) if name == "list_row" else real(sessions, *args, **kwargs)
+				finally:
+					if after_read is not None:
+						after_read()
+			return read
+		for name in ("list_row", "get"):
+			patcher = patch.object(repository, name, traced(name, getattr(repository, name)))
+			patcher.start()
+			self.addCleanup(patcher.stop)
+
+	def test_store_contention_during_the_narrow_read_answers_503_without_a_full_read(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("known", "cli")
+		# In DELETE journal mode a writer's exclusive lock blocks readers, as at the base.
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			self.assertEqual(conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+		writer = sqlite3.connect(self.db_path, check_same_thread=False)
+		self.addCleanup(writer.close)
+		reads = []
+
+		def opener(profile):
+			db = self.open_db(profile)
+			# Open the reader's own connection before the writer takes its lock, so the lock meets the read, not the open.
+			self.assertIsNotNone(db.store.sessions.get("known"))
+			writer.execute("BEGIN EXCLUSIVE")
+			reads.clear()
+			return db
+
+		def release():
+			# The writer gives the lock up without changing anything just after the first read: a second read would find the store free.
+			if writer.in_transaction:
+				writer.rollback()
+		self.traced_reads(reads, after_read=release)
+		client = self.client()
+		answers = {}
+		# The reader's lock wait, 5 s in Hermes, shortened so the test does not wait it out.
+		with patch.object(sqlite_holder, "_READ_BUSY_TIMEOUT_S", 0.2), patch.object(backend, "open_session_db", side_effect=opener):
+			for route in ("archive", "stats"):
+				response = client.get(f"/sessions/absent/{route}")
+				answers[route] = (response.status_code, response.json(), list(reads))
+		self.assertEqual(answers, {
+			"archive": (503, {"detail": "native_archive_state_unavailable"}, ["list_row"]),
+			"stats": (503, {"detail": "native_session_stats_unavailable"}, ["list_row"])})
+
+	def test_an_archived_row_whose_listing_columns_do_not_convert_reads_archived(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("broken-archived", "cli")
+			db.set_session_archived("broken-archived", True, notify=False)
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id = 'broken-archived'")
+			conn.commit()
+		reads = []
+		self.traced_reads(reads)
+		client = self.client()
+		with patch.object(backend, "open_session_db", side_effect=self.open_db):
+			response = client.get("/sessions/broken-archived/archive")
+		self.assertEqual((response.status_code, response.json(), reads),
+			(200, {"profile": self.profile, "id": "broken-archived", "archived": True}, ["list_row", "get"]))
+
+	def test_a_base_exception_from_the_narrow_read_propagates_without_a_full_read(self):
+		class Fatal(BaseException):
+			pass
+
+		def narrow_read(sessions, session_id):
+			raise Fatal()
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("known", "cli")
+		reads = []
+		self.traced_reads(reads, narrow_read=narrow_read)
+		for method in ("session_archived", "session_exists"):
+			with self.subTest(method=method):
+				reads.clear()
+				with closing(NativeStore(self.db_path)) as db, self.assertRaises(Fatal):
+					getattr(db, method)("known")
+				self.assertEqual(reads, ["list_row"])
+
+	def test_a_storage_error_from_the_narrow_read_answers_503_without_a_full_read(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("known", "cli")
+		# A store without the listing's hidden column (Hermes has it at the plugin's floor): the narrow read fails with a storage error, not a conversion error, and the full read would still answer.
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			conn.execute("ALTER TABLE sessions RENAME COLUMN hidden TO old_hidden")
+			conn.commit()
+		reads = []
+		self.traced_reads(reads)
+		client = self.client()
+		answers = {}
+		with patch.object(backend, "open_session_db", side_effect=self.open_db):
+			for route in ("archive", "stats"):
+				reads.clear()
+				response = client.get(f"/sessions/known/{route}")
+				answers[route] = (response.status_code, response.json(), list(reads))
+		self.assertEqual(answers, {
+			"archive": (503, {"detail": "native_archive_state_unavailable"}, ["list_row"]),
+			"stats": (503, {"detail": "native_session_stats_unavailable"}, ["list_row"])})
+
+	def test_an_empty_stored_title_reads_empty_and_a_missing_one_none(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("empty", "cli")
+			db.create_session("untitled", "cli")
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			conn.execute("UPDATE sessions SET title = '' WHERE id = 'empty'")
+			conn.commit()
+		with patch.object(backend, "open_session_db", side_effect=self.open_db):
+			titles = [backend.native_title(self.profile, sid) for sid in ("empty", "untitled")]
+		self.assertEqual(titles, ["", None])
 
 	def test_query_policy_injections_and_per_request_profile_isolation(self):
 		archives = Mock(return_value={"sessions": [], "offset": 2, "limit": 3, "has_more": False})

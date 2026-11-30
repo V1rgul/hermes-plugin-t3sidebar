@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from test_backend import backend
@@ -22,7 +22,7 @@ class SessionStats(unittest.TestCase):
 		self.db_path = Path(self.temp.name) / "state.db"
 
 	def stats(self, session_id):
-		with patch.object(backend, "open_session_db", side_effect=lambda profile, *, read_only: NativeStore(self.db_path)):
+		with patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(self.db_path)):
 			return backend.native_session_stats("scratch-profile", session_id)
 
 	def times(self, **spans):
@@ -102,15 +102,42 @@ class SessionStats(unittest.TestCase):
 		app = FastAPI()
 		app.include_router(backend.create_router(Path(self.temp.name) / "state.sqlite3"), prefix="/api")
 		with TestClient(app) as client, patch.object(backend, "served_profile", return_value="scratch-profile"), \
-			patch.object(backend, "open_session_db", side_effect=lambda profile, *, read_only: NativeStore(self.db_path)) as opened:
+			patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(self.db_path)) as opened:
 			response = client.get("/api/sessions/present/stats?profile=scratch-profile")
 			self.assertEqual(response.status_code, 200, response.text)
 			self.assertEqual(response.headers["cache-control"], "no-store")
 			self.assertEqual(set(response.json()), {"profile", "id", "tokens", "subagents", "working_seconds", "messages", "model_calls", "tool_calls", "compressions"})
 			self.assertEqual(response.json()["profile"], "scratch-profile")
-			self.assertTrue(all(call.kwargs["read_only"] for call in opened.call_args_list))
+			self.assertTrue(all(call.args == ("scratch-profile",) for call in opened.call_args_list))
 			self.assertEqual(client.get("/api/sessions/absent/stats").status_code, 404)
 			self.assertEqual(client.get("/api/sessions/present/stats?profile=foreign").status_code, 422)
+
+	def test_existence_is_checked_without_the_full_record_by_exact_id(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("present", "desktop", system_prompt="private-prompt " * 20000)
+			db.create_session("present-longer", "desktop")
+			db.update_token_counts("present", input_tokens=3, output_tokens=4, model="fixture", absolute=True)
+		with patch.object(NativeStore, "get_session", side_effect=AssertionError("full record read")):
+			self.assertEqual(self.stats("present")["tokens"]["main"], 7)
+			for missing in ("presen", "absent"):
+				with self.assertRaises(HTTPException) as error:
+					self.stats(missing)
+				self.assertEqual((error.exception.status_code, error.exception.detail), (404, "session_not_found"))
+
+	def test_a_row_whose_listing_columns_do_not_convert_still_has_its_figures_over_http(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("broken-time", "desktop")
+		# SQLite keeps any value in a non-STRICT REAL column; the listing read cannot turn this one into an instant.
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id = 'broken-time'")
+			conn.commit()
+		app = FastAPI()
+		app.include_router(backend.create_router(Path(self.temp.name) / "metadata.sqlite3", profile_reader=lambda: "scratch-profile"))
+		with TestClient(app) as client, patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(self.db_path)):
+			answers = [(response.status_code, response.json()) for response in (client.get("/sessions/broken-time/stats"), client.get("/sessions/absent/stats"))]
+		self.assertEqual(answers, [(200, {"id": "broken-time", "tokens": {"main": 0, "subagents": 0, "hermes": 0}, "subagents": {"count": 0, "simultaneous": 0},
+			"working_seconds": 0, "messages": 0, "model_calls": 0, "tool_calls": 0, "compressions": 0, "profile": "scratch-profile"}),
+			(404, {"detail": "session_not_found"})])
 
 
 if __name__ == "__main__":

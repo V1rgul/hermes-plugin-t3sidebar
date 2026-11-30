@@ -36,7 +36,7 @@ class Busy(RuntimeError):
 
 
 def _native_symbols(limits):
-	symbols = dict(limits._native_symbols())
+	symbols = dict(limits.native_symbols())
 	try:
 		symbols["redeem_codex_reset_credit"] = getattr(__import__("agent.account_usage", fromlist=["redeem_codex_reset_credit"]), "redeem_codex_reset_credit")
 	except Exception:
@@ -70,7 +70,7 @@ def redeem(account_id, *, limits, symbols=None, lock=_LOCK):
 		token = str(entry.runtime_api_key or "").strip()
 		if not token or (dead is not None and getattr(entry, "last_status", None) == dead):
 			return {"status": "unavailable", "available_count": None, "windows_reset": 0}
-		base_url, _host = limits._route(symbols, PROVIDER, entry)
+		base_url, _host = limits.account_route(symbols, PROVIDER, entry)
 		result = symbols["redeem_codex_reset_credit"](base_url=base_url, api_key=token, force=True)
 		status = getattr(result, "status", None)
 		status = status if status in STATUSES else "unavailable"
@@ -87,7 +87,7 @@ def redeem(account_id, *, limits, symbols=None, lock=_LOCK):
 def _anthropic_login(account_id, limits, symbols):
 	"""(token, organization uuid or None) of one Anthropic account: Claude Code's login for its fallback account, else that Hermes pool entry; None when it has no usable token."""
 	if account_id == limits.CLAUDE_CODE_ACCOUNT_ID:
-		login = limits._claude_code_login()
+		login = limits.claude_code_login()
 		if login is None:
 			raise LookupError("account_not_found")
 		if login["expired"]:
@@ -134,9 +134,9 @@ def redeem_anthropic(account_id, grant_id, *, limits, symbols=None, client_facto
 
 	Never refreshes a token: an expired Claude Code login answers ``signed_out``. A claim whose answer never arrived keeps its request id for the next attempt on that grant. Only the outcome and the resets left are returned.
 	"""
-	if not isinstance(grant_id, str) or not limits._GRANT_ID_PATTERN.fullmatch(grant_id):
+	if not isinstance(grant_id, str) or not limits.GRANT_ID_PATTERN.fullmatch(grant_id):
 		raise LookupError("grant_not_found")
-	symbols = symbols if symbols is not None else limits._native_symbols()
+	symbols = symbols if symbols is not None else limits.native_symbols()
 	login = _anthropic_login(account_id, limits, symbols)
 	version = version if version is not None else limits.claude_cli_version()
 	if login is None:

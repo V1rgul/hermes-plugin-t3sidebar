@@ -38,8 +38,8 @@ def counted_listings(path, after_listing=None):
 	"""Serve the plugin's store reads from ``path`` and record every native rich listing as ``(request, id_query)``, request being the index of the reader the listing used. Each listing is one full native rich projection (one recursive lineage seed), the unit of work these tests bound. ``after_listing(calls)`` runs after each listing returns. Every reader opened must be closed when the block ends."""
 	native_list = NativeStore.list_sessions_rich
 	readers, calls = [], []
-	def open_db(profile, *, read_only):
-		assert profile == "exact-profile" and read_only is True
+	def open_db(profile):
+		assert profile == "exact-profile"
 		reader = NativeStore(path)
 		readers.append(reader)
 		return reader
@@ -329,7 +329,7 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 					for source in ("cron", "tool", "kanban", "oneshot"):
 						db._conn.execute("INSERT INTO sessions(id, source, started_at) VALUES (?, ?, 500)", (source, source))
 			before = path.read_bytes()
-			with patch.object(backend, "open_session_db", side_effect=lambda profile, *, read_only: NativeStore(path)):
+			with patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(path)):
 				value = backend.native_sessions("exact-profile", 0, 1, tuple(f"tip-{i}" for i in range(32)) + ("cron", "tool", "kanban", "oneshot"))
 			self.assertEqual({row["id"] for row in value["sessions"]}, {"recent"} | {f"tip-{i}" for i in range(0, 32, 2)})
 			self.assertTrue(all(not row["archived"] for row in value["sessions"]))

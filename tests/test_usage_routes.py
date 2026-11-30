@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 
 from fastapi import FastAPI
@@ -218,6 +219,31 @@ class UsageRouteTests(unittest.TestCase):
 			response = self.client(limits_sampler=starter).post(f"{PREFIX}/usage/limits/collect")
 			self.assertEqual((response.status_code, response.json()["detail"]), (503, detail))
 			self.assertNotIn("secret", response.text)
+
+	def test_a_real_collection_failure_answers_503_even_while_its_worker_has_not_returned(self):
+		# The real sampler, its worker held right after it wakes its waiters: the route must still read the failure it stored.
+		home = Path(self.temp.name) / "home"
+		home.mkdir()
+
+		def broken():
+			raise ValueError("Bearer secret-token")
+		sampler = backend.usage_limits.LimitsSampler(backend.usage_limits.LimitsStore(self.limits), home_resolver=lambda: home, collector=broken, cooldown_s=30)
+		self.addCleanup(sampler.stop)
+		gate = threading.Event()
+		self.addCleanup(gate.set)
+		original = sampler._release
+
+		def release(flight, *args, **kwargs):
+			original(flight, *args, **kwargs)
+			if threading.current_thread().name == "t3sidebar-limits-collect":
+				gate.wait(5)
+		sampler._release = release
+		try:
+			response = self.client(limits_sampler=lambda: sampler).post(f"{PREFIX}/usage/limits/collect")
+		finally:
+			gate.set()
+		self.assertEqual((response.status_code, response.json().get("detail")), (503, "limits_collect_failed"))
+		self.assertNotIn("secret", response.text)
 
 
 	def test_there_is_no_experimental_settings_route(self):

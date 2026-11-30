@@ -32,9 +32,8 @@ class DeleteSnapshots(unittest.TestCase):
 		self.client = TestClient(app)
 		self.addCleanup(self.client.close)
 
-	def open_native(self, profile, *, read_only):
+	def open_native(self, profile):
 		self.assertEqual(profile, "exact-profile")
-		self.assertTrue(read_only)
 		return NativeStore(self.db_path)
 
 	def test_exact_snapshot_is_allowlisted_read_only_and_distinguishes_absent(self):
