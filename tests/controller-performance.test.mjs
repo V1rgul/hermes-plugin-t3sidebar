@@ -352,6 +352,23 @@ test('a failed discovery wins over the early GET, whether it succeeded or failed
   assert.deepEqual(unhandled, []);
 });
 
+test('an early answer taken after a disposal or an ABA switch that follows discovery is refused, and never reaches the query cache', async t => {
+  // The GET has already answered and both discovery fences have passed; the switch lands in the microtasks before the read takes the answer.
+  for (const name of ['runtime', 'stats', 'projectHome']) for (const cut of ['dispose', 'ABA']) await t.test(`${name} ${cut}`, async t => {
+    let release;
+    const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }) });
+    const queryKey = [...scopeKey(f.scope), name];
+    const operation = track(f.client.fetchQuery({ queryKey, queryFn: () => ROUTED_READS[name](f.controller, f.scope) }));
+    await turn();
+    release([{ ...f.scope }]);
+    await Promise.resolve(); await Promise.resolve();
+    if (cut === 'dispose') f.controller.dispose(); else { mock.switchScope(); mock.switchScope('source-a'); }
+    await operation.done;
+    assert.match(operation.error?.message || '', /Source\/profile changed/);
+    assert.equal(f.client.getQueryData(queryKey), undefined, 'no old-scope answer is cached');
+  });
+});
+
 // A delete reports every compression segment and delegated child it removed; each must be verified absent before the action succeeds.
 function deleteFixture(t, { stillThere = null, failing = null } = {}) {
   const f = fixture(t, 'delete', { verify: false });

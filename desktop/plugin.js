@@ -777,9 +777,11 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   // host.profileRoutes() waits for the slowest Desktop connection. Discovery still decides first: its failure wins whatever the request did, and
   // the answer is handed over, as a getter that returns or throws it, only once the route is known. The request receives the discovery for a
   // query function that must validate before React Query caches its value.
+  // The getter checks the scope as the read takes the answer: an answer that arrived early has passed its fences before discovery ended, and
+  // a switch or a disposal can still come between them and the read.
   async function withRoute(scope, request) {
     const discovery = routeFor(scope);
-    const answer = request(discovery).then(value => () => value, error => () => { throw error; });
+    const answer = request(discovery).then(value => () => { check(scope); return value; }, error => () => { check(scope); throw error; });
     const route = await discovery;
     return [route, await answer];
   }
