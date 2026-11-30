@@ -72,7 +72,8 @@ with tempfile.TemporaryDirectory(prefix="hermes-t3sidebar-http-") as directory:
 	def native_edits():
 		return edits
 
-	app.include_router(module.create_router(Path(directory) / "state.sqlite3", profile_reader=lambda: "default", runtime_reader=runtime_reader), prefix="/api/plugins/hermes-t3sidebar")
+	# Its own Limits store: by default /usage/limits reads the inherited home's plugin data.
+	app.include_router(module.create_router(Path(directory) / "state.sqlite3", profile_reader=lambda: "default", runtime_reader=runtime_reader, limits_path=Path(directory) / "usage-limits.sqlite3"), prefix="/api/plugins/hermes-t3sidebar")
 	with socket.socket() as listener:
 		listener.bind(("127.0.0.1", 0))
 		print(listener.getsockname()[1], flush=True)

@@ -3,7 +3,7 @@
 Every test uses a scratch plugin store and an injected clock; Hermes's session store is never opened except where a fixture stands in for it.
 """
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -195,7 +195,47 @@ class DraftSync(unittest.TestCase):
 
 
 class IntegrationFixture(unittest.TestCase):
-	"""``tests/backend_fixture.py``, the real HTTP companion the Node integration tests start, serves its own scratch store and nothing of the home it inherits."""
+	"""``tests/backend_fixture.py``, the real HTTP companion the Node integration tests start, serves its own scratch native store, project catalog and Limits store, never those of the Hermes home it inherits. It does not scope the process home: ``/environment`` still reports it."""
+
+	@contextmanager
+	def fixture(self, temp, ambient):
+		"""Start the fixture with ``ambient`` as the inherited Hermes home; yields ``call(path, body=None)`` -> (status, JSON)."""
+		env = dict(os.environ, HERMES_HOME=str(ambient), HOME=temp, CLAUDE_CONFIG_DIR=str(Path(temp) / "claude"))
+		fixture = Path(__file__).resolve().parent / "backend_fixture.py"
+		process = subprocess.Popen([sys.executable, str(fixture)], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+		try:
+			announced = []
+			reader = threading.Thread(target=lambda: announced.append(process.stdout.readline()), daemon=True)
+			reader.start()
+			reader.join(60)
+			self.assertTrue(announced and announced[0].strip().isdigit(), announced)
+			base = f"http://127.0.0.1:{int(announced[0])}{PREFIX}"
+
+			def call(path, body=None):
+				request = Request(base + path, method="GET" if body is None else "POST", headers={"Content-Type": "application/json"},
+					data=None if body is None else json.dumps(body).encode())
+				deadline = time.monotonic() + 30
+				while True:
+					try:
+						with urlopen(request, timeout=15) as response:
+							return response.status, json.load(response)
+					except HTTPError as error:
+						with error:
+							return error.code, json.load(error)
+					except URLError:
+						# The port is bound before the server listens on it.
+						if time.monotonic() > deadline:
+							raise
+						time.sleep(0.05)
+			yield call
+		finally:
+			process.terminate()
+			try:
+				process.wait(5)
+			except subprocess.TimeoutExpired:
+				process.kill()
+				process.wait()
+			process.stdout.close()
 
 	def test_the_fixture_lists_its_own_store_and_never_reads_the_inherited_project_catalog(self):
 		from hermes_cli import projects_db
@@ -206,34 +246,7 @@ class IntegrationFixture(unittest.TestCase):
 			ambient.mkdir()
 			with closing(projects_db.connect(ambient / "projects.db")) as connection:
 				projects_db.create_project(connection, name="AMBIENT-NOT-FIXTURE", folders=["/recent"])
-			env = dict(os.environ, HERMES_HOME=str(ambient), HOME=temp, CLAUDE_CONFIG_DIR=str(Path(temp) / "claude"))
-			fixture = Path(__file__).resolve().parent / "backend_fixture.py"
-			process = subprocess.Popen([sys.executable, str(fixture)], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-			try:
-				announced = []
-				reader = threading.Thread(target=lambda: announced.append(process.stdout.readline()), daemon=True)
-				reader.start()
-				reader.join(60)
-				self.assertTrue(announced and announced[0].strip().isdigit(), announced)
-				base = f"http://127.0.0.1:{int(announced[0])}{PREFIX}"
-
-				def call(path, body=None):
-					request = Request(base + path, method="GET" if body is None else "POST", headers={"Content-Type": "application/json"},
-						data=None if body is None else json.dumps(body).encode())
-					deadline = time.monotonic() + 30
-					while True:
-						try:
-							with urlopen(request, timeout=15) as response:
-								return response.status, json.load(response)
-						except HTTPError as error:
-							with error:
-								return error.code, json.load(error)
-						except URLError:
-							# The port is bound before the server listens on it.
-							if time.monotonic() > deadline:
-								raise
-							time.sleep(0.05)
-
+			with self.fixture(temp, ambient) as call:
 				now = time.time()
 				status, value = call("/drafts/sync?profile=default", {"since": 0, "sent_at": now,
 					"changes": [{"session_id": "recent-1", "text": "scratch", "cwd": "/recent", "edited_at": now}]})
@@ -241,14 +254,20 @@ class IntegrationFixture(unittest.TestCase):
 				status, value = call("/sessions?profile=default")
 				listing = (status, "durable" in [row["id"] for row in value["sessions"]] if status == 200 else value)
 				self.assertEqual((draft, listing), ((200, "recent"), (200, True)))
-			finally:
-				process.terminate()
-				try:
-					process.wait(5)
-				except subprocess.TimeoutExpired:
-					process.kill()
-					process.wait()
-				process.stdout.close()
+
+	def test_the_fixture_never_reads_the_inherited_limits_store(self):
+		from test_usage_limits import account, codex, limits, window
+
+		with tempfile.TemporaryDirectory(prefix="t3-ambient-") as temp:
+			# A synthetic inherited home whose plugin data holds a sampled account the fixture must never show.
+			ambient = Path(temp) / "ambient"
+			now = time.time()
+			limits.LimitsStore(ambient / "plugin-data/hermes-t3sidebar/usage-limits.sqlite3").record(
+				codex(account("0ff1ce", now, [window("weekly", 35)], label="AMBIENT-LIMIT-SENTINEL")), checked_at=now)
+			with self.fixture(temp, ambient) as call:
+				status, value = call("/usage/limits")
+			self.assertEqual(status, 200, value)
+			self.assertNotIn("AMBIENT-LIMIT-SENTINEL", json.dumps(value))
 
 
 if __name__ == "__main__":
