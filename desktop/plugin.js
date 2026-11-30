@@ -780,9 +780,17 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   // a switch or a disposal can still come between them and the read.
   async function withRoute(scope, request) {
     const discovery = routeFor(scope);
-    const answer = request().then(value => () => { check(scope); return value; }, error => () => { check(scope); throw error; });
+    const answer = handOver(scope, request());
     const route = await discovery;
     return [route, await answer];
+  }
+  const handOver = (scope, request) => request.then(value => () => { check(scope); return value; }, error => () => { check(scope); throw error; });
+  // runtime, stats and projectHome have no read ticket to refuse an answer a write overtook. When a write started after their early GET went
+  // out, that answer may predate the write: the GET goes once more, now that the route is known, which is when these reads used to send it.
+  async function withRouteGet(scope, path) {
+    const sent = generation, get = () => fenced(scope, () => ctx.rest(path));
+    const [route, answer] = await withRoute(scope, get);
+    return [route, sent === generation ? answer : await handOver(scope, get())];
   }
   // The scope is always the active source and profile, which host.request and a route-less openSession reach directly, as the native Sessions list does. A click must not wait for routeFor: host.profileRoutes() enumerates every registry source and waits for the slowest (Desktop allows each 10 s), which delayed every open and project list by seconds while one source was unreachable. The epoch fence still refuses the work after a source or profile switch.
   const activeRequest = (scope, method, params) => fenced(scope, () => env.host.request(method, params));
@@ -942,7 +950,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       return { sessions, has_more };
     },
     async runtime(scope) {
-      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest('/runtime')));
+      const [route, answer] = await withRouteGet(scope, '/runtime');
       return qualified(answer(), scope, route);
     },
     async expanded(scope, pages) {
@@ -1175,7 +1183,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async stats(scope, row) {
       check(scope);
       const id = durableId(row);
-      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/stats`)));
+      const [route, answer] = await withRouteGet(scope, `/sessions/${encodeURIComponent(id)}/stats`);
       const value = answer();
       if (value?.profile !== servedProfile(scope, route) || value?.id !== id) throw new Error('The server did not confirm this session\'s statistics.');
       const count = item => Number.isInteger(item) && item >= 0 ? item : null;
@@ -1426,7 +1434,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     },
 
     async projectHome(scope) {
-      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest('/environment')));
+      const [route, answer] = await withRouteGet(scope, '/environment');
       const value = answer();
       if (value?.profile !== servedProfile(scope, route) || typeof value.home !== 'string' || !value.home) throw new Error('Current-profile backend home path unavailable.');
       return value.home;

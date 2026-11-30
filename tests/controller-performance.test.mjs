@@ -429,6 +429,31 @@ test('an expanded page read for a listing a write superseded never reaches the q
   assert.equal(pages.some(query => query.state.data !== undefined), false, 'no superseded page cached');
 });
 
+test('an early runtime, stats or Home read whose GET a write overtook sends it again once its route is known, and only then', async t => {
+  // These reads have no read ticket. Their GET went out before the write started, so its answer may predate it: the read asks again, as a
+  // read sent after discovery always did. Without a write in between, the early answer stands.
+  const answer = { runtime: version => ({ profile: 'default', sessions: [{ status: version }] }), stats: version => ({ profile: 'default', id: 'design', messages: version === 'old' ? 1 : 2 }),
+    projectHome: version => ({ profile: 'default', home: version }) };
+  const outcome = { runtime: value => value.sessions[0].status, stats: value => value.messages === 1 ? 'old' : 'new', projectHome: value => value };
+  const path = { runtime: '/runtime', stats: '/sessions/design/stats', projectHome: '/environment' };
+  for (const name of ['runtime', 'stats', 'projectHome']) for (const write of [true, false]) await t.test(`${name}${write ? ' after a write' : ''}`, async t => {
+    let release, version = 'old', gets = 0;
+    const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }), rest: async (requested, options) => {
+      if (requested !== path[name]) return mock.ctx.rest(requested, options);
+      gets++; return answer[name](version);
+    } });
+    const operation = track(ROUTED_READS[name](f.controller, f.scope));
+    await turn();
+    assert.equal(gets, 1, 'the GET goes out alongside discovery');
+    if (write) await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
+    version = 'new';
+    release([{ ...f.scope }]); await operation.done;
+    assert.equal(operation.error, undefined);
+    assert.equal(outcome[name](operation.value), write ? 'new' : 'old', write ? 'the post-write answer, as a read sent after discovery got' : 'the early answer');
+    assert.equal(gets, write ? 2 : 1);
+  });
+});
+
 // A delete reports every compression segment and delegated child it removed; each must be verified absent before the action succeeds.
 function deleteFixture(t, { stillThere = null, failing = null } = {}) {
   const f = fixture(t, 'delete', { verify: false });
