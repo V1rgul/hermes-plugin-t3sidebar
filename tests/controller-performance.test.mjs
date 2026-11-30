@@ -263,12 +263,14 @@ test('disposal rejects shared route waiters before any native action', async t =
   assert.equal(mock.calls.some(call => ['open', 'new'].includes(call[0])), false);
 });
 
-// The five polled GET-only reads use their route only to validate the answer's profile, so the GET does not wait for discovery. expanded is not
-// one of them: it is a user action, not a poll, and its pages go through React Query, whose shared in-flight fetch and cached error the route
-// fences of one call cannot guard, so it discovers its route before it reads (tests below).
+// list and the head page of archives use their route only to validate the answer's profile, so their GET does not wait for discovery: their read
+// ticket refuses an answer a write overtook. runtime, stats and projectHome have no read ticket, so they read once their route is known, as do
+// expanded pages, which go through React Query, whose shared in-flight fetch and cached error the route fences of one call cannot guard (tests below).
 const ROUTED_READS = {
   list: (c, scope) => c.list(scope),
-  archives: (c, scope) => c.archives(scope),
+  archives: (c, scope) => c.archives(scope)
+};
+const SEQUENTIAL_READS = {
   runtime: (c, scope) => c.runtime(scope),
   stats: (c, scope) => c.stats(scope, { id: 'design' }),
   projectHome: (c, scope) => c.projectHome(scope)
@@ -353,13 +355,13 @@ test('a failed discovery wins over the early GET, whether it succeeded or failed
   assert.deepEqual(unhandled, []);
 });
 
-test('an early answer taken after a disposal or an ABA switch that follows discovery is refused, and never reaches the query cache', async t => {
-  // The GET has already answered and both discovery fences have passed; the switch lands in the microtasks before the read takes the answer.
+test('a runtime, stats or Home read whose scope is switched or disposed just after its route is known is refused, and never reaches the query cache', async t => {
+  // The switch lands in the microtasks after discovery; the read's own fences refuse it.
   for (const name of ['runtime', 'stats', 'projectHome']) for (const cut of ['dispose', 'ABA']) await t.test(`${name} ${cut}`, async t => {
     let release;
     const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }) });
     const queryKey = [...scopeKey(f.scope), name];
-    const operation = track(f.client.fetchQuery({ queryKey, queryFn: () => ROUTED_READS[name](f.controller, f.scope) }));
+    const operation = track(f.client.fetchQuery({ queryKey, queryFn: () => SEQUENTIAL_READS[name](f.controller, f.scope) }));
     await turn();
     release([{ ...f.scope }]);
     await Promise.resolve(); await Promise.resolve();
@@ -367,6 +369,35 @@ test('an early answer taken after a disposal or an ABA switch that follows disco
     await operation.done;
     assert.match(operation.error?.message || '', /Source\/profile changed/);
     assert.equal(f.client.getQueryData(queryKey), undefined, 'no old-scope answer is cached');
+  });
+});
+
+test('runtime, stats and Home send their GET only once their route is known, so a write made during discovery is in their answer', async t => {
+  // Without a read ticket, an answer sent before the write could not be told from a current one.
+  const answer = { runtime: version => ({ profile: 'default', sessions: [{ status: version }] }), stats: version => ({ profile: 'default', id: 'design', messages: version === 'old' ? 1 : 2 }),
+    projectHome: version => ({ profile: 'default', home: version }) };
+  const outcome = { runtime: value => value.sessions[0].status, stats: value => value.messages === 1 ? 'old' : 'new', projectHome: value => value };
+  const path = { runtime: '/runtime', stats: '/sessions/design/stats', projectHome: '/environment' };
+  for (const name of ['runtime', 'stats', 'projectHome']) for (const discovery of ['succeeds', 'fails']) await t.test(`${name}, discovery ${discovery}`, async t => {
+    let settle, version = 'old', gets = 0;
+    const f = readFixture(t, { routes: () => new Promise((resolve, reject) => { settle = discovery === 'succeeds' ? resolve : reject; }), rest: async (requested, options) => {
+      if (requested !== path[name]) return mock.ctx.rest(requested, options);
+      gets++; return answer[name](version);
+    } });
+    const operation = track(SEQUENTIAL_READS[name](f.controller, f.scope));
+    for (let step = 0; step < 20; step++) await turn();
+    assert.equal(gets, 0, 'no GET while discovery is pending');
+    await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
+    version = 'new';
+    settle(discovery === 'succeeds' ? [{ ...f.scope }] : new Error('route discovery failed')); await operation.done;
+    if (discovery === 'fails') {
+      assert.equal(operation.error?.message, 'route discovery failed');
+      assert.equal(gets, 0, 'no GET without a route');
+      return;
+    }
+    assert.equal(operation.error, undefined);
+    assert.equal(outcome[name](operation.value), 'new', 'the answer includes the write');
+    assert.equal(gets, 1);
   });
 });
 
@@ -427,31 +458,6 @@ test('an expanded page read for a listing a write superseded never reaches the q
   assert.equal(operation.error?.message, 'Superseded session listing.');
   const pages = f.client.getQueryCache().getAll().filter(query => query.queryKey[4] === 'page');
   assert.equal(pages.some(query => query.state.data !== undefined), false, 'no superseded page cached');
-});
-
-test('an early runtime, stats or Home read whose GET a write overtook sends it again once its route is known, and only then', async t => {
-  // These reads have no read ticket. Their GET went out before the write started, so its answer may predate it: the read asks again, as a
-  // read sent after discovery always did. Without a write in between, the early answer stands.
-  const answer = { runtime: version => ({ profile: 'default', sessions: [{ status: version }] }), stats: version => ({ profile: 'default', id: 'design', messages: version === 'old' ? 1 : 2 }),
-    projectHome: version => ({ profile: 'default', home: version }) };
-  const outcome = { runtime: value => value.sessions[0].status, stats: value => value.messages === 1 ? 'old' : 'new', projectHome: value => value };
-  const path = { runtime: '/runtime', stats: '/sessions/design/stats', projectHome: '/environment' };
-  for (const name of ['runtime', 'stats', 'projectHome']) for (const write of [true, false]) await t.test(`${name}${write ? ' after a write' : ''}`, async t => {
-    let release, version = 'old', gets = 0;
-    const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }), rest: async (requested, options) => {
-      if (requested !== path[name]) return mock.ctx.rest(requested, options);
-      gets++; return answer[name](version);
-    } });
-    const operation = track(ROUTED_READS[name](f.controller, f.scope));
-    await turn();
-    assert.equal(gets, 1, 'the GET goes out alongside discovery');
-    if (write) await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
-    version = 'new';
-    release([{ ...f.scope }]); await operation.done;
-    assert.equal(operation.error, undefined);
-    assert.equal(outcome[name](operation.value), write ? 'new' : 'old', write ? 'the post-write answer, as a read sent after discovery got' : 'the early answer');
-    assert.equal(gets, write ? 2 : 1);
-  });
 });
 
 // A delete reports every compression segment and delegated child it removed; each must be verified absent before the action succeeds.

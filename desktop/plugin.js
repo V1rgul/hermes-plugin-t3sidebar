@@ -771,11 +771,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     try { return currentRoute(scope, await fenced(scope, () => pending.work)); }
     finally { if (pendingRoutes === pending) pendingRoutes = null; }
   }
-  // A GET-only read sends its request while the route inventory is still being discovered: its route only validates the answer's profile, and
-  // host.profileRoutes() waits for the slowest Desktop connection. Discovery still decides first: its failure wins whatever the request did, and
-  // the answer is handed over, as a getter that returns or throws it, only once the route is known.
+  // list and the head page of archives send their GET while the route inventory is still being discovered: their route only validates the
+  // answer's profile, and host.profileRoutes() waits for the slowest Desktop connection. Discovery still decides first: its failure wins whatever
+  // the request did, and the answer is handed over, as a getter that returns or throws it, only once the route is known.
   // The getter checks the scope as the read takes the answer: an answer that arrived early has passed its fences before discovery ended, and
   // a switch or a disposal can still come between them and the read.
+  // Only these two reads, because their read ticket refuses an answer a write overtook. The other reads have none and send their GET once the
+  // route is known: taking an early answer of theirs safely would need a generation check synchronous with its acceptance that never waits for
+  // an obsolete request, which is not worth one GET's latency on a result that still waits for discovery.
   async function withRoute(scope, request) {
     const discovery = routeFor(scope);
     const answer = handOver(scope, request());
@@ -783,13 +786,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     return [route, await answer];
   }
   const handOver = (scope, request) => request.then(value => () => { check(scope); return value; }, error => () => { check(scope); throw error; });
-  // runtime, stats and projectHome have no read ticket to refuse an answer a write overtook. When a write started after their early GET went
-  // out, that answer may predate the write: the GET goes once more, now that the route is known, which is when these reads used to send it.
-  async function withRouteGet(scope, path) {
-    const sent = generation, get = () => fenced(scope, () => ctx.rest(path));
-    const [route, answer] = await withRoute(scope, get);
-    return [route, sent === generation ? answer : await handOver(scope, get())];
-  }
   // The scope is always the active source and profile, which host.request and a route-less openSession reach directly, as the native Sessions list does. A click must not wait for routeFor: host.profileRoutes() enumerates every registry source and waits for the slowest (Desktop allows each 10 s), which delayed every open and project list by seconds while one source was unreachable. The epoch fence still refuses the work after a source or profile switch.
   const activeRequest = (scope, method, params) => fenced(scope, () => env.host.request(method, params));
   // Without a route, the tree comes from the active backend; an operation that already holds a route reuses it.
@@ -948,8 +944,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       return { sessions, has_more };
     },
     async runtime(scope) {
-      const [route, answer] = await withRouteGet(scope, '/runtime');
-      return qualified(answer(), scope, route);
+      const route = await routeFor(scope);
+      return qualified(await fenced(scope, () => ctx.rest('/runtime')), scope, route);
     },
     async expanded(scope, pages) {
       const ticket = generation;
@@ -1182,9 +1178,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     // The session menu's figures, read only while the menu is open; the response carries the displayed figures and nothing else.
     async stats(scope, row) {
       check(scope);
-      const id = durableId(row);
-      const [route, answer] = await withRouteGet(scope, `/sessions/${encodeURIComponent(id)}/stats`);
-      const value = answer();
+      const route = await routeFor(scope), id = durableId(row);
+      const value = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/stats`));
       if (value?.profile !== servedProfile(scope, route) || value?.id !== id) throw new Error('The server did not confirm this session\'s statistics.');
       const count = item => Number.isInteger(item) && item >= 0 ? item : null;
       return { tokens: { main: count(value.tokens?.main), subagents: count(value.tokens?.subagents), hermes: count(value.tokens?.hermes) },
@@ -1437,8 +1432,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     },
 
     async projectHome(scope) {
-      const [route, answer] = await withRouteGet(scope, '/environment');
-      const value = answer();
+      const route = await routeFor(scope);
+      const value = await fenced(scope, () => ctx.rest('/environment'));
       if (value?.profile !== servedProfile(scope, route) || typeof value.home !== 'string' || !value.home) throw new Error('Current-profile backend home path unavailable.');
       return value.home;
     },
