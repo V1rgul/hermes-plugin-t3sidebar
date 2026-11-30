@@ -137,10 +137,29 @@ class AuthoritySubagents(unittest.TestCase):
 		self.entry.session_id = "replacement-conversation"
 		self.assertIsNone(self.count())
 
-	def test_cancellation_propagates_instead_of_returning_old_or_zero_count(self):
-		with patch.object(ancillary, "read", AsyncMock(side_effect=asyncio.CancelledError())):
-			with self.assertRaises(asyncio.CancelledError):
-				self.runtime()
+	def test_cancellation_or_another_fatal_error_propagates_instead_of_returning_old_or_zero_count(self):
+		class Abort(BaseException):
+			pass
+
+		ids = self.drafts(3)
+		for error in (asyncio.CancelledError(), Abort()):
+			events = []
+
+			async def read(connection, ref, params, *, kind):
+				events.append(("read", ref.session_id))
+				if ref.session_id == ids[1]:
+					raise error
+				return {"subagents": []}
+
+			def authority_activity(authority, ref, owed, db_path):
+				events.append(("activity", ref.session_id))
+				return False, False
+			with self.subTest(error=type(error).__name__), patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity):
+				with self.assertRaises(type(error)) as raised:
+					self.runtime()
+				self.assertIs(raised.exception, error)
+				# The row before finished; the fatal row ends the request, so the row after it is never read.
+				self.assertEqual(events, [("read", ids[0]), ("activity", ids[0]), ("read", ids[1])])
 
 	def drafts(self, count):
 		# Live rows without stored history: the authority lists them and each gets its own native read.
@@ -159,15 +178,17 @@ class AuthoritySubagents(unittest.TestCase):
 				events.append(("refused", ref.session_id))
 				raise AuthorityRefusal("permission_denied")
 			events.append(("admitted", ref.session_id))
-			return {"subagents": []}
+			# A count per row (0, 2, 4) so no admitted row can pass with another row's count.
+			return {"subagents": [{"status": "running"}] * index}
 
 		def authority_activity(authority, ref, owed, db_path):
 			events.append(("activity", ref.session_id))
 			return True, False
 		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity):
 			rows = self.runtime()["sessions"]
+		self.assertEqual([row["id"] for row in rows], [f"live-{index}" for index in range(6)])
 		self.assertEqual([row["awaiting_processes"] for row in rows], [True, None] * 3)
-		self.assertEqual([(row["running_subagents"], row["compacting"]) for row in rows], [(0, False), (None, None)] * 3)
+		self.assertEqual([(row["running_subagents"], row["compacting"]) for row in rows], [(0, False), (None, None), (2, False), (None, None), (4, False), (None, None)])
 		activity = [sid for kind, sid in events if kind == "activity"]
 		self.assertEqual(sorted(activity), ["live-0", "live-2", "live-4"])
 		for sid in activity:
