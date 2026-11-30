@@ -33,11 +33,17 @@ with tempfile.TemporaryDirectory(prefix="hermes-t3sidebar-http-") as directory:
 		db.create_session("external-archived", "cli", cwd="/archived-project")
 		db.set_session_archived("external-archived", True, notify=False)
 	native = ModuleType("hermes_cli.web_server_sessions")
-	def open_db(profile, *, read_only):
+	def open_core_db(profile, *, read_only):
+		# Core's own seam still takes the access mode; the plugin never calls it.
 		assert profile == "default" and read_only is True
 		return module.native_store.NativeStore(db_path)
-	setattr(native, "_open_session_db_for_profile", open_db)
+	setattr(native, "_open_session_db_for_profile", open_core_db)
+	def open_db(profile):
+		assert profile == "default"
+		return module.native_store.NativeStore(db_path)
 	module.open_session_db = open_db
+	# Routes that need only the store's location (the drafts' project catalog) find this scratch store, never the home the process inherits.
+	module.session_db_path = lambda: db_path
 	sys.modules[native.__name__] = native
 	async def runtime_reader(request, profile):
 		# Injected fixture; native active_list itself is exercised in test_native_contracts.
