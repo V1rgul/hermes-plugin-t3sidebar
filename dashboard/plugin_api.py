@@ -649,6 +649,20 @@ def runtime_message_count(live_count, stored_count=None):
 	return max(counts) if counts else None
 
 
+def require_actor(request, actor, home, capability, *, missing):
+	"""The profile boundary of every native entry point: an actor whose profile path is absolute and resolves to the served ``home``, a native HTTP grant (when the request carries one) for that same home, and ``capability``. A missing actor is refused with ``missing``, a (status, code) pair each caller keeps as its contract; the other refusals are 403."""
+	if actor is None:
+		raise HTTPException(*missing)
+	owner = Path(actor.profile_id)
+	if not owner.is_absolute() or owner.resolve() != home:
+		raise HTTPException(403, "profile_mismatch")
+	native = getattr(request.state, "native_http_principal", None)
+	if native is not None and native.get("profile_id") != str(home):
+		raise HTTPException(403, "profile_mismatch")
+	if capability not in actor.capabilities:
+		raise HTTPException(403, "permission_denied")
+
+
 def standalone_runtime(request, profile, actor):
 	# Version-sensitive standalone seam: use ONLY this process's already-loaded
 	# server and the native exact-home snapshot, never import a fresh registry or
@@ -657,18 +671,9 @@ def standalone_runtime(request, profile, actor):
 	from hermes_constants import get_hermes_home
 
 	home = get_hermes_home().resolve()
-	if actor is None:
-		raise HTTPException(503, "session_authority_unavailable")
-	owner = Path(actor.profile_id)
-	if not owner.is_absolute() or owner.resolve() != home:
-		raise HTTPException(403, "profile_mismatch")
 	# The installed standalone resolver does not check a native grant's home
-	# (its authority-backed branch does), so retain that boundary here too.
-	native = getattr(request.state, "native_http_principal", None)
-	if native is not None and native.get("profile_id") != str(home):
-		raise HTTPException(403, "profile_mismatch")
-	if "session:read" not in actor.capabilities:
-		raise HTTPException(403, "permission_denied")
+	# (its authority-backed branch does), so the guard retains that boundary here too.
+	require_actor(request, actor, home, "session:read", missing=(503, "session_authority_unavailable"))
 	server = sys.modules.get("tui_gateway.server")
 	if server is None:
 		raise HTTPException(503, "standalone_runtime_unavailable")
@@ -853,15 +858,10 @@ async def native_runtime(request, profile):
 
 	home = get_hermes_home().resolve()
 	db_path = authority_store_path(authority)
-	if (actor is None or not Path(actor.profile_id).is_absolute()
-		or Path(actor.profile_id).resolve() != home or authority.profile_id != str(home)
-		or db_path is None or db_path.parent != home):
+	# The authority's store is checked before the actor's capability: a foreign authority is a profile mismatch whatever the actor may do.
+	if authority.profile_id != str(home) or db_path is None or db_path.parent != home:
 		raise HTTPException(403, "profile_mismatch")
-	native = getattr(request.state, "native_http_principal", None)
-	if native is not None and native.get("profile_id") != str(home):
-		raise HTTPException(403, "profile_mismatch")
-	if "session:read" not in actor.capabilities:
-		raise HTTPException(403, "permission_denied")
+	require_actor(request, actor, home, "session:read", missing=(403, "profile_mismatch"))
 	# Narrow the native actor instead of naming its class, which Hermes renamed (Principal -> SessionActor) without an alias.
 	reader = dataclasses.replace(actor, capabilities=frozenset({"session:read"}))
 	connection = SimpleNamespace(authority=authority, actor=reader)
@@ -1274,16 +1274,7 @@ def native_control_guard(request, profile, unavailable):
 
 	home = get_hermes_home().resolve()
 	authority, actor = _session_mutation_context(request, profile)
-	if actor is None:
-		raise HTTPException(503, unavailable)
-	owner = Path(actor.profile_id)
-	if not owner.is_absolute() or owner.resolve() != home:
-		raise HTTPException(403, "profile_mismatch")
-	native = getattr(request.state, "native_http_principal", None)
-	if native is not None and native.get("profile_id") != str(home):
-		raise HTTPException(403, "profile_mismatch")
-	if "session:control" not in actor.capabilities:
-		raise HTTPException(403, "permission_denied")
+	require_actor(request, actor, home, "session:control", missing=(503, unavailable))
 	if authority is not None:
 		db_path = authority_store_path(authority)
 		if authority.profile_id != str(home) or db_path is None or db_path.parent != home:
