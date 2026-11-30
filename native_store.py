@@ -40,12 +40,21 @@ class NativeStore:
 
 	def session_archived(self, session_id):
 		"""Whether the row of an exact id is archived, or None when no row has that id. Reads the listing columns only, not the stored prompt and tool snapshots ``get_session`` joins."""
-		row = self.store.sessions.list_row(session_id)
+		try:
+			row = self.store.sessions.list_row(session_id)
+		except Exception:
+			# A listing column that does not convert, such as a stored instant that is not a number, fails the narrow read where the full record tolerates it: answer as the full read does, its own error included.
+			record = self.get_session(session_id)
+			return None if record is None else bool(record["archived"])
 		return None if row is None else row.archived
 
 	def session_exists(self, session_id):
 		"""Whether a row has exactly this id, read like ``session_archived``."""
-		return self.store.sessions.list_row(session_id) is not None
+		try:
+			return self.store.sessions.list_row(session_id) is not None
+		except Exception:
+			# Same case as in session_archived: a stored instant that does not convert.
+			return self.get_session(session_id) is not None
 
 	def session_title(self, session_id):
 		"""The stored title of an exact id; None when it is untitled or absent."""

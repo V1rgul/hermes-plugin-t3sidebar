@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -165,6 +166,35 @@ class NativeArchives(unittest.TestCase):
 			for none in ("untitled", "exac", "absent", "Stored title"):
 				self.assertIsNone(backend.native_title(self.profile, none), none)
 		self.assertEqual(self.db_path.read_bytes(), before)
+
+	def test_a_row_whose_listing_columns_do_not_convert_still_reads_its_archive_flag_over_http(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("broken-time", "cli")
+			db.create_session("ordinary", "cli")
+			db.set_session_archived("ordinary", True, notify=False)
+		# SQLite keeps any value in a non-STRICT REAL column; the listing read cannot turn this one into an instant.
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id = 'broken-time'")
+			conn.commit()
+		client = self.client()
+		with patch.object(backend, "open_session_db", side_effect=self.open_db):
+			answers = {sid: (response.status_code, response.json()) for sid in ("broken-time", "ordinary", "absent")
+				for response in [client.get(f"/sessions/{sid}/archive")]}
+		self.assertEqual(answers, {
+			"broken-time": (200, {"profile": self.profile, "id": "broken-time", "archived": False}),
+			"ordinary": (200, {"profile": self.profile, "id": "ordinary", "archived": True}),
+			"absent": (404, {"detail": "session_not_found"})})
+
+	def test_an_empty_stored_title_reads_empty_and_a_missing_one_none(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("empty", "cli")
+			db.create_session("untitled", "cli")
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			conn.execute("UPDATE sessions SET title = '' WHERE id = 'empty'")
+			conn.commit()
+		with patch.object(backend, "open_session_db", side_effect=self.open_db):
+			titles = [backend.native_title(self.profile, sid) for sid in ("empty", "untitled")]
+		self.assertEqual(titles, ["", None])
 
 	def test_query_policy_injections_and_per_request_profile_isolation(self):
 		archives = Mock(return_value={"sessions": [], "offset": 2, "limit": 3, "has_more": False})

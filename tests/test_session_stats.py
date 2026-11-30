@@ -124,6 +124,21 @@ class SessionStats(unittest.TestCase):
 					self.stats(missing)
 				self.assertEqual((error.exception.status_code, error.exception.detail), (404, "session_not_found"))
 
+	def test_a_row_whose_listing_columns_do_not_convert_still_has_its_figures_over_http(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("broken-time", "desktop")
+		# SQLite keeps any value in a non-STRICT REAL column; the listing read cannot turn this one into an instant.
+		with closing(sqlite3.connect(self.db_path)) as conn:
+			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id = 'broken-time'")
+			conn.commit()
+		app = FastAPI()
+		app.include_router(backend.create_router(Path(self.temp.name) / "metadata.sqlite3", profile_reader=lambda: "scratch-profile"))
+		with TestClient(app) as client, patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(self.db_path)):
+			answers = [(response.status_code, response.json()) for response in (client.get("/sessions/broken-time/stats"), client.get("/sessions/absent/stats"))]
+		self.assertEqual(answers, [(200, {"id": "broken-time", "tokens": {"main": 0, "subagents": 0, "hermes": 0}, "subagents": {"count": 0, "simultaneous": 0},
+			"working_seconds": 0, "messages": 0, "model_calls": 0, "tool_calls": 0, "compressions": 0, "profile": "scratch-profile"}),
+			(404, {"detail": "session_not_found"})])
+
 
 if __name__ == "__main__":
 	unittest.main()
