@@ -20,7 +20,7 @@ import uuid
 from typing import Annotated, Callable, Literal
 
 from types import SimpleNamespace
-from fastapi import APIRouter, HTTPException, Path as PathParameter, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path as PathParameter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
@@ -1420,12 +1420,32 @@ async def native_rename(request, profile, session_id, body):
 	return {"ok": True, "profile": profile, "session_id": session_id, "title": title}
 
 
+def no_store(response: Response):
+	"""Every route's dependency: answers are live, per-profile state. FastAPI merges the headers of this response into each successful answer, exactly as the routes' own Response parameter did; an error it raises carries its own headers."""
+	response.headers["Cache-Control"] = "no-store"
+
+
+class unavailable:
+	"""A route body's failure mapping: an HTTPException passes through, any other Exception becomes 503 ``code``, and cancellation (a BaseException) propagates."""
+
+	def __init__(self, code):
+		self.code = code
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, kind, error, traceback):
+		if kind is not None and issubclass(kind, Exception) and not issubclass(kind, HTTPException):
+			raise HTTPException(503, self.code) from error
+		return False
+
+
 def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None) -> APIRouter:
 	"""Inject a temporary path and clock for tests; production accepts neither over HTTP.
 
 	``limits_sampler`` is a zero-argument starter returning the running sampler. Only the module-level production router passes one, so routers built by tests never sample live provider limits. ``limits_redeemer`` replaces the banked-reset redemption and ``anthropic_redeemer`` the Anthropic reset claim, so tests never reach Codex or Anthropic.
 	"""
-	api = APIRouter()
+	api = APIRouter(dependencies=[Depends(no_store)])
 	# Exposed so tests can assert which router samples without starting it.
 	api.t3sidebar_limits_sampler = limits_sampler
 
@@ -1456,28 +1476,21 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return profile
 
 	@api.get("/environment")
-	def get_environment(request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
+	def get_environment(request: Request):
 		return {"profile": listing_profile(request), "home": str(Path.home())}
 
 	@api.get("/runtime")
-	async def get_runtime(request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	async def get_runtime(request: Request):
+		with unavailable("native_runtime_unavailable"):
 			profile = listing_profile(request)
 			# Desktop polls this route constantly, so the sampler starts with the first connected client after a backend restart and then keeps sampling while Desktop is closed.
 			sampler()
 			value = await (runtime_reader or native_runtime)(request, profile)
 			return {**value, "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_runtime_unavailable") from exc
 
 	@api.get("/sessions")
-	def get_sessions(request: Request, response: Response, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_sessions(request: Request, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
+		with unavailable("native_session_listing_unavailable"):
 			profile = listing_profile(request, ("offset", "limit"))
 			if offset == 0:
 				ids = store().organized_ids()
@@ -1485,90 +1498,51 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 				ids = ()
 			value = (sessions_reader or native_sessions)(profile, offset, limit, ids)
 			return {**value, "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_session_listing_unavailable") from exc
 
 	@api.get("/archives")
-	def get_archives(request: Request, response: Response, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_archives(request: Request, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
+		with unavailable("native_archive_listing_unavailable"):
 			profile = listing_profile(request, ("offset", "limit"))
 			value = (archives_reader or native_archives)(profile, offset, limit)
 			return {**value, "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_archive_listing_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/archive")
-	def get_archive(session_id: SessionId, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_archive(session_id: SessionId, request: Request):
+		with unavailable("native_archive_state_unavailable"):
 			profile = listing_profile(request)
 			value = (archive_reader or native_archive)(profile, session_id)
 			return {"profile": profile, "id": session_id, "archived": value["archived"]}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_archive_state_unavailable") from exc
 
 	@api.post("/sessions/{session_id}/archive")
-	async def set_archive(session_id: SessionId, body: SessionArchive, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	async def set_archive(session_id: SessionId, body: SessionArchive, request: Request):
+		with unavailable("native_archive_unavailable"):
 			profile = listing_profile(request)
 			return await native_set_archived(request, profile, session_id, body)
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_archive_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/snapshot")
-	def get_delete_snapshot(session_id: SessionId, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_delete_snapshot(session_id: SessionId, request: Request):
+		with unavailable("native_session_snapshot_unavailable"):
 			profile = listing_profile(request)
 			return {**native_delete_snapshot(profile, session_id), "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_session_snapshot_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/workspace")
-	def get_workspace(session_id: SessionId, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_workspace(session_id: SessionId, request: Request):
+		with unavailable("native_workspace_state_unavailable"):
 			profile = listing_profile(request)
 			return {**native_workspace(profile, session_id), "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_workspace_state_unavailable") from exc
 
 	@api.get("/sessions/{session_id}/stats")
-	def get_stats(session_id: SessionId, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	def get_stats(session_id: SessionId, request: Request):
+		with unavailable("native_session_stats_unavailable"):
 			profile = listing_profile(request)
 			return {**native_session_stats(profile, session_id), "profile": profile}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_session_stats_unavailable") from exc
 
 	@api.post("/sessions/{session_id}/delete")
-	async def delete_session(session_id: SessionId, body: SessionDelete, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	async def delete_session(session_id: SessionId, body: SessionDelete, request: Request):
+		# Ambiguous failures must retain the original request for exact retry.
+		with unavailable("native_delete_unavailable"):
 			profile = listing_profile(request)
 			value = await native_delete(request, profile, session_id, body)
-		except HTTPException:
-			raise
-		except Exception as exc:
-			# Ambiguous failures must retain the original request for exact retry.
-			raise HTTPException(503, "native_delete_unavailable") from exc
 		try:
 			# A deleted session's draft would otherwise come back as a card that reopens it in a new session.
 			await asyncio.to_thread(drafts().delete, value["deleted_ids"])
@@ -1583,46 +1557,30 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return value
 
 	@api.post("/drafts/sync")
-	def sync_drafts(body: DraftSync, request: Request, response: Response):
+	def sync_drafts(body: DraftSync, request: Request):
 		# One call per client every sync slot: its changes go up, everything changed since its cursor comes back.
-		response.headers["Cache-Control"] = "no-store"
-		try:
+		with unavailable("drafts_sync_failed"):
 			profile = listing_profile(request)
 			value = drafts().sync(body.since, [change.model_dump(exclude_none=True) for change in body.changes], body.sent_at)
 			return {**value, "profile": profile, "drafts": native_drafts(profile, value["drafts"])}
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "drafts_sync_failed") from exc
 
 	@api.post("/sessions/{session_id}/title")
-	async def rename_session(session_id: SessionId, body: SessionTitle, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
-		try:
+	async def rename_session(session_id: SessionId, body: SessionTitle, request: Request):
+		with unavailable("native_rename_unavailable"):
 			profile = listing_profile(request)
 			return await native_rename(request, profile, session_id, body)
-		except HTTPException:
-			raise
-		except Exception as exc:
-			raise HTTPException(503, "native_rename_unavailable") from exc
 
 	@api.get("/state", response_model=FlowState)
-	def get_state(request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
+	def get_state(request: Request):
 		listing_profile(request)
 		return store().state()
 
 	@api.post("/sessions/{session_id}", response_model=FlowState)
-	def update_session(session_id: SessionId, body: SessionAction, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
+	def update_session(session_id: SessionId, body: SessionAction, request: Request):
 		profile = listing_profile(request)
 		if body.action in ("pin", "snooze"):
-			try:
+			with unavailable("native_archive_state_unavailable"):
 				archive = (archive_reader or native_archive)(profile, session_id)
-			except HTTPException:
-				raise
-			except Exception as exc:
-				raise HTTPException(503, "native_archive_state_unavailable") from exc
 			if archive.get("id") != session_id or type(archive.get("archived")) is not bool:
 				raise HTTPException(503, "native_archive_state_unavailable")
 			if archive["archived"]:
@@ -1630,8 +1588,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return store().mutate(session_id, body)
 
 	@api.get("/usage/history")
-	async def get_usage_history(request: Request, response: Response, days: int = Query(7), tz: str = Query("UTC", min_length=1, max_length=64)):
-		response.headers["Cache-Control"] = "no-store"
+	async def get_usage_history(request: Request, days: int = Query(7), tz: str = Query("UTC", min_length=1, max_length=64)):
 		profile = listing_profile(request, ("days", "tz"))
 		db_path = history_db_path if history_db_path is not None else default_history_db_path(profile)
 		try:
@@ -1644,8 +1601,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return {**value, "profile": profile}
 
 	@api.get("/usage/limits")
-	def get_usage_limits(request: Request, response: Response, hours: int = Query(168, ge=1, le=usage_limits.MAX_HOURS)):
-		response.headers["Cache-Control"] = "no-store"
+	def get_usage_limits(request: Request, hours: int = Query(168, ge=1, le=usage_limits.MAX_HOURS)):
 		profile = listing_profile(request, ("hours",))
 		running = sampler()
 		limits_store = usage_limits.LimitsStore(limits_path if limits_path is not None else default_limits_path(), clock)
@@ -1660,7 +1616,6 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	@api.post("/usage/limits/collect")
 	async def collect_usage_limits(request: Request, response: Response):
 		# The page's Refresh: read every provider now, through the sampler, whose cooldown (shared by every client) refuses a collection started too soon after the previous one.
-		response.headers["Cache-Control"] = "no-store"
 		profile = listing_profile(request)
 		running = sampler()
 		if running is None:
@@ -1679,8 +1634,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		return {**value, "profile": profile}
 
 	@api.post("/usage/limits/redeem")
-	async def redeem_banked_reset(body: BankedResetRedeem, request: Request, response: Response):
-		response.headers["Cache-Control"] = "no-store"
+	async def redeem_banked_reset(body: BankedResetRedeem, request: Request):
 		profile = listing_profile(request)
 		if (body.provider == "anthropic") != (body.grant is not None):
 			raise HTTPException(422, "grant_mismatch")
