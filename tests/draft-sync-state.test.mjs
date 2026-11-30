@@ -387,26 +387,30 @@ test('a local-only draft whose save Desktop silently dropped is stored again by 
 	assert.deepEqual(restarted.localDrafts(scope).map(draft => draft.session_id), ['design']);
 });
 
-test('a source switch right after the reopened draft reaches its new composer leaves the stored drafts and the original untouched', async () => {
-	// The composer write has succeeded; the switch lands in the microtasks before the handoff is committed (one landing later finds it done).
-	for (const ticks of [0, 1, 2]) {
+test('a switch right after the reopened draft reaches its new composer still completes the handoff, in the drafts of the scope it started in', async () => {
+	// The target composer holds the text: refusing the transfer then would leave it in both places, and reopening the original later would
+	// overwrite a newer edit saved in the target.
+	for (const cwd of ['/test', null]) {
 		mock.reset();
-		store({ cursor: 1, known: { orphan: { text: 'one', cwd: '/test', project: null, edited_at: 33, seen: null } }, pending: {} });
-		const before = mock.storageData.get(STORAGE_KEY);
+		store({ cursor: 1, known: { orphan: { text: 'one', cwd, project: null, edited_at: 33, seen: null } }, pending: {} });
 		let accept, written;
 		const reached = new Promise(resolve => { written = resolve; });
-		const host = { ...mock.host, composer: { ...mock.host.composer, setDraft: () => { written(); return new Promise(resolve => { accept = resolve; }); } } };
+		// Desktop's setter takes the text at once; only its answer is held, so the switch can land just after the composer accepted it.
+		const host = { ...mock.host, composer: { ...mock.host.composer, setDraft: (...args) => { mock.host.composer.setDraft(...args); written(); return new Promise(resolve => { accept = resolve; }); } } };
 		const controller = createController(mock.ctx, mock.queryClient, { capture: captureScope, routes: () => mock.host.profileRoutes(), host }), scope = captureScope();
 		controllers.push(controller);
-		const opening = controller.openDraft(scope, { id: 'orphan', _draftOnly: true });
-		const outcome = opening.then(() => null, error => error);
+		const outcome = controller.openDraft(scope, { id: 'orphan', _draftOnly: true }).then(() => null, error => error);
 		await reached;
 		accept(true);
-		for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+		await Promise.resolve();
 		mock.switchScope();
-		assert.match((await outcome)?.message || '', /Source\/profile changed/, `switch after ${ticks} microtasks`);
-		assert.equal(mock.storageData.get(STORAGE_KEY), before, 'the stored drafts are unchanged');
-		assert.equal(stored().pending.orphan, undefined, 'the original is not marked for deletion');
+		const target = cwd ? 'fixture-created' : 'new';
+		assert.equal(await outcome, null, `${target}: the handoff completes`);
+		assert.equal(mock.control.mountedDrafts[target], 'one');
+		const { pending } = stored();
+		assert.equal(pending.orphan?.text, '', `${target}: the original is dropped`);
+		assert.equal(pending['fixture-created']?.text, cwd ? 'one' : undefined, `${target}: a created session holds the pending copy`);
+		assert.equal(mock.storageData.get('drafts:source-b:default'), undefined, `${target}: nothing lands in the drafts of the scope switched to`);
 	}
 });
 
