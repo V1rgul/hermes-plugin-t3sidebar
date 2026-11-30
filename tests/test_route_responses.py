@@ -148,6 +148,46 @@ class RouteResponses(unittest.TestCase):
 		with self.assertRaises(asyncio.CancelledError):
 			asyncio.run(endpoint(request, **extra))
 
+	def test_an_unexpected_failure_stays_the_cause_of_its_503(self):
+		error = Failure("private detail")
+
+		async def failing(request, profile):
+			raise error
+		api = backend.create_router(self.root / "state.sqlite3", profile_reader=lambda: "fixture", runtime_reader=failing)
+		endpoint = next(route.endpoint for route in api.routes if route.path == "/runtime")
+		request = Request({"type": "http", "method": "GET", "path": "/runtime", "query_string": b"", "headers": []})
+		with self.assertRaises(HTTPException) as mapped:
+			asyncio.run(endpoint(request))
+		self.assertEqual((mapped.exception.status_code, mapped.exception.detail), (503, "native_runtime_unavailable"))
+		# Kept for the server's own log of the 503, which the response never shows.
+		self.assertIs(mapped.exception.__cause__, error)
+
+	def test_an_async_route_answers_while_every_worker_thread_is_taken(self):
+		import anyio
+		from httpx import ASGITransport, AsyncClient
+
+		async def reader(request, profile):
+			return {"sessions": []}
+		app = FastAPI()
+		app.include_router(backend.create_router(self.root / "state.sqlite3", profile_reader=lambda: "fixture", runtime_reader=reader))
+
+		async def scenario():
+			async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+				limiter = anyio.to_thread.current_default_thread_limiter()
+				tokens = limiter.total_tokens
+				limiter.total_tokens = 1
+				try:
+					# The only worker thread token is held: setting the header must not need one.
+					async with limiter:
+						request = asyncio.ensure_future(client.get("/runtime"))
+						await anyio.wait_all_tasks_blocked()
+						answered = request.done()
+					response = await request
+				finally:
+					limiter.total_tokens = tokens
+				return answered, response.status_code, response.headers.get("cache-control")
+		self.assertEqual(asyncio.run(scenario()), (True, 200, "no-store"))
+
 	def test_the_routes_that_map_failures_their_own_way_keep_doing_so(self):
 		# Usage history and limits answer 422 for a bad argument; redeem answers 404 and 409 for an unknown account and a redemption in progress.
 		for owner, name in ((backend.usage_history, "history_payload"), (backend.usage_limits, "limits_payload")):

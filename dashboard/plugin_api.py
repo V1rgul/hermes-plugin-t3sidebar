@@ -1414,8 +1414,8 @@ async def native_rename(request, profile, session_id, body):
 	return {"ok": True, "profile": profile, "session_id": session_id, "title": title}
 
 
-def no_store(response: Response):
-	"""Every route's dependency: answers are live, per-profile state. FastAPI merges the headers of this response into each successful answer, exactly as the routes' own Response parameter did; an error it raises carries its own headers."""
+async def no_store(response: Response):
+	"""Every route's dependency: answers are live, per-profile state. FastAPI merges the headers of this response into each successful answer, exactly as the routes' own Response parameter did; an error it raises carries its own headers. Asynchronous, so setting a header never waits for a worker thread."""
 	response.headers["Cache-Control"] = "no-store"
 
 
