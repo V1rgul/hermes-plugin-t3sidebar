@@ -298,6 +298,18 @@ export function sameScope(a, b) { return a.connectionId === b.connectionId && a.
 export function captureScope() {
   return { connectionId: host.state.connectionId.get(), profile: host.state.profile.get() || 'default', epoch: gatewayActivationEpoch() };
 }
+// Desktop names the local connection 'local' in session owners, where a scope holds null.
+const ownsScope = (owner, scope) => owner?.connectionId === (scope.connectionId ?? 'local') && owner?.profile === scope.profile;
+// The profile a response must name: the route's target when discovery gave one, otherwise the scope's own.
+const servedProfile = (scope, route) => route?.targetProfile || scope.profile;
+// captureScope as React state: a source, profile, gateway or activation change renders again with a new scope.
+function useScope() {
+  const connectionId = useValue(host.state.connectionId), profile = useValue(host.state.profile);
+  useValue(host.state.gateway);
+  useValue(activationEpoch);
+  const epoch = gatewayActivationEpoch();
+  return useMemo(() => ({ connectionId, profile: profile || 'default', epoch }), [connectionId, profile, epoch]);
+}
 export function currentRoute(scope, routes) {
   const route = routes.find(r => r.connectionId === scope.connectionId && r.profile === scope.profile);
   if (!route && scope.connectionId !== null) throw new Error('Active source/profile route is unavailable. Retry after reconnecting.');
@@ -734,7 +746,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     }
     publishDrafts(scope, state);
   }
-  const ownsFocus = scope => { const owner = env.host.state?.focusedSessionOwner?.get(); return owner?.connectionId === (scope.connectionId ?? 'local') && owner?.profile === scope.profile; };
+  const ownsFocus = scope => ownsScope(env.host.state?.focusedSessionOwner?.get(), scope);
   // Text of one composer, or null when nothing answers for it (an unmounted session falls back to Desktop's local copy until its prune).
   // left: the session focus has just left, whose local copy Desktop wrote from its composer as focus moved, before any prune can erase it; Desktop's getter answers an empty copy with null, which then means empty.
   async function readComposer(scope, address, left = false) {
@@ -787,7 +799,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     return { projects: [home, ...projects] };
   }
   function qualified(value, scope, route) {
-    if (value?.profile !== (route?.targetProfile || scope.profile) || !Array.isArray(value?.sessions)) throw new Error('Invalid current-profile listing response.');
+    if (value?.profile !== servedProfile(scope, route) || !Array.isArray(value?.sessions)) throw new Error('Invalid current-profile listing response.');
     return value;
   }
   function readTicket(scope, ticket) {
@@ -796,12 +808,12 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   async function archiveFlag(scope, route, id) {
     const value = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/archive`));
-    if (value?.profile !== (route?.targetProfile || scope.profile) || value?.id !== id || typeof value?.archived !== 'boolean') throw new Error('The server did not confirm the exact native archive state. Refresh and retry.');
+    if (value?.profile !== servedProfile(scope, route) || value?.id !== id || typeof value?.archived !== 'boolean') throw new Error('The server did not confirm the exact native archive state. Refresh and retry.');
     return value.archived;
   }
   async function deleteSnapshot(scope, route, id) {
     const value = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/snapshot`));
-    if (value?.profile !== (route?.targetProfile || scope.profile) || value?.session_id !== id || typeof value.exists !== 'boolean' ||
+    if (value?.profile !== servedProfile(scope, route) || value?.session_id !== id || typeof value.exists !== 'boolean' ||
       !Number.isInteger(value.runtime_revision) || value.runtime_revision < 0 ||
       (value.exists ? !Number.isInteger(value.runtime_generation) || value.runtime_generation < 0 : value.runtime_revision !== 0 || value.runtime_generation !== null)) {
       throw new Error('The server did not confirm the exact session deletion snapshot.');
@@ -853,7 +865,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       const ownerMatches = () => {
         if (!hasAlias(row, env.host.state?.focusedStoredSessionId?.get())) return true;
         const owner = env.host.state?.focusedSessionOwner?.get();
-        return owner?.connectionId === (scope.connectionId ?? 'local') && owner?.profile === scope.profile;
+        return ownsScope(owner, scope);
       };
       if (!ownerMatches()) return false;
       try {
@@ -890,7 +902,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         readTicket(scope, ticket); return value;
       } catch (error) {
         readTicket(scope, ticket);
-        const value = await fenced(scope, () => env.host.listPersistedSessions(route, { profile: route?.targetProfile || scope.profile, limit: HISTORY_PAGE_SIZE }));
+        const value = await fenced(scope, () => env.host.listPersistedSessions(route, { profile: servedProfile(scope, route), limit: HISTORY_PAGE_SIZE }));
         readTicket(scope, ticket);
         return { ...value, capped: true, companionError: error.message };
       }
@@ -969,7 +981,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           const before = await archiveFlag(scope, route, id); // Unsupported/missing durable rows cannot be written.
           // Native authenticated HTTP, as the native sidebar archives: Desktop's gateway protocol refuses the session.archive RPC for a session this window has not opened.
           const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/archive`, { method: 'POST', body: { archived } }));
-          if (saved?.ok !== true || saved.profile !== (route?.targetProfile || scope.profile) || saved.session_id !== id || saved.archived !== archived) throw new Error('The server did not confirm this native archive change. Refresh and retry.');
+          if (saved?.ok !== true || saved.profile !== servedProfile(scope, route) || saved.session_id !== id || saved.archived !== archived) throw new Error('The server did not confirm this native archive change. Refresh and retry.');
           updateRows(scope, new Set([id]), { archived }, archived);
           let state;
           try {
@@ -1022,7 +1034,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         // Native authenticated HTTP, as the native sidebar renames: Desktop's gateway protocol refuses the session.title RPC for a session this window has not opened.
         await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
         const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(row.id)}/title`, { method: 'POST', body: { title } }));
-        if (saved?.ok !== true || saved.profile !== (route?.targetProfile || scope.profile) || saved.session_id !== row.id || typeof saved.title !== 'string' || !saved.title) {
+        if (saved?.ok !== true || saved.profile !== servedProfile(scope, route) || saved.session_id !== row.id || typeof saved.title !== 'string' || !saved.title) {
           throw new Error('The server did not confirm this session title. Refresh and retry.');
         }
         updateRows(scope, ids, { title: saved.title });
@@ -1054,7 +1066,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           const body = { since: state.cursor, sent_at: Date.now() / 1000,
             changes: sent.map(([session_id, change]) => ({ session_id, text: change.text, edited_at: change.edited_at, ...(change.cwd ? { cwd: change.cwd } : {}) })) };
           const value = await fenced(scope, () => ctx.rest('/drafts/sync', { method: 'POST', body }));
-          if (value?.profile !== (route?.targetProfile || scope.profile) || !Number.isSafeInteger(value.cursor) || value.cursor < 0 || typeof value.reset !== 'boolean' ||
+          if (value?.profile !== servedProfile(scope, route) || !Number.isSafeInteger(value.cursor) || value.cursor < 0 || typeof value.reset !== 'boolean' ||
             !Array.isArray(value.drafts) || !value.drafts.every(validDraft)) throw new Error('Invalid current-profile drafts response.');
           // The companion returns the current row of every changed session, once: anything else is not an acknowledgment of what was sent.
           const listed = new Set(value.drafts.map(draft => draft.session_id));
@@ -1164,7 +1176,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       const id = durableId(row);
       const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/stats`)));
       const value = answer();
-      if (value?.profile !== (route?.targetProfile || scope.profile) || value?.id !== id) throw new Error('The server did not confirm this session\'s statistics.');
+      if (value?.profile !== servedProfile(scope, route) || value?.id !== id) throw new Error('The server did not confirm this session\'s statistics.');
       const count = item => Number.isInteger(item) && item >= 0 ? item : null;
       return { tokens: { main: count(value.tokens?.main), subagents: count(value.tokens?.subagents), hermes: count(value.tokens?.hermes) },
         subagents: { count: count(value.subagents?.count), simultaneous: count(value.subagents?.simultaneous) },
@@ -1223,7 +1235,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           // Retain the exact request/fences after an ambiguous failure; never repeat
           // an irreversible mutation under a fresh identity merely because it timed out.
           const result = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/delete`, { method: 'POST', body: payload }));
-          if (result?.ok !== true || result.profile !== (route?.targetProfile || scope.profile) || result.session_id !== id || result.request_id !== payload.request_id || result.operation !== 'delete' || result.verified_absent !== true ||
+          if (result?.ok !== true || result.profile !== servedProfile(scope, route) || result.session_id !== id || result.request_id !== payload.request_id || result.operation !== 'delete' || result.verified_absent !== true ||
             typeof result.already_absent !== 'boolean' || (!result.already_absent && (result.revision !== payload.expected_revision + 1 || result.execution_generation !== payload.expected_generation)) ||
             !Array.isArray(result.deleted_ids) || !result.deleted_ids.includes(id) ||
             !result.deleted_ids.every(item => typeof item === 'string' && item.length > 0) || new Set(result.deleted_ids).size !== result.deleted_ids.length) {
@@ -1244,7 +1256,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         updateRows(scope, new Set(deletedIds), null);
         forgetDrafts(scope, deletedIds);
         const owner = env.host.state?.focusedSessionOwner?.get();
-        if (owner?.connectionId === (scope.connectionId ?? 'local') && owner?.profile === scope.profile && hasAlias(row, env.host.state?.focusedStoredSessionId?.get())) {
+        if (ownsScope(owner, scope) && hasAlias(row, env.host.state?.focusedStoredSessionId?.get())) {
           await fenced(scope, () => env.host.newChat(route));
         }
         deleteRequests.delete(requestKey);
@@ -1277,7 +1289,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
         const result = await fenced(scope, () => env.host.requestProfile(route, 'session.workspace.move', { session_key: id, cwd: target.path }));
         const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/workspace`));
-        if (result?.cwd !== target.path || saved?.profile !== (route?.targetProfile || scope.profile) || saved?.id !== id || saved.cwd !== target.path || !saved.project) {
+        if (result?.cwd !== target.path || saved?.profile !== servedProfile(scope, route) || saved?.id !== id || saved.cwd !== target.path || !saved.project) {
           throw new Error('The server did not confirm this exact session workspace move. Refresh and retry.');
         }
         updateRows(scope, new Set(aliases(row)), { cwd: saved.cwd, git_branch: saved.git_branch, git_repo_root: saved.git_repo_root, project: saved.project });
@@ -1415,7 +1427,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async projectHome(scope) {
       const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest('/environment')));
       const value = answer();
-      if (value?.profile !== (route?.targetProfile || scope.profile) || typeof value.home !== 'string' || !value.home) throw new Error('Current-profile backend home path unavailable.');
+      if (value?.profile !== servedProfile(scope, route) || typeof value.home !== 'string' || !value.home) throw new Error('Current-profile backend home path unavailable.');
       return value.home;
     },
 
@@ -1438,7 +1450,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       }));
       const owner = env.host.state.focusedSessionOwner.get();
       if (env.host.state.focusedStoredSessionId.get() !== created.stored_session_id ||
-        owner?.connectionId !== (scope.connectionId ?? 'local') || owner?.profile !== scope.profile) {
+        !ownsScope(owner, scope)) {
         throw new Error('Workspace handoff cancelled: selection changed after session creation. No final workspace update was sent.');
       }
       const info = await activeRequest(scope, 'session.cwd.set', { session_id: created.session_id, cwd: project.path });
@@ -2958,11 +2970,7 @@ const SharedTips = memo(function SharedTips({ api, root }) {
     h(sdk.TooltipContent, { side: tip.side, placement: 'row', hideWhenDetached: false }, tip.card === null ? multiline(tip.label) : cardTipLabel(tip.label, tip.card)));
 });
 export function HermesT3Sidebar({ ctx, controller, onAttention }) {
-  const connectionId = useValue(host.state.connectionId), profile = useValue(host.state.profile);
-  useValue(host.state.gateway);
-  useValue(activationEpoch);
-  const epoch = gatewayActivationEpoch();
-  const scope = useMemo(() => ({ connectionId, profile: profile || 'default', epoch }), [connectionId, profile, epoch]);
+  const scope = useScope();
   return h(ScopedSidebar, { key: JSON.stringify(scopeKey(scope)), scope, controller, ctx, onAttention });
 }
 export function projectDisplayPath(path, home) {
@@ -3180,14 +3188,14 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const emptyCandidates = useMemo(() => SECTIONS.flatMap(section => classified[section]).filter(row => row.newSession && !row._draftOnly), [classified]);
   // Search keystrokes and toolbar state do not touch these observers, which cover hidden empty sessions too.
   const draftObservers = useMemo(() => emptyCandidates.map(row => h(EmptySessionDraft, { key: draftIdentity(row), row, scope, controller, onPresence: onDraftPresence, refreshAt: runtime.dataUpdatedAt,
-    active: activeOwner?.connectionId === (scope.connectionId ?? 'local') && activeOwner?.profile === scope.profile && hasAlias(row, activeId) })), [emptyCandidates, scope, controller, onDraftPresence, runtime.dataUpdatedAt, activeOwner, activeId]);
+    active: ownsScope(activeOwner, scope) && hasAlias(row, activeId) })), [emptyCandidates, scope, controller, onDraftPresence, runtime.dataUpdatedAt, activeOwner, activeId]);
   // An observer only reports while mounted: forget the presence of a session that gained history, left the list or changed identity.
   useEffect(() => setEmptyDrafts(previous => {
     if (!previous.size) return previous;
     const ids = new Set(emptyCandidates.map(draftIdentity));
     return [...previous].every(id => ids.has(id)) ? previous : new Set([...previous].filter(id => ids.has(id)));
   }), [emptyCandidates]);
-  const ownsActive = activeOwner?.connectionId === (scope.connectionId ?? 'local') && activeOwner?.profile === scope.profile;
+  const ownsActive = ownsScope(activeOwner, scope);
   useDraftFocus({ controller, scope, rows, focusedId: ownsActive ? activeId : null, focus: draftFocus, lastSend });
   const tokens = useMemo(() => searchTokens(query), [query]);
   // Populate text only for rows actually searched; replacing the classified snapshot also replaces its search index.
@@ -3220,7 +3228,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
       const [id, label, token] = JSON.parse(key);
       if ((label === 'Woke' ? metadata.data.sessions[id]?.woke_at : metadata.data.completions?.[id]?.done_token) !== token) readMarkers.current.delete(key);
     }
-    if (!metadata.data || metadata.isError || mutation.isPending || !activeId || activeOwner?.connectionId !== (scope.connectionId ?? 'local') || activeOwner?.profile !== scope.profile) return;
+    if (!metadata.data || metadata.isError || mutation.isPending || !activeId || !ownsScope(activeOwner, scope)) return;
     const row = rows.find(item => hasAlias(item, activeId));
     const meta = row && metadata.data.sessions[durableId(row)];
     const completion = row && metadata.data.completions?.[durableId(row)];
@@ -3255,7 +3263,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   // Re-clicking the shown page's footer button closes it: the session it covered reopens through the public SDK, or the new-session draft returns when that is what was shown. A session that no longer lists (deleted, another source or profile) or fails to open falls back to a new chat; hosts without these doors keep the page.
   const closePage = useCallback(() => {
     const previous = beforePage.current, owner = previous?.owner;
-    const owned = owner?.connectionId === (scope.connectionId ?? 'local') && owner?.profile === scope.profile;
+    const owned = ownsScope(owner, scope);
     const row = previous?.id && owned ? latest.current.rows.find(item => hasAlias(item, previous.id)) : null;
     const fallback = () => Promise.resolve().then(() => controller.newChat(scope)).catch(() => { /* The page stays open; nothing else to undo. */ });
     if (row) void Promise.resolve().then(() => controller.open(scope, row)).catch(fallback);
@@ -3296,7 +3304,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const rowRef = useCallback((id, element) => { if (element) rowRefs.current.set(id, element); else rowRefs.current.delete(id); }, []);
   const disabled = latest.current.disabled;
   const renderRow = row => {
-    const active = activeOwner?.connectionId === (scope.connectionId ?? 'local') && activeOwner?.profile === scope.profile && hasAlias(row, activeId);
+    const active = ownsScope(activeOwner, scope) && hasAlias(row, activeId);
     const owned = menu?.key === row.key ? menu : null;
     // Clock-driven props reach only the cards that show them, so a poll that merely moves the clock re-renders no other card. The age is shown where no status badge takes its place (a Snoozed card always shows its countdown); the precise countdown only in the Snooze menu its card holds, open or fading out. Both are computed from the current poll when the badge leaves or the menu opens.
     const age = row.section === 'snoozed' ? snoozeRemaining(row.meta.wake_at, now) : cardStatus(row, active) ? null : relative(row.activity, now);
@@ -4204,11 +4212,7 @@ function updateUsagePreferences(ctx, client, patch) {
 // One component for both route pages; `view` picks the content and the only endpoint that page fetches.
 export function UsagePage({ ctx, view = 'usage' }) {
   useShowPage(view === 'limits' ? LIMITS_ROUTE : USAGE_ROUTE);
-  const connectionId = useValue(host.state.connectionId), profile = useValue(host.state.profile);
-  useValue(host.state.gateway);
-  useValue(activationEpoch);
-  const epoch = gatewayActivationEpoch();
-  const scope = useMemo(() => ({ connectionId, profile: profile || 'default', epoch }), [connectionId, profile, epoch]);
+  const scope = useScope();
   return h(ScopedUsagePage, { key: JSON.stringify(usageScopeKey(scope)), ctx, scope, view: view === 'limits' ? 'limits' : 'usage' });
 }
 function Segmented({ label, options, value, onChange, showLabel = true, sizing, className = '' }) {

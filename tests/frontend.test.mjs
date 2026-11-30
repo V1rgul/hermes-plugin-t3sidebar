@@ -1108,6 +1108,15 @@ test('foreign runtime profile cannot inject rows or contaminate matching stored 
   assert.ok(!mock.calls.some(c => c[0] === 'session.active_list'));
 });
 
+test('a local scope (no connection id) owns the focus Desktop attributes to the local connection, and only that one', async () => {
+  const scope = { connectionId: null, profile: 'default', epoch: 1 }, atom = value => ({ get: () => value });
+  for (const [owner, expected] of [[{ connectionId: 'local', profile: 'default' }, true], [{ connectionId: null, profile: 'default' }, false], [{ connectionId: 'local', profile: 'other' }, false]]) {
+    const c = flow.createController({ storage: mock.ctx.storage }, mock.queryClient, { capture: () => scope, routes: async () => [],
+      host: { composer: { getDraft: async () => 'typed text' }, state: { focusedStoredSessionId: atom('design'), focusedSessionOwner: atom(owner) } } });
+    assert.equal(await c.hasDraft(scope, { id: 'design' }), expected, JSON.stringify(owner)); c.dispose();
+  }
+});
+
 test('focused stored tile identity, not runtime id, selects row only for matching owner', async () => {
   await mount(); assert.equal(row('design').dataset.current, 'true');
   await act(async () => { mock.host.state.focusedSessionOwner.set({ connectionId: 'foreign', profile: 'default' }); });
