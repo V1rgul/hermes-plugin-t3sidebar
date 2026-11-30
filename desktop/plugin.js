@@ -1250,13 +1250,16 @@ export function createController(ctx, client = queryClient, env = { capture: cap
             !result.deleted_ids.every(item => typeof item === 'string' && item.length > 0) || new Set(result.deleted_ids).size !== result.deleted_ids.length) {
             throw new Error('The server did not confirm this exact session deletion.');
           }
-          // Read back in bounded chunks while polls are held off. Every read of a chunk settles, then the ids are judged in order, so the
-          // first failing id decides the error exactly as when they were read one by one.
+          // Read back in bounded chunks while polls are held off. The reads of a chunk go out together, each with its outcome captured at once so
+          // none escapes unhandled; they are then judged in id order, so the first failing id decides the error exactly as when they were read one
+          // by one, and that error is thrown as soon as it is known, without waiting for the rest of the chunk. No later chunk goes out after it.
           for (let start = 0; start < result.deleted_ids.length; start += DELETE_VERIFY_CHUNK) {
             const chunk = result.deleted_ids.slice(start, start + DELETE_VERIFY_CHUNK);
-            for (const snapshot of await Promise.allSettled(chunk.map(deletedId => deleteSnapshot(scope, route, deletedId)))) {
-              if (snapshot.status === 'rejected') throw snapshot.reason;
-              if (snapshot.value.exists) throw new Error('Deletion was acknowledged, but stored history still exists. Retry to verify.');
+            const outcomes = chunk.map(deletedId => deleteSnapshot(scope, route, deletedId).then(value => ({ value }), reason => ({ failed: true, reason })));
+            for (const outcome of outcomes) {
+              const { failed, reason, value } = await outcome;
+              if (failed) throw reason;
+              if (value.exists) throw new Error('Deletion was acknowledged, but stored history still exists. Retry to verify.');
             }
           }
           deletedIds = result.deleted_ids;

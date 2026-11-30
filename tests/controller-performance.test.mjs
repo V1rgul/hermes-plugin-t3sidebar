@@ -455,10 +455,12 @@ test('an early runtime, stats or Home read whose GET a write overtook sends it a
 });
 
 // A delete reports every compression segment and delegated child it removed; each must be verified absent before the action succeeds.
-function deleteFixture(t, { stillThere = null, failing = null } = {}) {
+function deleteFixture(t, { stillThere = null, failing = [], stalled = null } = {}) {
   const f = fixture(t, 'delete', { verify: false });
   const children = Array.from({ length: 19 }, (_, index) => `child-${index}`);
-  const counts = { posts: 0, snapshots: 0, inFlight: 0, maxInFlight: 0, posted: false };
+  const counts = { posts: 0, snapshots: 0, inFlight: 0, maxInFlight: 0, posted: false }, requested = [];
+  const stall = gate();
+  t.after(stall.release);
   let lingering = stillThere;
   f.controller.dispose();
   const rest = async (path, options) => {
@@ -468,9 +470,11 @@ function deleteFixture(t, { stillThere = null, failing = null } = {}) {
       return { ...value, deleted_ids: [...value.deleted_ids, ...children] };
     }
     if (!path.endsWith('/snapshot') || !counts.posted) return mock.ctx.rest(path, options);
-    counts.snapshots++; counts.inFlight++; counts.maxInFlight = Math.max(counts.maxInFlight, counts.inFlight);
+    const id = path.split('/')[2];
+    counts.snapshots++; counts.inFlight++; counts.maxInFlight = Math.max(counts.maxInFlight, counts.inFlight); requested.push(id);
     try {
-      if (path === `/sessions/${failing}/snapshot`) throw new Error('fixture snapshot read failed');
+      if ([failing].flat().includes(id)) throw new Error(`fixture snapshot read failed: ${id}`);
+      if (id === stalled) await stall.wait();
       for (let step = 0; step < 3; step++) await turn();
       const value = await mock.ctx.rest(path, options);
       return path === `/sessions/${lingering}/snapshot` ? { ...value, exists: true, runtime_revision: 0, runtime_generation: 0 } : value;
@@ -478,13 +482,14 @@ function deleteFixture(t, { stillThere = null, failing = null } = {}) {
   };
   const controller = createController({ ...mock.ctx, rest }, f.client, { capture: captureScope, routes: mock.host.profileRoutes, host: mock.host });
   t.after(() => controller.dispose());
-  return { ...f, controller, counts, children, settle() { lingering = null; } };
+  return { ...f, controller, counts, children, requested, stall, settle() { lingering = null; } };
 }
 
 test('delete verifies its deleted ids concurrently, at most eight at a time', async t => {
   const f = deleteFixture(t);
   await f.controller.delete(f.scope, f.row);
   assert.equal(f.counts.snapshots, 20, 'every deleted id is read back once');
+  assert.deepEqual(f.requested, ['design', ...f.children], 'each deleted id, in order, and no other');
   assert.ok(f.counts.maxInFlight > 1, `snapshots overlap (max ${f.counts.maxInFlight} in flight)`);
   assert.ok(f.counts.maxInFlight <= 8, `at most eight snapshots in flight (max ${f.counts.maxInFlight})`);
   assert.equal(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), false);
@@ -501,6 +506,24 @@ test('one deleted id still present in the middle of a chunk fails the delete and
   assert.deepEqual(writes[1][2].body, writes[0][2].body, 'the retry repeats the same request identity');
   assert.equal(f.counts.snapshots, 20);
   assert.equal(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), false);
+});
+
+test('a failed read-back settles the delete and frees the writer at once, without waiting for a stalled read of the same chunk', async t => {
+  // The first id's read fails; a later sibling's read also fails, and the last of the chunk never answers. Neither may escape unhandled.
+  const unhandled = [], listener = reason => unhandled.push(reason);
+  process.on('unhandledRejection', listener);
+  t.after(() => process.off('unhandledRejection', listener));
+  const f = deleteFixture(t, { failing: ['design', 'child-3'], stalled: 'child-6' });
+  const operation = track(f.controller.delete(f.scope, f.row));
+  for (let step = 0; step < 50 && !operation.settled; step++) await turn();
+  assert.equal(operation.settled, true, 'the delete does not wait for the stalled read');
+  assert.equal(operation.error?.message, 'fixture snapshot read failed: design', 'the first id in order decides the error');
+  await f.controller.mutate(f.scope, 'pinned', { action: 'unpin' });
+  assert.deepEqual(f.requested, ['design', ...f.children.slice(0, 7)], 'the whole first chunk was sent, and no later chunk');
+  assert.ok(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), 'nothing published as deleted');
+  f.stall.release();
+  for (let step = 0; step < 10; step++) await turn();
+  assert.deepEqual(unhandled, []);
 });
 
 test('when verification finds two problems, the first deleted id in order decides the error, as when they were read one by one', async t => {
