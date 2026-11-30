@@ -263,12 +263,13 @@ test('disposal rejects shared route waiters before any native action', async t =
   assert.equal(mock.calls.some(call => ['open', 'new'].includes(call[0])), false);
 });
 
-// The six GET-only reads use their route only to validate the answer's profile, so the GET does not wait for discovery.
+// The five polled GET-only reads use their route only to validate the answer's profile, so the GET does not wait for discovery. expanded is not
+// one of them: it is a user action, not a poll, and its pages go through React Query, whose shared in-flight fetch and cached error the route
+// fences of one call cannot guard, so it discovers its route before it reads (tests below).
 const ROUTED_READS = {
   list: (c, scope) => c.list(scope),
   archives: (c, scope) => c.archives(scope),
   runtime: (c, scope) => c.runtime(scope),
-  expanded: (c, scope) => c.expanded(scope, 1),
   stats: (c, scope) => c.stats(scope, { id: 'design' }),
   projectHome: (c, scope) => c.projectHome(scope)
 };
@@ -367,6 +368,65 @@ test('an early answer taken after a disposal or an ABA switch that follows disco
     assert.match(operation.error?.message || '', /Source\/profile changed/);
     assert.equal(f.client.getQueryData(queryKey), undefined, 'no old-scope answer is cached');
   });
+});
+
+const page = (sessions, has_more = false) => ({ profile: 'default', sessions, has_more });
+
+test('an expanded page is read only once its route is known, so a failed discovery leaves no page and no cached error', async t => {
+  let fail, gets = 0;
+  const f = readFixture(t, { routes: () => new Promise((_, reject) => { fail = reject; }), rest: async () => { gets++; throw new Error('fixture GET failed'); } });
+  const operation = track(f.controller.expanded(f.scope, 1));
+  for (let step = 0; step < 20; step++) await turn();
+  assert.equal(gets, 0, 'no page request before the route is known');
+  assert.deepEqual(f.client.getQueryCache().getAll().map(query => query.queryKey), [], 'no page query, so no cached error');
+  fail(new Error('wrong route')); await operation.done;
+  assert.equal(operation.error?.message, 'wrong route');
+  assert.deepEqual(f.client.getQueryCache().getAll().map(query => query.queryKey), []);
+});
+
+test('expanding again after a failed discovery reads its page afresh, never joining a request of the failed attempt', async t => {
+  let routes = 0, gets = 0, failFirst, releaseHeld;
+  const held = new Promise(resolve => { releaseHeld = resolve; });
+  const f = readFixture(t, {
+    routes: () => ++routes === 1 ? new Promise((_, reject) => { failFirst = reject; }) : mock.host.profileRoutes(),
+    // A page request sent while the first inventory is pending would still be in flight when the second expansion starts.
+    rest: async () => { gets++; if (routes === 1) await held; return page([{ id: 'retry-ok' }]); }
+  });
+  t.after(releaseHeld);
+  const first = track(f.controller.expanded(f.scope, 1));
+  await turn(); failFirst(new Error('inventory A failed')); await first.done;
+  assert.equal(first.error?.message, 'inventory A failed');
+  const second = track(f.controller.expanded(f.scope, 1));
+  for (let step = 0; step < 50 && !second.settled; step++) await turn();
+  releaseHeld(); await second.done;
+  assert.equal(second.error, undefined);
+  assert.equal(second.value.sessions[0].id, 'retry-ok');
+  assert.deepEqual({ routes, gets }, { routes: 2, gets: 1 });
+});
+
+test('a history invalidation while an expansion discovers its route makes that expansion read the page again', async t => {
+  let release, calls = 0;
+  const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }), rest: async () => page([{ id: `page-${++calls}` }]) });
+  const warm = f.controller.expanded(f.scope, 1); await turn(); release([{ ...f.scope }]); await warm;
+  const operation = track(f.controller.expanded(f.scope, 1));
+  await turn();
+  await f.client.invalidateQueries({ queryKey: [...scopeKey(f.scope), 'page'], refetchType: 'none' });
+  release([{ ...f.scope }]); await operation.done;
+  assert.equal(operation.error, undefined);
+  assert.deepEqual({ calls, result: operation.value.sessions[0].id }, { calls: 2, result: 'page-2' });
+});
+
+test('an expanded page read for a listing a write superseded never reaches the query cache', async t => {
+  // The page's own query function checks the read ticket: the outer check alone would refuse the listing but leave the pre-write page cached.
+  let release;
+  const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }) });
+  const operation = track(f.controller.expanded(f.scope, 1));
+  await turn();
+  await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
+  release([{ ...f.scope }]); await operation.done;
+  assert.equal(operation.error?.message, 'Superseded session listing.');
+  const pages = f.client.getQueryCache().getAll().filter(query => query.queryKey[4] === 'page');
+  assert.equal(pages.some(query => query.state.data !== undefined), false, 'no superseded page cached');
 });
 
 // A delete reports every compression segment and delegated child it removed; each must be verified absent before the action succeeds.

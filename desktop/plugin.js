@@ -775,13 +775,12 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   // A GET-only read sends its request while the route inventory is still being discovered: its route only validates the answer's profile, and
   // host.profileRoutes() waits for the slowest Desktop connection. Discovery still decides first: its failure wins whatever the request did, and
-  // the answer is handed over, as a getter that returns or throws it, only once the route is known. The request receives the discovery for a
-  // query function that must validate before React Query caches its value.
+  // the answer is handed over, as a getter that returns or throws it, only once the route is known.
   // The getter checks the scope as the read takes the answer: an answer that arrived early has passed its fences before discovery ended, and
   // a switch or a disposal can still come between them and the read.
   async function withRoute(scope, request) {
     const discovery = routeFor(scope);
-    const answer = request(discovery).then(value => () => { check(scope); return value; }, error => () => { check(scope); throw error; });
+    const answer = request().then(value => () => { check(scope); return value; }, error => () => { check(scope); throw error; });
     const route = await discovery;
     return [route, await answer];
   }
@@ -949,14 +948,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async expanded(scope, pages) {
       const ticket = generation;
       readTicket(scope, ticket);
-      // The query function validates against the route before React Query caches a page, so the first page can go out alongside discovery.
-      const read = (offset, route) => fenced(scope, () => client.fetchQuery({ queryKey: [...scopeKey(scope), 'page', offset], staleTime: Infinity, gcTime: HISTORY_PAGE_GC_MS,
-        queryFn: async () => { const raw = await fenced(scope, () => ctx.rest(`/sessions?offset=${offset}&limit=${HISTORY_PAGE_SIZE}`)); const value = qualified(raw, scope, await route); readTicket(scope, ticket); return value; } }));
-      const [route, first] = await withRoute(scope, discovery => pages >= 1 ? read(HISTORY_PAGE_SIZE, discovery) : Promise.resolve()), sessions = [];
+      // Not read alongside discovery like the polled reads: an expansion is a user action, and its pages go through React Query, whose shared
+      // in-flight fetch and cached error the fences of one call cannot guard.
+      const route = await routeFor(scope), sessions = [];
       let has_more = true;
       for (let page = 1; page <= pages && has_more; page++) {
         const offset = page * HISTORY_PAGE_SIZE;
-        const value = page === 1 ? first() : await read(offset, route);
+        const value = await fenced(scope, () => client.fetchQuery({ queryKey: [...scopeKey(scope), 'page', offset], staleTime: Infinity, gcTime: HISTORY_PAGE_GC_MS,
+          queryFn: async () => { const value = qualified(await fenced(scope, () => ctx.rest(`/sessions?offset=${offset}&limit=${HISTORY_PAGE_SIZE}`)), scope, route); readTicket(scope, ticket); return value; } }));
         readTicket(scope, ticket);
         sessions.push(...value.sessions); has_more = value.has_more;
       }
