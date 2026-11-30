@@ -1117,6 +1117,18 @@ test('a local scope (no connection id) owns the focus Desktop attributes to the 
   }
 });
 
+test('a route whose target profile is empty serves the scope\'s own profile: /runtime naming it is accepted, one naming the empty profile refused', async () => {
+  // An empty targetProfile means "no other target", like an absent one; only `||` gives that, `??` would expect the empty profile.
+  const scope = { connectionId: 'source-a', profile: 'own', epoch: 3 };
+  for (const [profile, accepted] of [['own', true], ['', false]]) {
+    const c = flow.createController({ rest: async () => ({ profile, sessions: [] }) }, mock.queryClient, { capture: () => scope, routes: async () => [{ ...scope, targetProfile: '' }], host: {} });
+    try {
+      if (accepted) assert.deepEqual(await c.runtime(scope), { profile: 'own', sessions: [] });
+      else await assert.rejects(c.runtime(scope), /Invalid current-profile listing response/);
+    } finally { c.dispose(); }
+  }
+});
+
 test('focused stored tile identity, not runtime id, selects row only for matching owner', async () => {
   await mount(); assert.equal(row('design').dataset.current, 'true');
   await act(async () => { mock.host.state.focusedSessionOwner.set({ connectionId: 'foreign', profile: 'default' }); });

@@ -107,6 +107,23 @@ test('a stored merge reused under successive live snapshots matches the unsplit 
 	}
 });
 
+test('a live-only row keeps its resolved_id, so a runtime keyed on that id lends it its provider, in both forms and without reordering', () => {
+	// No stored history: both rows are live-only. The first resolves to the second's session, whose runtime knows the provider.
+	const live = [{ id: 'first', session_key: 'only', resolved_id: 'borrow' }, { id: 'second', session_key: 'borrow', provider: 'real' }];
+	for (const [form, rows] of [['split', overlayLive(mergeStored([]), live)], ['unsplit', mergeRows([], [], live)]]) {
+		assert.deepEqual(rows.map(row => [row.id, row.resolved_id, row.provider]), [['only', 'borrow', 'real'], ['borrow', undefined, 'real']], form);
+	}
+});
+
+test('a stored row no runtime matches is the very same object in every overlay of one stored merge', () => {
+	// Overlays run on every runtime poll; a row nothing lends a field to is not copied again.
+	const stored = mergeStored([{ id: 'card', title: 'written', provider: 'fixed', message_count: 1 }, { id: 'other', title: 'busy' }]);
+	const quiet = overlayLive(stored, [{ session_key: 'another' }]), busy = overlayLive(stored, [{ id: 'run', session_key: 'other', status: 'working', provider: 'real' }]);
+	assert.strictEqual(quiet[0], stored.rows[0]);
+	assert.strictEqual(busy[0], stored.rows[0]);
+	assert.equal(busy[1].provider, 'real', 'the matched row did take the runtime\'s provider');
+});
+
 
 test('merging unique history visits lineage arrays linearly instead of rescanning all prior rows', () => {
 	let iterations = 0;
