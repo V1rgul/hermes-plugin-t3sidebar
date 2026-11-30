@@ -42,8 +42,8 @@ class NativeStore:
 		"""Whether the row of an exact id is archived, or None when no row has that id. Reads the listing columns only, not the stored prompt and tool snapshots ``get_session`` joins."""
 		try:
 			row = self.store.sessions.list_row(session_id)
-		except Exception:
-			# A listing column that does not convert, such as a stored instant that is not a number, fails the narrow read where the full record tolerates it: answer as the full read does, its own error included.
+		except ValueError:
+			# A listing column that does not convert, such as a stored instant that is not a number (list_row's float()), fails the narrow read where the full record tolerates it: answer as the full read does, its own error included. The fallback is a second observation of the store, accepted only for such a row: store contention propagates as at the base, which answered 503 for it, and is not retried here; a missing column or any other storage error propagates too.
 			record = self.get_session(session_id)
 			return None if record is None else bool(record["archived"])
 		return None if row is None else row.archived
@@ -52,8 +52,8 @@ class NativeStore:
 		"""Whether a row has exactly this id, read like ``session_archived``."""
 		try:
 			return self.store.sessions.list_row(session_id) is not None
-		except Exception:
-			# Same case as in session_archived: a stored instant that does not convert.
+		except ValueError:
+			# Same case and same limit as in session_archived: only a listing column that does not convert.
 			return self.get_session(session_id) is not None
 
 	def session_title(self, session_id):
