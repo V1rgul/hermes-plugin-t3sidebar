@@ -386,3 +386,44 @@ test('a local-only draft whose save Desktop silently dropped is stored again by 
 	controllers.push(restarted);
 	assert.deepEqual(restarted.localDrafts(scope).map(draft => draft.session_id), ['design']);
 });
+
+test('a source switch right after the reopened draft reaches its new composer leaves the stored drafts and the original untouched', async () => {
+	// The composer write has succeeded; the switch lands in the microtasks before the handoff is committed (one landing later finds it done).
+	for (const ticks of [0, 1, 2]) {
+		mock.reset();
+		store({ cursor: 1, known: { orphan: { text: 'one', cwd: '/test', project: null, edited_at: 33, seen: null } }, pending: {} });
+		const before = mock.storageData.get(STORAGE_KEY);
+		let accept, written;
+		const reached = new Promise(resolve => { written = resolve; });
+		const host = { ...mock.host, composer: { ...mock.host.composer, setDraft: () => { written(); return new Promise(resolve => { accept = resolve; }); } } };
+		const controller = createController(mock.ctx, mock.queryClient, { capture: captureScope, routes: () => mock.host.profileRoutes(), host }), scope = captureScope();
+		controllers.push(controller);
+		const opening = controller.openDraft(scope, { id: 'orphan', _draftOnly: true });
+		const outcome = opening.then(() => null, error => error);
+		await reached;
+		accept(true);
+		for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+		mock.switchScope();
+		assert.match((await outcome)?.message || '', /Source\/profile changed/, `switch after ${ticks} microtasks`);
+		assert.equal(mock.storageData.get(STORAGE_KEY), before, 'the stored drafts are unchanged');
+		assert.equal(stored().pending.orphan, undefined, 'the original is not marked for deletion');
+	}
+});
+
+test('a folder draft\'s session creation key names its draft: the same text under two ids gives two keys, a retry of one id keeps its key', async () => {
+	store({ cursor: 1, known: { 'orphan-a': { text: 'same words', cwd: '/test', project: null, edited_at: 33, seen: null },
+		'orphan-b': { text: 'same words', cwd: '/test', project: null, edited_at: 33, seen: null } }, pending: {} });
+	const keys = [];
+	const host = { ...mock.host, request: (method, params) => { if (method === 'session.create') keys.push(params.idempotency_key); return mock.host.request(method, params); } };
+	const controller = createController(mock.ctx, mock.queryClient, { capture: captureScope, routes: () => mock.host.profileRoutes(), host }), scope = captureScope();
+	controllers.push(controller);
+	// The first creation fails without an answer; its retry must not create a second session.
+	mock.control.createError = true;
+	await assert.rejects(controller.openDraft(scope, { id: 'orphan-a', _draftOnly: true }), /fixture create unavailable/);
+	mock.control.createError = false;
+	await controller.openDraft(scope, { id: 'orphan-a', _draftOnly: true });
+	await controller.openDraft(scope, { id: 'orphan-b', _draftOnly: true });
+	assert.equal(keys.length, 3);
+	assert.equal(keys[1], keys[0], 'a retry of the same draft keeps its key');
+	assert.notEqual(keys[2], keys[1], 'another draft with the same text gets its own key');
+});

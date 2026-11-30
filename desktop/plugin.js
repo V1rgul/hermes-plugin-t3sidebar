@@ -1163,6 +1163,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       let written = false;
       for (let attempt = 0; attempt < 20 && !(written = await writeComposer(scope, address, text)); attempt++) await new Promise(resolve => setTimeout(resolve, 100));
       if (!written) throw new Error('A new session opened, but the draft could not be put into its composer. It stays saved.');
+      // A switch after the composer took the text must leave the stored drafts as they were, the original included.
+      check(scope);
       if (created) state.pending.set(created.stored_session_id, { text, cwd, edited_at: Date.now() / 1000 });
       // Only the version copied leaves: one received or typed during the handoff is newer, and stays.
       if (source() === copied) dropDraft(state, id, cwd);
