@@ -27,17 +27,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 log = logging.getLogger(__name__)
 
 
-# Dashboard loads this file directly, without a reliable package name. Load exactly our fixed sibling ledger; no request or profile value controls code.
-_completion_spec = importlib.util.spec_from_file_location(
-	"hermes_t3sidebar_completion_state", Path(__file__).resolve().parents[1] / "completion_state.py")
-assert _completion_spec is not None and _completion_spec.loader is not None
-_completion_module = importlib.util.module_from_spec(_completion_spec)
-_completion_spec.loader.exec_module(_completion_module)
-CompletionStore = _completion_module.CompletionStore
-
-
 def _load_sibling(name, filename):
-	# Same fixed-path loading as the completion ledger: Usage page modules live beside it and are never chosen by a request.
+	# Dashboard loads this file directly, without a reliable package name. Load exactly our fixed sibling modules; no request or profile value controls code.
 	spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / filename)
 	assert spec is not None and spec.loader is not None
 	module = importlib.util.module_from_spec(spec)
@@ -45,6 +36,8 @@ def _load_sibling(name, filename):
 	return module
 
 
+_completion_module = _load_sibling("hermes_t3sidebar_completion_state", "completion_state.py")
+CompletionStore = _completion_module.CompletionStore
 usage_history = _load_sibling("hermes_t3sidebar_usage_history", "usage_history.py")
 usage_limits = _load_sibling("hermes_t3sidebar_shared_modules", "shared_modules.py").load_limits_module()
 banked_reset = _load_sibling("hermes_t3sidebar_banked_reset", "banked_reset.py")
@@ -107,8 +100,15 @@ def ensure_limits_sampler():
 	return usage_limits.start_limits_sampler(usage_limits.LimitsStore(default_limits_path()))
 
 
-SESSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
+# The completion ledger's definition. session_drafts keeps an identical copy: it is loaded by file path, outside any package, so it cannot import the ledger.
+SESSION_ID_PATTERN = _completion_module.SESSION_ID_PATTERN
 SessionId = Annotated[str, PathParameter(pattern=SESSION_ID_PATTERN, max_length=256)]
+
+
+def is_session_id(value):
+	return isinstance(value, str) and re.fullmatch(SESSION_ID_PATTERN, value) is not None
+
+
 Action = Literal["settle", "restore", "snooze", "pin", "unpin", "ack_wake", "ack_done"]
 
 
@@ -330,7 +330,7 @@ class HermesT3SidebarStore:
 
 		Delivery receipts stay, so a replayed end of their turns still cannot bring a Done back. Creates neither the store nor a table.
 		"""
-		if any(not isinstance(sid, str) or re.fullmatch(SESSION_ID_PATTERN, sid) is None for sid in session_ids):
+		if not all(is_session_id(sid) for sid in session_ids):
 			raise ValueError("invalid session id")
 		if not session_ids or not self.path.is_file():
 			return
@@ -350,7 +350,7 @@ class HermesT3SidebarStore:
 			connection.close()
 
 	def mutate(self, session_id: str, body: SessionAction) -> dict:
-		if not isinstance(session_id, str) or re.fullmatch(SESSION_ID_PATTERN, session_id) is None:
+		if not is_session_id(session_id):
 			raise ValueError("invalid session id")
 		return self._transaction(session_id, body)
 
@@ -1066,6 +1066,11 @@ def card_rows(db, rows):
 	return result
 
 
+def row_aliases(row):
+	"""Every id a native listing row stands for: its own, its compression root and its lineage segments (absent ones as None)."""
+	return (row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or []))
+
+
 def native_listing(db, offset, limit, organized_ids, archived_only, excluded, trust_exhaustion):
 	"""The native page plus organized conversations outside it, keyed by compression root, and whether a short page's exhaustion stood in for an exact-ID search; with ``trust_exhaustion`` false it never does. The caller proves that its reads saw one generation."""
 	page = db.list_sessions_rich(limit=limit, offset=offset, include_archived=False, archived_only=archived_only, include_hidden=False, exclude_sources=excluded)
@@ -1073,8 +1078,7 @@ def native_listing(db, offset, limit, organized_ids, archived_only, excluded, tr
 	# Organization may be stored under any native compression/reset alias,
 	# not only the root used to deduplicate output. Cover newly backfilled
 	# aliases too, so multiple organized segments do not repeat rich queries.
-	covered = {sid for row in page for sid in
-		(row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or [])) if sid}
+	covered = {sid for row in page for sid in row_aliases(row) if sid}
 	relied = False
 	if offset == 0 and not archived_only:
 		pending = set(organized_ids) - covered
@@ -1085,8 +1089,7 @@ def native_listing(db, offset, limit, organized_ids, archived_only, excluded, tr
 		# unbounded history scan or a raw-ID visibility approximation.
 		if len(page) == limit and len(pending) >= 32:
 			lookahead = db.list_sessions_rich(limit=500, offset=limit, include_archived=False, include_hidden=False, exclude_sources=excluded)
-			lookahead_matches = {sid: row for row in lookahead for sid in
-				(row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or [])) if sid in pending}
+			lookahead_matches = {sid: row for row in lookahead for sid in row_aliases(row) if sid in pending}
 			# A short page exhausts this same native filtered listing. Full
 			# pages retain exact-ID recovery beyond the bounded lookahead.
 			exhausted = trust_exhaustion and len(lookahead) < 500
@@ -1107,7 +1110,7 @@ def native_listing(db, offset, limit, organized_ids, archived_only, excluded, tr
 					matches = db.list_sessions_rich(limit=500, offset=match_offset, id_query=sid, include_archived=False, include_hidden=False, exclude_sources=excluded)
 				found = False
 				for row in matches:
-					ids = {row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or [])}
+					ids = set(row_aliases(row))
 					if sid in ids:
 						rows[row.get("_lineage_root_id") or row["id"]] = row
 						covered.update(value for value in ids if value)
@@ -1347,7 +1350,7 @@ async def native_delete(request, profile, session_id, body):
 			or type(result.get("execution_generation")) is not int
 			or result["execution_generation"] != body.expected_generation
 			or not isinstance(deleted_ids, list) or session_id not in deleted_ids
-			or any(not isinstance(sid, str) or re.fullmatch(SESSION_ID_PATTERN, sid) is None for sid in deleted_ids)
+			or not all(is_session_id(sid) for sid in deleted_ids)
 			or len(set(deleted_ids)) != len(deleted_ids)):
 			raise HTTPException(503, "native_delete_receipt_invalid")
 	snapshots = await asyncio.to_thread(native_delete_snapshots, profile, deleted_ids)
