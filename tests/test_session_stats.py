@@ -22,7 +22,7 @@ class SessionStats(unittest.TestCase):
 		self.db_path = Path(self.temp.name) / "state.db"
 
 	def stats(self, session_id):
-		with patch.object(backend, "open_session_db", side_effect=lambda profile, *, read_only: NativeStore(self.db_path)):
+		with patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(self.db_path)):
 			return backend.native_session_stats("scratch-profile", session_id)
 
 	def times(self, **spans):
@@ -102,13 +102,13 @@ class SessionStats(unittest.TestCase):
 		app = FastAPI()
 		app.include_router(backend.create_router(Path(self.temp.name) / "state.sqlite3"), prefix="/api")
 		with TestClient(app) as client, patch.object(backend, "served_profile", return_value="scratch-profile"), \
-			patch.object(backend, "open_session_db", side_effect=lambda profile, *, read_only: NativeStore(self.db_path)) as opened:
+			patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(self.db_path)) as opened:
 			response = client.get("/api/sessions/present/stats?profile=scratch-profile")
 			self.assertEqual(response.status_code, 200, response.text)
 			self.assertEqual(response.headers["cache-control"], "no-store")
 			self.assertEqual(set(response.json()), {"profile", "id", "tokens", "subagents", "working_seconds", "messages", "model_calls", "tool_calls", "compressions"})
 			self.assertEqual(response.json()["profile"], "scratch-profile")
-			self.assertTrue(all(call.kwargs["read_only"] for call in opened.call_args_list))
+			self.assertTrue(all(call.args == ("scratch-profile",) for call in opened.call_args_list))
 			self.assertEqual(client.get("/api/sessions/absent/stats").status_code, 404)
 			self.assertEqual(client.get("/api/sessions/present/stats?profile=foreign").status_code, 422)
 

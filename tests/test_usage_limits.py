@@ -67,6 +67,28 @@ class StoreTests(unittest.TestCase):
 		self.assertEqual(self.store.record(newer, checked_at=NOW + 900), 1)
 		self.assertEqual([row[0] for row in self.rows()], [NOW - 60, NOW + 250])
 
+	def test_the_payload_reads_samples_extras_and_status_from_one_snapshot(self):
+		self.store.record(codex(account("7ad3ca", NOW - 60, [window("weekly", 40.0, NOW + 1000)])), checked_at=NOW)
+		self.store.write_status({"interval_s": 300.0, "started_at": NOW - 600, "last_run_at": NOW - 60, "last_error": None})
+		connect, opened = sqlite3.connect, []
+
+		def write_meanwhile(statement):
+			# The sampler records a new status between the payload's reads.
+			if statement.startswith("SELECT provider, error FROM limit_provider_status"):
+				with closing(connect(self.path, timeout=5)) as writer, writer:
+					writer.execute("UPDATE limit_sampler_status SET last_error = 'store_failed:OperationalError'")
+
+		def reader(*args, **kwargs):
+			connection = connect(*args, **kwargs)
+			opened.append(args)
+			connection.set_trace_callback(write_meanwhile)
+			return connection
+		with patch.object(limits.sqlite3, "connect", reader):
+			payload = limits.limits_payload(self.store, hours=24, now=NOW, sampler_status=None)
+		self.assertEqual(len(opened), 1, "one reader")
+		self.assertIsNone(payload["sampler"]["last_error"], "the status of the snapshot the samples came from")
+		self.assertEqual(self.store.read_status()["last_error"], "store_failed:OperationalError")
+
 	def test_multi_account_pool_payload(self):
 		self.store.record(codex(
 			account("7ad3ca", NOW - 100, [window("five_hour", 10.0, NOW + 3600, "Session", 18000), window("weekly", 42.0, NOW + 9000, "Weekly", 604800)],
@@ -170,10 +192,10 @@ class StoreTests(unittest.TestCase):
 		self.store.record(codex(account("gone01", NOW - 50 * 3600, [window("weekly", 30.0, NOW - 3600)], label="Old seat")), checked_at=NOW - 50 * 3600)
 		self.store.record(codex(account("gone01", NOW - 50 * 3600, [window("weekly", 30.0, NOW - 3600)], label="Old seat", error="refresh_failed")), checked_at=NOW - 26 * 3600)
 		self.store.record(codex(account("dead01", None, [], error="refresh_failed")), checked_at=NOW - 60 * 3600)
-		full = self.store.read_rows
+		full, payload = self.store.read_rows, self.store.read_payload
 		for hours in (1, 24, 168):
 			windowed = limits.limits_payload(self.store, hours=hours, now=NOW)
-			with patch.object(self.store, "read_rows", lambda since=None: full(None)):
+			with patch.object(self.store, "read_payload", lambda since, **kwargs: payload(None, **kwargs)):
 				self.assertEqual(windowed, limits.limits_payload(self.store, hours=hours, now=NOW), hours)
 		gone = next(a for a in windowed["providers"][0]["accounts"] if a["id"] == "gone01")
 		self.assertEqual((gone["label"], gone["error"], gone["windows"][0]["used_percent"]), ("Old seat", "refresh_failed", 30.0))
@@ -192,10 +214,10 @@ class StoreTests(unittest.TestCase):
 		self.store.record(codex(account("gone01", NOW - 11 * 86400, [window("weekly", 30.0, NOW - 3600)], label="Renamed seat", error="refresh_failed")), checked_at=NOW - 10 * 86400)
 		self.store.record(codex(account("dead01", None, [], error="refresh_failed")), checked_at=NOW - 11.5 * 86400)
 		self.store.record(codex(account("live01", NOW - 30, [window("weekly", 99.0, NOW + 1000)]), account("live02", NOW - 30, [window("weekly", 51.0, NOW + 2000)], error="refresh_failed")), checked_at=NOW - 30)
-		full = self.store.read_rows
+		full, payload = self.store.read_rows, self.store.read_payload
 		for hours in (1, 6, 168):
 			windowed = limits.limits_payload(self.store, hours=hours, now=NOW)
-			with patch.object(self.store, "read_rows", lambda since=None: full(None)):
+			with patch.object(self.store, "read_payload", lambda since, **kwargs: payload(None, **kwargs)):
 				self.assertEqual(windowed, limits.limits_payload(self.store, hours=hours, now=NOW), hours)
 		accounts = {a["id"]: a for a in windowed["providers"][0]["accounts"]}
 		self.assertEqual((accounts["gone01"]["label"], accounts["gone01"]["error"], [w["key"] for w in accounts["gone01"]["windows"]]), ("Renamed seat", "refresh_failed", ["weekly", "five_hour"]))
@@ -971,7 +993,7 @@ class CreditTests(unittest.TestCase):
 			with closing(sqlite3.connect(path)) as connection:
 				connection.execute("DROP TABLE limit_credits")
 				connection.commit()
-			self.assertEqual(store.read_credits(), {})
+			self.assertEqual(store.read_account_extras()[0], {})
 
 
 NO_CLAUDE = lambda clock: None

@@ -70,12 +70,12 @@
 			"measured_median_ms": 44.35
 		},
 		"usage_limits_168h": {
-			"statements": 8,
+			"statements": 7,
 			"median_ms": 185.0,
 			"measured_median_ms": 45.246
 		},
 		"usage_limits_840h": {
-			"statements": 8,
+			"statements": 7,
 			"median_ms": 250.0,
 			"measured_median_ms": 62.394
 		}

@@ -33,7 +33,7 @@ class CardMetadata(unittest.TestCase):
 		self.db_path = self.root / "state.db"
 
 	def sessions(self, *organized):
-		with patch.object(backend, "open_session_db", side_effect=lambda profile, *, read_only: NativeStore(self.db_path)):
+		with patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(self.db_path)):
 			return backend.native_sessions("scratch-profile", 0, 500, organized)["sessions"]
 
 	def test_native_projects_longest_folder_multiple_folders_archived_and_boundary(self):

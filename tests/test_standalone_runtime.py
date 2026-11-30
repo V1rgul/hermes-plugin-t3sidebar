@@ -83,8 +83,7 @@ class StandaloneRuntime(unittest.TestCase):
 			"agent": SimpleNamespace(session_id=key, model="synthetic-model"),
 			"history": [{"role": "user", "content": "private-live-prompt"}], "created_at": 1}
 
-	def open_db(self, profile, *, read_only):
-		self.assertTrue(read_only)
+	def open_db(self, profile):
 		self.lookups.append(profile)
 		return NativeStore(self.homes[profile] / "state.db")
 

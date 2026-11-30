@@ -38,12 +38,11 @@ class MissingProjectHelpers(unittest.TestCase):
 		self.assertEqual(backend.card_project(None, []), HOME)
 		self.assertEqual(backend.card_project(" /work/repo ", [project("p", "/work/repo")]),
 			{"id": "/work/repo", "name": "repo", "icon": None, "color": None, "cwd": "/work/repo"})
-		self.assertEqual(backend.card_projects(SimpleNamespace(db_path=self.root / "state.db")), [])
+		self.assertEqual(backend.card_projects(self.root / "state.db"), [])
 
 	def test_drafts_stay_listed_with_their_folder(self):
-		db = SimpleNamespace(db_path=self.root / "state.db", close=lambda: None)
 		drafts = [{"session_id": "a", "text": "kept", "cwd": "/work/repo"}, {"session_id": "b", "text": None, "cwd": "/work/repo"}]
-		with patch.object(backend, "open_session_db", return_value=db):
+		with patch.object(backend, "session_db_path", return_value=self.root / "state.db"):
 			value = backend.native_drafts("default", drafts)
 		self.assertEqual([(draft["session_id"], draft["project"]) for draft in value], [
 			("a", {"id": "/work/repo", "name": "repo", "icon": None, "color": None, "cwd": "/work/repo"}), ("b", None)])

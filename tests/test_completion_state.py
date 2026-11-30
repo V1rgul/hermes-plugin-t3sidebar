@@ -310,9 +310,8 @@ class CompletionTests(unittest.TestCase):
                 db._conn.execute("INSERT INTO sessions(id, source, started_at, parent_session_id) VALUES ('old-tip', 'cli', 2, 'old-root')")
                 db._conn.execute("INSERT INTO sessions(id, source, started_at) VALUES ('recent', 'cli', 100)")
         before = native_path.read_bytes()
-        def open_db(profile, *, read_only):
+        def open_db(profile):
             self.assertEqual(profile, "exact")
-            self.assertTrue(read_only)
             return NativeStore(native_path)
         client = self.client(profile_reader=lambda: "exact")
         with patch.object(backend, "open_session_db", open_db):

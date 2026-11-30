@@ -32,9 +32,8 @@ class NativeArchives(unittest.TestCase):
 		self.addCleanup(client.close)
 		return client
 
-	def open_db(self, profile, *, read_only):
+	def open_db(self, profile):
 		self.assertEqual(profile, self.profile)
-		self.assertIs(read_only, True)
 		return NativeStore(self.db_path)
 
 	def test_compressed_archive_rich_metadata_and_restore_readback_are_readonly(self):

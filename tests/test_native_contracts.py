@@ -122,9 +122,8 @@ class NativeContracts(unittest.TestCase):
 				db.create_session(f"recent-{i:03d}", "cli", cwd="/recent")
 		fake = ModuleType("hermes_cli.web_server_sessions")
 		opened = []
-		def open_db(profile, *, read_only):
+		def open_db(profile):
 			self.assertEqual(profile, "exact-profile")
-			self.assertTrue(read_only)
 			opened.append(profile)
 			return NativeStore(db_path)
 		self.enterContext(patch.object(backend, "open_session_db", open_db))
@@ -224,7 +223,7 @@ class NativeContracts(unittest.TestCase):
 				db.create_session(f"internal-{source}", source)
 			db.create_session("recent-human", "cli")
 		fake = ModuleType("hermes_cli.web_server_sessions")
-		self.enterContext(patch.object(backend, "open_session_db", lambda profile, *, read_only: NativeStore(db_path)))
+		self.enterContext(patch.object(backend, "open_session_db", lambda profile: NativeStore(db_path)))
 		before = db_path.read_bytes()
 		with patch.dict(sys.modules, {fake.__name__: fake}):
 			first = backend.native_sessions("exact-profile", 0, 1, ())
@@ -241,7 +240,7 @@ class NativeContracts(unittest.TestCase):
 			db.create_session("human", "cli")
 			db.create_session("job-run", "cron")
 		fake = ModuleType("hermes_cli.web_server_sessions")
-		self.enterContext(patch.object(backend, "open_session_db", lambda profile, *, read_only: NativeStore(db_path)))
+		self.enterContext(patch.object(backend, "open_session_db", lambda profile: NativeStore(db_path)))
 		with patch.dict(sys.modules, {fake.__name__: fake}):
 			for offset, expected in [(0, ["human"]), (1, [])]:
 				rows = backend.native_sessions("exact-profile", offset, 1, ("job-run",))["sessions"]

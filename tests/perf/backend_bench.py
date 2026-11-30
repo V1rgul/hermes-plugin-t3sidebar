@@ -658,8 +658,8 @@ def main(argv=None):
 		build_s = fx.build(impls[-1].api)
 		sys.stderr.write(f"  {fx.counts} + {fx.limit_rows} limit rows in {build_s:.1f} s\n")
 
-		def open_db(profile, *, read_only):
-			# The plugin only ever asks for read-only listings; refuse anything else so a regression cannot write to the fixture or reach a real profile.
+		def open_db(profile, *, read_only=True):
+			# The plugin only ever asks for read-only listings (older baselines say so with read_only=True; the current reader takes no flag); refuse anything else so a regression cannot write to the fixture or reach a real profile.
 			if profile != PROFILE or read_only is not True:
 				raise AssertionError(f"unexpected native open: {profile!r} read_only={read_only!r}")
 			return NativeStore(fx.native)

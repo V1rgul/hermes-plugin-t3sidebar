@@ -1101,12 +1101,15 @@ class LimitsStore:
 				raise
 
 	@contextmanager
-	def _reader(self):
+	def _reader(self, snapshot=False):
 		if not self.path.exists():
 			yield None
 			return
 		# mode=rw: never create the file from a read, but still able to open a WAL database whose -shm was cleaned up on close.
 		with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=rw", uri=True, timeout=30)) as connection:
+			if snapshot:
+				# One read transaction, so every read through this connection sees the same state of the store; closing the connection ends it.
+				connection.execute("BEGIN")
 			tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 			yield connection if "limit_samples" in tables else None
 
@@ -1216,10 +1219,12 @@ class LimitsStore:
 
 	def read_status(self):
 		with self._reader() as connection:
-			if connection is None:
-				return None
-			row = connection.execute(
-				"SELECT interval_s, started_at, last_run_at, last_error FROM limit_sampler_status WHERE id = 1").fetchone()
+			return None if connection is None else self._status(connection)
+
+	@staticmethod
+	def _status(connection):
+		row = connection.execute(
+			"SELECT interval_s, started_at, last_run_at, last_error FROM limit_sampler_status WHERE id = 1").fetchone()
 		if row is None:
 			return None
 		return {"interval_s": row[0], "started_at": row[1], "last_run_at": row[2], "last_error": row[3]}
@@ -1227,57 +1232,55 @@ class LimitsStore:
 	def read_rows(self, since=None):
 		"""Rows from ``since`` on, extended back per account to its newest window sample (or newest row without any) so the latest windows, label, priority and error stay exact for accounts that stopped sampling; ``None`` reads everything."""
 		with self._reader() as connection:
-			if connection is None:
-				return [], {}
-			columns = ("SELECT t, provider, account_id, account_label, priority, plan, banked_resets, window_key, window_label, "
-				"window_seconds, scope, model, used_percent, resets_at, error FROM limit_samples")
-			order = " ORDER BY provider, account_id, t, rowid"
-			if since is None:
-				rows = connection.execute(columns + order).fetchall()
-			else:
-				# Each account's own floor, so one account that stopped long ago does not pull every other account's older rows in; both lookups and the range read walk the (provider, account_id, t) index.
-				rows = connection.execute(
-					"SELECT s.t, s.provider, s.account_id, s.account_label, s.priority, s.plan, s.banked_resets, s.window_key, s.window_label, "
-					"s.window_seconds, s.scope, s.model, s.used_percent, s.resets_at, s.error "
-					"FROM (SELECT DISTINCT provider, account_id FROM limit_samples) a JOIN limit_samples s "
-					"ON s.provider = a.provider AND s.account_id = a.account_id AND s.t >= MIN(?, COALESCE("
-					"(SELECT w.t FROM limit_samples w WHERE w.provider = a.provider AND w.account_id = a.account_id AND w.window_key IS NOT NULL ORDER BY w.t DESC LIMIT 1), "
-					"(SELECT MAX(m.t) FROM limit_samples m WHERE m.provider = a.provider AND m.account_id = a.account_id))) "
-					"ORDER BY s.provider, s.account_id, s.t, s.rowid", (since,)).fetchall()
-			statuses = {provider: error for provider, error in connection.execute("SELECT provider, error FROM limit_provider_status")}
+			return ([], {}) if connection is None else self._rows(connection, since)
+
+	@staticmethod
+	def _rows(connection, since):
+		columns = ("SELECT t, provider, account_id, account_label, priority, plan, banked_resets, window_key, window_label, "
+			"window_seconds, scope, model, used_percent, resets_at, error FROM limit_samples")
+		order = " ORDER BY provider, account_id, t, rowid"
+		if since is None:
+			rows = connection.execute(columns + order).fetchall()
+		else:
+			# Each account's own floor, so one account that stopped long ago does not pull every other account's older rows in; both lookups and the range read walk the (provider, account_id, t) index.
+			rows = connection.execute(
+				"SELECT s.t, s.provider, s.account_id, s.account_label, s.priority, s.plan, s.banked_resets, s.window_key, s.window_label, "
+				"s.window_seconds, s.scope, s.model, s.used_percent, s.resets_at, s.error "
+				"FROM (SELECT DISTINCT provider, account_id FROM limit_samples) a JOIN limit_samples s "
+				"ON s.provider = a.provider AND s.account_id = a.account_id AND s.t >= MIN(?, COALESCE("
+				"(SELECT w.t FROM limit_samples w WHERE w.provider = a.provider AND w.account_id = a.account_id AND w.window_key IS NOT NULL ORDER BY w.t DESC LIMIT 1), "
+				"(SELECT MAX(m.t) FROM limit_samples m WHERE m.provider = a.provider AND m.account_id = a.account_id))) "
+				"ORDER BY s.provider, s.account_id, s.t, s.rowid", (since,)).fetchall()
+		statuses = {provider: error for provider, error in connection.execute("SELECT provider, error FROM limit_provider_status")}
 		return rows, statuses
 
 	def read_account_extras(self):
-		"""(credits, reset grants) through one connection, as ``read_credits`` and ``read_reset_grants`` return them; a table missing from an older store reads empty."""
+		"""(credits, reset grants) through one connection: ``{(provider, account_id): (credits_fetched_at, credits_json, applicable_count)}`` and ``{(provider, account_id): (fetched_at, grants_json, weekly_share_used)}``; a table missing from an older store reads empty."""
 		with self._reader() as connection:
-			if connection is None:
-				return {}, {}
+			return ({}, {}) if connection is None else self._account_extras(connection)
 
-			def rows(sql):
-				# One statement each: a store created before a table existed fails the read instead of being checked first.
-				try:
-					return connection.execute(sql).fetchall()
-				except sqlite3.OperationalError:
-					return []
-			credits = {(provider, account_id): (fetched, text, applicable) for provider, account_id, fetched, text, applicable in rows(
-				"SELECT provider, account_id, credits_fetched_at, credits_json, applicable_count FROM limit_credits")}
-			grants = {(provider, account_id): (fetched, text, share) for provider, account_id, fetched, text, share in rows(
-				"SELECT provider, account_id, fetched_at, grants_json, weekly_share_used FROM limit_reset_grants")}
+	@staticmethod
+	def _account_extras(connection):
+		def rows(sql):
+			# One statement each: a store created before a table existed fails the read instead of being checked first.
+			try:
+				return connection.execute(sql).fetchall()
+			except sqlite3.OperationalError:
+				return []
+		credits = {(provider, account_id): (fetched, text, applicable) for provider, account_id, fetched, text, applicable in rows(
+			"SELECT provider, account_id, credits_fetched_at, credits_json, applicable_count FROM limit_credits")}
+		grants = {(provider, account_id): (fetched, text, share) for provider, account_id, fetched, text, share in rows(
+			"SELECT provider, account_id, fetched_at, grants_json, weekly_share_used FROM limit_reset_grants")}
 		return credits, grants
 
-	def read_reset_grants(self):
-		"""{(provider, account_id): (fetched_at, grants_json, weekly_share_used)}; empty for a store created before the table existed."""
-		return self.read_account_extras()[1]
-
-	def read_credits(self):
-		"""{(provider, account_id): (credits_fetched_at, credits_json, applicable_count)}; empty for a store created before the table existed."""
-		with self._reader() as connection:
+	def read_payload(self, since, *, status):
+		"""What ``limits_payload`` reads, from one connection and one snapshot: ``read_rows(since)``, ``read_account_extras()`` and, when ``status`` is true, ``read_status()``, as ``(rows, statuses, credits, grants, status)``."""
+		with self._reader(snapshot=True) as connection:
 			if connection is None:
-				return {}
-			if connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'limit_credits'").fetchone() is None:
-				return {}
-			return {(provider, account_id): (fetched, text, applicable) for provider, account_id, fetched, text, applicable in connection.execute(
-				"SELECT provider, account_id, credits_fetched_at, credits_json, applicable_count FROM limit_credits")}
+				return [], {}, {}, {}, None
+			rows, statuses = self._rows(connection, since)
+			credits, grants = self._account_extras(connection)
+			return rows, statuses, credits, grants, self._status(connection) if status else None
 
 
 def _status_error(value):
@@ -1381,8 +1384,7 @@ def limits_payload(store, *, hours, now, sampler_status=None):
 	if now is None:
 		raise ValueError("now must be a finite epoch timestamp")
 	since = now - hours * 3600.0
-	rows, statuses = store.read_rows(since)
-	credit_rows, grant_rows = store.read_account_extras()
+	rows, statuses, credit_rows, grant_rows, stored_status = store.read_payload(since, status=sampler_status is None)
 	providers = {}
 
 	def provider_block(slug):
@@ -1434,7 +1436,7 @@ def limits_payload(store, *, hours, now, sampler_status=None):
 		logged_out = block["error"] == "logged_out"
 		result.append({**block, "error": None if logged_out else block["error"], "auth": "logged_out" if logged_out else "ok", "auth_reason": None, "accounts": accounts, "history": history})
 	if sampler_status is None:
-		sampler_status = store.read_status()
+		sampler_status = stored_status
 	return {"generated_at": now, "sampler": _sampler_block(sampler_status, now), "providers": result}
 
 

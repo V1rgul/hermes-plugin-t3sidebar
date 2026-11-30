@@ -60,8 +60,8 @@ def session_db_path() -> Path:
 	return get_hermes_home() / "state.db"
 
 
-def open_session_db(profile, *, read_only=True):
-	"""The served profile's session store through Hermes's public storage interface, read-only. ``profile`` is already asserted to be the served one by every caller; any failure to open is a generic 503."""
+def open_session_db(profile):
+	"""The served profile's session store through Hermes's public storage interface, always read-only. ``profile`` is already asserted to be the served one by every caller; any failure to open is a generic 503."""
 	path = session_db_path()
 	try:
 		# Hermes creates and migrates the store when the profile's gateway starts; an empty file was never initialized.
@@ -724,12 +724,12 @@ def standalone_runtime(request, profile, actor):
 	if not rows:
 		return {"sessions": []}
 	# Persisted source facts win; native empty drafts have no DB row yet, so retain their source captured during the same exact-home native mapping.
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		if Path(db.db_path).resolve().parent != home:
 			raise HTTPException(403, "profile_mismatch")
 		stored = stored_rows(db, {row["session_key"] for row in rows})
-		projects = card_projects(db)
+		projects = card_projects(db.db_path)
 		owners = project_owners(projects)
 		visible = []
 		for row in rows:
@@ -781,7 +781,7 @@ def authority_runtime_rows(db_path, rows):
 			and not runtime_retired(with_db, row)]
 		stored = stored_rows(with_db, {row.get("session_key") or row["id"] for row in rows})
 		rows = [row for row in rows if not subagent_run(stored.get(row.get("session_key") or row["id"]))]
-		projects = card_projects(with_db) if rows else []
+		projects = card_projects(db_path) if rows else []
 		owners = project_owners(projects)
 		result = []
 		for row in rows:
@@ -911,12 +911,11 @@ LIST_FIELDS = frozenset({"id", "source", "archived", "resolved_id", "title", "pr
 	"last_active", "started_at", "updated_at", "message_count", "unread", "_lineage_root_id", "_lineage_ids"})
 
 
-def card_projects(db):
-	"""Read this store's catalog once, without schema initialization or home lookup."""
-	db_path = getattr(db, "db_path", None)
-	if db_path is None:
+def card_projects(store_path):
+	"""Read the catalog beside this session store once, without opening the store, schema initialization or home lookup."""
+	if store_path is None:
 		return []
-	path = Path(db_path).resolve().parent / "projects.db"
+	path = Path(store_path).resolve().parent / "projects.db"
 	if not path.is_file():
 		return []
 	try:
@@ -1039,7 +1038,7 @@ def card_rows(db, rows):
 	billing_ids = {sid for row, provider in zip(rows, providers) if provider is None
 		for sid in [row["id"], *(row.get("_lineage_ids") or [])]}
 	billing = card_billing_providers(db, billing_ids) if billing_ids else {}
-	projects = card_projects(db) if rows else []
+	projects = card_projects(getattr(db, "db_path", None)) if rows else []
 	owners = project_owners(projects)
 	result = []
 	for row, tip, provider in zip(rows, tips, providers):
@@ -1124,7 +1123,7 @@ def native_sessions(profile, offset, limit, organized_ids, archived_only=False):
 
 	# The read-only store never migrates or repairs. Native rich projection
 	# owns compression roots, project/branch inheritance and visibility.
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		# A short page's exhaustion stands in for exact-ID searches only when admission, lookahead and backfill saw one generation, so a concurrent archive/reset cannot invalidate it halfway through the response. The snapshot proves that afterwards (with or without one read transaction); when it fails, the listing is read again with exact-ID recovery.
 		for trust_exhaustion in (True, False):
@@ -1145,7 +1144,7 @@ def native_archives(profile, offset, limit):
 def native_archive(profile, session_id):
 	"""Read an exact stored ID, never a title/key/substring or lineage alias."""
 
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		archived = db.session_archived(session_id)
 		if archived is None:
@@ -1158,13 +1157,13 @@ def native_archive(profile, session_id):
 def native_workspace(profile, session_id):
 	"""Exact stored segment facts after a native move; no resume/title/alias resolution."""
 
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		row = db.get_session(session_id)
 		if row is None:
 			raise HTTPException(404, "session_not_found")
 		return {"id": session_id, **{key: row.get(key) for key in ("cwd", "git_branch", "git_repo_root")},
-			"project": card_project(row.get("cwd"), card_projects(db))}
+			"project": card_project(row.get("cwd"), card_projects(getattr(db, "db_path", None)))}
 	finally:
 		db.close()
 
@@ -1253,7 +1252,7 @@ def session_stats(db, session_id):
 
 def native_session_stats(profile, session_id):
 	"""Exact stored session id, read-only; no resume/title/alias resolution."""
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		return {"id": session_id, **session_stats(db, session_id)}
 	finally:
@@ -1292,7 +1291,7 @@ def native_control_guard(request, profile, unavailable):
 def native_title(profile, session_id):
 	"""Exact read-only stored title; never resolve titles, prefixes or aliases."""
 
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		return db.session_title(session_id)
 	finally:
@@ -1308,7 +1307,7 @@ def native_delete_snapshot(profile, session_id):
 def native_delete_snapshots(profile, session_ids):
 	"""native_delete_snapshot of each id, in order, through one opening of the store."""
 
-	db = open_session_db(profile, read_only=True)
+	db = open_session_db(profile)
 	try:
 		snapshots = []
 		for session_id in session_ids:
@@ -1369,11 +1368,7 @@ def native_drafts(profile, drafts):
 	if not any(draft["text"] is not None and draft["cwd"] for draft in drafts):
 		return [{**draft, "project": None} for draft in drafts]
 	try:
-		db = open_session_db(profile)
-		try:
-			projects = card_projects(db)
-		finally:
-			db.close()
+		projects = card_projects(session_db_path())
 	except Exception:
 		projects = []
 	owners = project_owners(projects)

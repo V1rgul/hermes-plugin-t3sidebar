@@ -31,6 +31,11 @@ class DraftSync(unittest.TestCase):
 		opener = patch.object(backend, "open_session_db", side_effect=RuntimeError("no session store in this fixture"))
 		opener.start()
 		self.addCleanup(opener.stop)
+		# The served profile's store location, so the project catalog beside it is the fixture's, never a real home's.
+		self.hermes_home = Path(self.temp.name) / "hermes-home"
+		located = patch.object(backend, "session_db_path", return_value=self.hermes_home / "state.db")
+		located.start()
+		self.addCleanup(located.stop)
 		app = FastAPI()
 		app.include_router(backend.create_router(self.path, lambda: self.now, profile_reader=lambda: "fixture"), prefix=PREFIX)
 		self.client = TestClient(app)
@@ -122,6 +127,21 @@ class DraftSync(unittest.TestCase):
 		with patch.object(backend, "open_session_db", return_value=db), patch.object(backend, "card_projects", return_value=catalog):
 			project = self.sync(changes=[{"session_id": "a", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
 		self.assertEqual((project["id"], project["name"], project["cwd"]), ("p1", "Robot", "/work/robot"))
+
+	def test_projects_come_from_the_catalog_beside_the_session_store_without_opening_it(self):
+		from hermes_cli import projects_db
+
+		self.hermes_home.mkdir()
+		with closing(projects_db.connect(self.hermes_home / "projects.db")) as conn:
+			pid = projects_db.create_project(conn, name="Robot", folders=["/work/robot"])
+		# setUp makes opening the session store fail: the catalog is read beside it all the same.
+		project = self.sync(changes=[{"session_id": "a", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
+		self.assertEqual((project["id"], project["name"], project["cwd"]), (pid, "Robot", "/work/robot"))
+		# An unreadable catalog still lists the draft, with a project derived from its folder alone.
+		(self.hermes_home / "projects.db").write_bytes(b"not a database")
+		drafts = self.sync(changes=[{"session_id": "b", "text": "y", "cwd": "/work/robot/firmware"}])["drafts"]
+		project = next(draft for draft in drafts if draft["session_id"] == "b")["project"]
+		self.assertEqual((project["id"], project["cwd"]), ("/work/robot/firmware", "/work/robot/firmware"))
 
 	def test_deleting_a_session_marks_its_drafts_deleted(self):
 		cursor = self.sync(changes=[{"session_id": sid, "text": sid} for sid in ("root", "tip", "other")])["cursor"]

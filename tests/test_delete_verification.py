@@ -28,8 +28,8 @@ class DeleteVerificationTests(unittest.TestCase):
 		with closing(native_fixture(self.db_path)) as db:
 			db.create_session("unrelated", "cli")
 		self.opened = 0
-		def open_db(profile, *, read_only=True):
-			assert profile == "default" and read_only is True
+		def open_db(profile):
+			assert profile == "default"
 			self.opened += 1
 			return NativeStore(self.db_path)
 		for name, value in (("open_session_db", open_db), ("native_control_guard", lambda *args: None)):
