@@ -378,7 +378,9 @@ test('runtime, stats and Home send their GET only once their route is known, so 
     projectHome: version => ({ profile: 'default', home: version }) };
   const outcome = { runtime: value => value.sessions[0].status, stats: value => value.messages === 1 ? 'old' : 'new', projectHome: value => value };
   const path = { runtime: '/runtime', stats: '/sessions/design/stats', projectHome: '/environment' };
-  for (const name of ['runtime', 'stats', 'projectHome']) for (const discovery of ['succeeds', 'fails']) await t.test(`${name}, discovery ${discovery}`, async t => {
+  // The row without a write pins the GET count on its own: with nothing to catch up on, a second GET would only repeat the first.
+  const rows = [['succeeds', true], ['fails', true], ['succeeds', false]];
+  for (const name of ['runtime', 'stats', 'projectHome']) for (const [discovery, write] of rows) await t.test(write ? `${name}, discovery ${discovery}` : `${name} without a write sends exactly one GET, after discovery`, async t => {
     let settle, version = 'old', gets = 0;
     const f = readFixture(t, { routes: () => new Promise((resolve, reject) => { settle = discovery === 'succeeds' ? resolve : reject; }), rest: async (requested, options) => {
       if (requested !== path[name]) return mock.ctx.rest(requested, options);
@@ -387,8 +389,10 @@ test('runtime, stats and Home send their GET only once their route is known, so 
     const operation = track(SEQUENTIAL_READS[name](f.controller, f.scope));
     for (let step = 0; step < 20; step++) await turn();
     assert.equal(gets, 0, 'no GET while discovery is pending');
-    await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
-    version = 'new';
+    if (write) {
+      await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
+      version = 'new';
+    }
     settle(discovery === 'succeeds' ? [{ ...f.scope }] : new Error('route discovery failed')); await operation.done;
     if (discovery === 'fails') {
       assert.equal(operation.error?.message, 'route discovery failed');
@@ -396,9 +400,29 @@ test('runtime, stats and Home send their GET only once their route is known, so 
       return;
     }
     assert.equal(operation.error, undefined);
-    assert.equal(outcome[name](operation.value), 'new', 'the answer includes the write');
-    assert.equal(gets, 1);
+    assert.equal(outcome[name](operation.value), write ? 'new' : 'old', write ? 'the answer includes the write' : 'the current answer');
+    assert.equal(gets, 1, 'exactly one GET, sent once the route is known');
   });
+});
+
+test('stats waits for its route and refuses an answer naming the scope\'s own profile when the route targets another profile', async t => {
+  // The answer is otherwise valid (the right id), so only the route's target profile can refuse it.
+  const discovery = gate();
+  t.after(discovery.release);
+  let gets = 0;
+  const f = readFixture(t, {
+    routes: async () => { await discovery.wait(); return [{ ...(await mock.host.profileRoutes())[0], targetProfile: 'other' }]; },
+    rest: async (path, options) => { if (path === '/sessions/design/stats') gets++; return mock.ctx.rest(path, options); }
+  });
+  const queryKey = [...scopeKey(f.scope), 'stats'];
+  const operation = track(f.client.fetchQuery({ queryKey, queryFn: () => SEQUENTIAL_READS.stats(f.controller, f.scope) }));
+  await discovery.started;
+  for (let step = 0; step < 20; step++) await turn();
+  assert.equal(gets, 0, 'no GET while discovery is pending');
+  discovery.release(); await operation.done;
+  assert.equal(gets, 1, 'one GET once the route is known');
+  assert.match(operation.error?.message || '', /did not confirm this session's statistics/, 'stats must reject an answer for another profile');
+  assert.equal(f.client.getQueryData(queryKey), undefined, 'the refused answer is not cached');
 });
 
 const page = (sessions, has_more = false) => ({ profile: 'default', sessions, has_more });

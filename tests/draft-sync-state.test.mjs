@@ -397,6 +397,29 @@ test('a local-only draft whose save Desktop silently dropped is stored again by 
 	assert.deepEqual(restarted.localDrafts(scope).map(draft => draft.session_id), ['design']);
 });
 
+test('a source or profile switch before the reopened draft\'s composer acknowledgement is consumed refuses the handoff and leaves the stored drafts untouched', async () => {
+	// The composer's answer is ready but its fence has not resumed yet: the switch wins, unlike one landing a microtask later (next test).
+	for (const cwd of ['/test', null]) for (const [kind, source, profile] of [['source', 'source-b', 'default'], ['profile', 'source-a', 'other']]) {
+		mock.reset();
+		store({ cursor: 1, known: { orphan: { text: 'one', cwd, project: null, edited_at: 33, seen: null } }, pending: {} });
+		const before = mock.storageData.get(STORAGE_KEY);
+		let accept, written;
+		const reached = new Promise(resolve => { written = resolve; });
+		const host = { ...mock.host, composer: { ...mock.host.composer, setDraft: (...args) => { mock.host.composer.setDraft(...args); written(); return new Promise(resolve => { accept = resolve; }); } } };
+		const controller = createController(mock.ctx, mock.queryClient, { capture: captureScope, routes: () => mock.host.profileRoutes(), host }), scope = captureScope();
+		controllers.push(controller);
+		const outcome = controller.openDraft(scope, { id: 'orphan', _draftOnly: true }).then(() => null, error => error);
+		await reached;
+		accept(true);
+		mock.switchScope(source, profile);
+		const label = `${cwd ? 'folder' : 'Home'}, ${kind} switch`;
+		assert.match((await outcome)?.message || '', /Source\/profile changed/, `${label}: the handoff is refused`);
+		assert.equal(mock.storageData.get(STORAGE_KEY), before, `${label}: the stored drafts are unchanged`);
+		assert.equal(stored().pending.orphan, undefined, `${label}: the original is not marked for deletion`);
+		assert.equal(mock.storageData.get(`drafts:${source}:${profile}`), undefined, `${label}: nothing lands in the drafts of the scope switched to`);
+	}
+});
+
 test('a switch right after the reopened draft reaches its new composer still completes the handoff, in the drafts of the scope it started in', async () => {
 	// The target composer holds the text: refusing the transfer then would leave it in both places, and reopening the original later would
 	// overwrite a newer edit saved in the target.
