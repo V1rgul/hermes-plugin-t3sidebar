@@ -387,7 +387,7 @@ class CollectorTests(unittest.TestCase):
 			"anthropic": [],
 		}
 		fetched = []
-		with patch.object(limits, "_native_symbols", return_value=self.symbols(pool, fetched)):
+		with patch.object(limits, "native_symbols", return_value=self.symbols(pool, fetched)):
 			readings = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
 		# An emptied pool key is reported as logged out; a provider outside the vetted set is never sampled.
 		self.assertEqual([(r["provider"], r["error"], r["accounts"]) for r in readings[:1]], [("anthropic", "logged_out", [])])
@@ -431,14 +431,14 @@ class CollectorTests(unittest.TestCase):
 		symbols = self.symbols(pool, fetched)
 		symbols["_pool_entry_route_base_url"] = lambda provider, entry: entry.runtime_base_url
 		symbols["_pool_entry_host"] = lambda provider, entry: entry.runtime_base_url.rstrip("/")
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
 		self.assertEqual([a["id"] for a in reading["accounts"]], ["proxy0", "proxy1"])
 		self.assertEqual(sorted(kwargs["base_url"] for _provider, kwargs in fetched), ["https://proxy-a.example.invalid/v1", "https://proxy-b.example.invalid/v1"])
 
 	def test_a_fetch_still_running_is_reported_as_a_timeout(self):
 		pool = {"openai-codex": [{"id": "7c202b", "priority": 0, "access_token": "tok-a"}, {"id": "slow01", "priority": 1, "access_token": "slow"}]}
-		with patch.object(limits, "_native_symbols", return_value=self.symbols(pool)):
+		with patch.object(limits, "native_symbols", return_value=self.symbols(pool)):
 			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=0.5)
 		self.assertEqual([(a["id"], a["error"]) for a in reading["accounts"]], [("7c202b", None), ("slow01", "timeout")])
 
@@ -450,7 +450,7 @@ class CollectorTests(unittest.TestCase):
 		symbols["fetch_account_usage"] = lambda provider, **kwargs: seen.append(home.get())
 		token = home.set("profile-a")
 		try:
-			with patch.object(limits, "_native_symbols", return_value=symbols):
+			with patch.object(limits, "native_symbols", return_value=symbols):
 				limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
 		finally:
 			home.reset(token)
@@ -473,7 +473,7 @@ class CollectorTests(unittest.TestCase):
 		now = [1_800_000_000.0]
 		symbols = dict(self.symbols(pool), _codex_backend_urls=lambda base: (None, None, None), _codex_headers=lambda token, account: {})
 		collect = lambda: limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5, clock=lambda: now[0], credits_fetcher=fetch)
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = collect()
 			# Duplicates of an account and dead credentials are never asked; a failed read leaves no list.
 			self.assertEqual(calls, ["tok-a", "tok-b"])
@@ -495,7 +495,7 @@ class CollectorTests(unittest.TestCase):
 		self.assertFalse(limits.pool_credits_available({}))
 		# Without them no credit list is read at all; the accounts keep their usage readings.
 		pool = {"openai-codex": [{"id": "7c202b", "label": "a", "priority": 0, "access_token": "tok-a"}]}
-		with patch.object(limits, "_native_symbols", return_value=self.symbols(pool)):
+		with patch.object(limits, "native_symbols", return_value=self.symbols(pool)):
 			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5, credits_fetcher=lambda base_url, token: self.fail("no list without the helpers"))
 		self.assertEqual((reading["accounts"][0]["error"], "credits" in reading["accounts"][0]), (None, False))
 		# A store that kept the former switch drops its table at the next write; the sampler collects with no setting.
@@ -517,11 +517,11 @@ class CollectorTests(unittest.TestCase):
 	def test_missing_native_symbol_reports_unavailable(self):
 		symbols = self.symbols({"openai-codex": [{"id": "7ad3ca", "access_token": "x"}]})
 		symbols["fetch_account_usage"] = None
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1)
 		self.assertEqual((reading["error"], reading["accounts"]), ("unavailable", []))
 		symbols["read_credential_pool"] = None
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			with self.assertRaises(RuntimeError):
 				limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1)
 
@@ -532,7 +532,7 @@ class CollectorTests(unittest.TestCase):
 				fetched = []
 				symbols = self.symbols({"openai-codex": [{"id": "7ad3ca", "access_token": "proxy-key", "base_url": "https://chatgpt.com/backend-api/codex"}]}, fetched)
 				symbols[name] = None
-				with patch.object(limits, "_native_symbols", return_value=symbols):
+				with patch.object(limits, "native_symbols", return_value=symbols):
 					(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1, credits_fetcher=lambda *args: self.fail("credit list fetched"))
 				self.assertEqual((reading["error"], reading["accounts"], fetched), ("unavailable", [], []))
 
@@ -568,7 +568,7 @@ class CollectorTests(unittest.TestCase):
 		})
 		functions = {fn.name: fn for fn in ast.walk(tree) if isinstance(fn, ast.FunctionDef)}
 		users = {name for name, fn in functions.items() if any(isinstance(node, ast.Constant) and node.value == "fetch_account_usage" for node in ast.walk(fn))}
-		self.assertEqual(users, {"_native_symbols", "_collect_claude_code", "collect_native"})
+		self.assertEqual(users, {"native_symbols", "_collect_claude_code", "collect_native"})
 		# Pool accounts are only ever fetched read-only with their own token; the refreshing paths (an expired Claude Code login, fetched without a token, and an expired xAI entry, handed to Hermes's pool refresh) stay inside their own functions.
 		(pooled,) = [node for node in ast.walk(functions["_fetch_accounts"]) if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "fetch"]
 		self.assertEqual({keyword.arg for keyword in pooled.keywords}, {"base_url", "api_key", "read_only", "identity_id"})
@@ -589,7 +589,7 @@ class CollectorTests(unittest.TestCase):
 			found = [n.id for n in ast.walk(node) if isinstance(n, ast.Name)] + [n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)]
 			return collections.Counter(found + [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)])
 		# Hermes's xAI pool refresh is reached only from the xAI refresh, which the collection calls for expired entries alone.
-		allowed = {"load_pool": {"_native_symbols", "collect_native", "_refresh_xai_entries"}, "try_refresh_matching": {"_refresh_xai_entries"}}
+		allowed = {"load_pool": {"native_symbols", "collect_native", "_refresh_xai_entries"}, "try_refresh_matching": {"_refresh_xai_entries"}}
 		for name, owners in allowed.items():
 			self.assertEqual({fn for fn in functions if names(functions[fn])[name]}, owners)
 			self.assertEqual(names(tree)[name], sum(names(functions[fn])[name] for fn in owners))
@@ -1033,7 +1033,7 @@ def collect_claude(pool, login, body=lambda token: USAGE_BODY, profile=None, ref
 	"""One collection with Anthropic's usage read answered by ``body``; Hermes's own fetch records its calls and reads Codex only."""
 	symbols = CollectorTests.symbols(CollectorTests(), pool, hermes_calls)
 	profile = profile or (lambda token: "default_claude_max_5x")
-	with patch.object(limits, "_native_symbols", return_value=symbols):
+	with patch.object(limits, "native_symbols", return_value=symbols):
 		return limits.collect_native(join_timeout=1, clock=clock, claude_login=login, claude_profile=profile, claude_refresher=refresher, anthropic_fetcher=body)
 
 
@@ -1253,7 +1253,7 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 		files = [{"token": "sk-ant-oat01-old", "expired": True}, {"token": "sk-ant-oat01-new", "expired": False}]
 		calls = []
 		symbols = CollectorTests.symbols(CollectorTests(), {}, calls)
-		with patch.object(limits, "_native_symbols", return_value=symbols):
+		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = limits.collect_native(join_timeout=1, claude_login=lambda clock: files.pop(0), claude_profile=lambda token: "default_claude_max_5x")
 		self.assertEqual((calls, self.network), ([("anthropic", {})], ["sk-ant-oat01-new"]))
 		# The recorded default read answered nothing, so the account reads as failed.
@@ -1284,10 +1284,10 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 			body = '{"claudeAiOauth": {"accessToken": "tok", "refreshToken": "r", "expiresAt": 2000000, "subscriptionType": "team", "rateLimitTier": "default_claude_max_5x"}}'
 			path.write_text(body, encoding="utf-8")
 			with patch.dict(limits.os.environ, {"CLAUDE_CONFIG_DIR": temp}):
-				self.assertEqual(limits._claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
-				self.assertTrue(limits._claude_code_login(clock=lambda: 3000.0)["expired"])
+				self.assertEqual(limits.claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
+				self.assertTrue(limits.claude_code_login(clock=lambda: 3000.0)["expired"])
 				path.write_text("{broken", encoding="utf-8")
-				self.assertIsNone(limits._claude_code_login())
+				self.assertIsNone(limits.claude_code_login())
 			path.write_text(body, encoding="utf-8")
 			self.assertEqual(path.read_text(encoding="utf-8"), body)
 
@@ -1297,7 +1297,7 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 			body = '{"claudeAiOauth": {"accessToken": "tok", "expiresAt": 2000000}}'
 			(Path(temp) / ".credentials.json").write_text(body, encoding="utf-8-sig")
 			with patch.dict(limits.os.environ, {"CLAUDE_CONFIG_DIR": temp}):
-				self.assertEqual(limits._claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
+				self.assertEqual(limits.claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
 
 
 def xai_jwt(tag):
@@ -1323,7 +1323,7 @@ def collect_xai(pool, body=lambda token: XAI_BODY, plan=lambda token: "X Premium
 		"_pool_entry_route_base_url": lambda provider, entry: entry.runtime_base_url, "_pool_entry_host": lambda provider, entry: entry.runtime_base_url,
 		"hermes_xai_user_agent": lambda: "Hermes-Agent/9.9.9", "_xai_access_token_is_expiring": lambda token, skew_seconds=0: token in expired,
 		"STATUS_EXHAUSTED": "exhausted", "list_profile_names": lambda: ["default"], **overrides})
-	with patch.object(limits, "_native_symbols", return_value=symbols), patch.object(limits, "_default_home", return_value=Path("/hermes-root" if root else "/hermes-root/profiles/work")), \
+	with patch.object(limits, "native_symbols", return_value=symbols), patch.object(limits, "_default_home", return_value=Path("/hermes-root" if root else "/hermes-root/profiles/work")), \
 			patch("hermes_constants.get_default_hermes_root", return_value=Path("/hermes-root")):
 		return limits.collect_native(join_timeout=1, clock=clock, claude_login=NO_CLAUDE, xai_fetcher=body, xai_profile=plan)
 

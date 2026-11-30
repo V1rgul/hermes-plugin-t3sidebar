@@ -83,7 +83,7 @@ _CLAUDE_VERSION = {"checked": float("-inf"), "version": None}
 _CLAUDE_VERSION_LOCK = threading.Lock()
 # Reset kinds as Claude Code groups its grants: one that gives back weekly usage is a Fable reset, else its declared type, else what it clears.
 RESET_KINDS = ("session", "weekly", "fable", "full")
-_GRANT_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,40}$")
+GRANT_ID_PATTERN = re.compile(r"^[a-z0-9_-]{1,40}$")
 _SLUG_PATTERN = re.compile(r"^[a-z0-9_]{1,40}$")
 MAX_GRANTS = 16
 # The windows Hermes maps from Anthropic's usage body, with Hermes's labels so their keys stay those of samples recorded through Hermes.
@@ -255,7 +255,7 @@ def normalize_credits(payload, now=None):
 
 def pool_credits_available(symbols=None):
 	"""Whether this Hermes still has the private Codex helpers the per-account credit lists need; without them no list is read."""
-	symbols = _native_symbols() if symbols is None else symbols
+	symbols = native_symbols() if symbols is None else symbols
 	return symbols.get("_codex_backend_urls") is not None and symbols.get("_codex_headers") is not None
 
 
@@ -369,7 +369,7 @@ def anthropic_reset_grants(payload):
 		return result
 	cooling = isinstance(block.get("cooldown_until"), str) and bool(block["cooldown_until"])
 	for grant in (block.get("grants") if isinstance(block.get("grants"), list) else [])[:MAX_GRANTS]:
-		if not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or not _GRANT_ID_PATTERN.fullmatch(grant["id"]):
+		if not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or not GRANT_ID_PATTERN.fullmatch(grant["id"]):
 			continue
 		left = grant.get("resets_left")
 		if grant.get("paused") is True or not isinstance(left, int) or isinstance(left, bool) or not 0 < left <= 1000:
@@ -583,7 +583,7 @@ def xai_snapshot(payload, fetched_at):
 # ─── Native adapters: every private Hermes symbol is imported here and degrades to None. ───
 
 
-def _native_symbols():
+def native_symbols():
 	symbols = {}
 
 	def take(module, name):
@@ -608,7 +608,7 @@ def _native_symbols():
 	return symbols
 
 
-def _claude_code_login(clock=time.time):
+def claude_code_login(clock=time.time):
 	"""Claude Code's OAuth login on this host as {token, expired}, or None. Read-only: honours CLAUDE_CONFIG_DIR like the CLI; refreshing is left to Hermes."""
 	config = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
 	path = (Path(config).expanduser() if config else Path.home() / ".claude") / ".credentials.json"
@@ -675,7 +675,7 @@ def _collect_claude_code(symbols, clock, login_reader, profile_fetcher=_fetch_cl
 		login.clear()
 
 
-def _route(symbols, provider, entry):
+def account_route(symbols, provider, entry):
 	"""(base_url, host) Hermes's model picker uses for this entry; only called once both helpers are known present."""
 	return symbols["_pool_entry_route_base_url"](provider, entry), symbols["_pool_entry_host"](provider, entry)
 
@@ -760,12 +760,12 @@ def _token_fingerprint(token):
 	return "fp:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
 
 
-def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher=None, claude_login=_claude_code_login, claude_profile=_fetch_claude_profile_plan, claude_refresher=None, anthropic_fetcher=None, xai_fetcher=None, xai_profile=None):
+def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher=None, claude_login=claude_code_login, claude_profile=_fetch_claude_profile_plan, claude_refresher=None, anthropic_fetcher=None, xai_fetcher=None, xai_profile=None):
 	"""Read every account of the vetted pooled providers: Codex through Hermes's read-only per-credential fetch, Anthropic and xAI Grok with their own usage reads.
 
 	Must run inside the target home's context: Hermes keys auth.json on the active home.
 	"""
-	symbols = _native_symbols()
+	symbols = native_symbols()
 	read_pool = symbols["read_credential_pool"]
 	if read_pool is None:
 		raise RuntimeError("unavailable")
@@ -846,7 +846,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 					account["error"] = "no_credential"
 					reading["accounts"].append(account)
 					continue
-				base_url, host = _route(symbols, provider, entry)
+				base_url, host = account_route(symbols, provider, entry)
 			except Exception:
 				account["error"] = "internal_error"
 				reading["accounts"].append(account)
@@ -899,7 +899,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 					entry = symbols["PooledCredential"].from_dict("xai-oauth", row)
 					dead = symbols["STATUS_DEAD"] is not None and getattr(entry, "last_status", None) == symbols["STATUS_DEAD"]
 					token = str(entry.runtime_api_key or "").strip()
-					base_url, host = _route(symbols, "xai-oauth", entry)
+					base_url, host = account_route(symbols, "xai-oauth", entry)
 				except Exception:
 					account["error"] = "internal_error"
 					continue
@@ -1330,7 +1330,7 @@ def _credits_block(row, now):
 
 def _clean_grant(grant):
 	"""One reset as stored and sent: only its id, kind, count, expiry, usability, reason and what it clears."""
-	if not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or not _GRANT_ID_PATTERN.fullmatch(grant["id"]) or grant.get("kind") not in RESET_KINDS:
+	if not isinstance(grant, dict) or not isinstance(grant.get("id"), str) or not GRANT_ID_PATTERN.fullmatch(grant["id"]) or grant.get("kind") not in RESET_KINDS:
 		return None
 	left = grant.get("resets_left")
 	if not isinstance(left, int) or isinstance(left, bool) or not 0 < left <= 1000:
