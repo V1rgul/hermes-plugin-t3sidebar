@@ -249,6 +249,101 @@ class AuthoritySubagents(unittest.TestCase):
 		self.assertEqual(left, set())
 		self.assertTrue(started)
 
+	def test_four_activities_are_admitted_at_once_while_the_first_is_still_held(self):
+		self.drafts(10)
+		held, first_wave, release = [], [], asyncio.Event()
+		real = asyncio.to_thread
+
+		async def read(connection, ref, params, *, kind):
+			return {"subagents": []}
+
+		async def to_thread(fn, *args, **kwargs):
+			if fn is not backend.authority_activity:
+				return await real(fn, *args, **kwargs)
+			held.append(args[1].session_id)
+			if len(held) == 1:
+				# Every row able to start has run once by the time this callback runs: the semaphore holds the others.
+				def snapshot():
+					first_wave.extend(held)
+					release.set()
+				asyncio.get_running_loop().call_soon(snapshot)
+			await release.wait()
+			return False, False
+		with patch.object(ancillary, "read", read), patch.object(asyncio, "to_thread", to_thread):
+			self.runtime()
+		# The specified bound, written out rather than read from the constant it checks.
+		self.assertEqual(len(first_wave), 4, first_wave)
+
+	def unwinding_rows(self, request_failure):
+		"""Eight rows whose reads hang; once four have started, the request fails (``request_failure`` is "row": live-0 raises a BaseException, "parent": the request itself is cancelled). live-1's cancellation cleanup suspends until the test releases it."""
+		self.drafts(8)
+		started, done, second_cancel = [], [], []
+		failed, cleanup, cleaning = asyncio.Event(), asyncio.Event(), asyncio.Event()
+		request = []
+
+		class Abort(BaseException):
+			pass
+
+		async def read(connection, ref, params, *, kind):
+			sid = ref.session_id
+			started.append(sid)
+			if len(started) == 4:
+				if request_failure == "parent":
+					asyncio.get_running_loop().call_soon(request[0].cancel)
+				else:
+					failed.set()
+			try:
+				if sid == "live-0" and request_failure == "row":
+					await failed.wait()
+					raise Abort()
+				await asyncio.Future()
+			except asyncio.CancelledError:
+				if sid == "live-1":
+					cleaning.set()
+					try:
+						await cleanup.wait()
+					except asyncio.CancelledError:
+						second_cancel.append(sid)
+						await cleanup.wait()
+				raise
+			finally:
+				done.append(sid)
+
+		def rows_left():
+			return [task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("native_runtime.<locals>.project")]
+
+		async def scenario():
+			boundary = []
+
+			async def call():
+				try:
+					await backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile")
+				except (Abort, asyncio.CancelledError) as error:
+					# Observed where the request ends, before the loop runs anything else.
+					boundary.append((type(error).__name__, len(rows_left()), sorted(set(started) - set(done))))
+					raise
+			request.append(asyncio.ensure_future(call()))
+			await cleaning.wait()
+			for _ in range(5):
+				await asyncio.sleep(0)
+			# The cleanup still waits: the request must not have ended ahead of it.
+			ended_early = request[0].done()
+			cleanup.set()
+			with self.assertRaises((Abort, asyncio.CancelledError)):
+				await request[0]
+			return ended_early, boundary
+		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", side_effect=AssertionError("no activity")):
+			ended_early, boundary = asyncio.run(asyncio.wait_for(scenario(), 5))
+		return ended_early, boundary, second_cancel
+
+	def test_a_fatal_row_ends_the_request_only_after_every_other_row_finished_unwinding(self):
+		ended_early, boundary, second_cancel = self.unwinding_rows("row")
+		self.assertEqual((ended_early, boundary, second_cancel), (False, [("Abort", 0, [])], []))
+
+	def test_a_cancelled_request_ends_only_after_every_row_finished_unwinding_and_cancels_none_twice(self):
+		ended_early, boundary, second_cancel = self.unwinding_rows("parent")
+		self.assertEqual((ended_early, boundary, second_cancel), (False, [("CancelledError", 0, [])], []))
+
 	def test_retired_ghost_is_excluded_before_ancillary_read_but_absent_draft_is_not_deleted(self):
 		with closing(NativeWriter(self.home / "state.db")) as db:
 			db.create_session("retired", "desktop")

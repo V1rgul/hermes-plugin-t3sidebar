@@ -900,9 +900,12 @@ async def native_runtime(request, profile):
 	try:
 		await asyncio.gather(*tasks)
 	except BaseException:
-		# A row's cancellation fails the whole request; gather leaves the other rows running, so stop them too.
+		# A row's cancellation fails the whole request; gather leaves the other rows running, so stop them too. A row a cancelled gather already cancelled is unwinding: cancelling it again would interrupt its cleanup.
 		for task in tasks:
-			task.cancel()
+			if not task.done() and not task.cancelling():
+				task.cancel()
+		# Return only once every row has finished unwinding, so none outlives the request; the exception that ended it is the one raised.
+		await asyncio.gather(*tasks, return_exceptions=True)
 		raise
 	return value
 
