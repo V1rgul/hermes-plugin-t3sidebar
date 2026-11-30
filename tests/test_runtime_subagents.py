@@ -147,37 +147,13 @@ class AuthoritySubagents(unittest.TestCase):
 		self.rows[:] = [{"id": f"live-{index}", "session_key": f"live-{index}", "status": "idle", "source": "desktop", "message_count": 0} for index in range(count)]
 		return [row["id"] for row in self.rows]
 
-	def test_live_rows_are_read_concurrently_within_the_bound_and_keep_their_order(self):
-		ids = self.drafts(10)
-		running, peak, activity = [0], [0], []
-
-		async def read(connection, ref, params, *, kind):
-			running[0] += 1
-			peak[0] = max(peak[0], running[0])
-			try:
-				await asyncio.sleep(0.05)
-			finally:
-				running[0] -= 1
-			return {"subagents": [{"status": "running"}] * int(ref.session_id.rsplit("-", 1)[1])}
-
-		def authority_activity(authority, ref, owed, db_path):
-			activity.append(ref.session_id)
-			return False, False
-		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity):
-			rows = self.runtime()["sessions"]
-		self.assertEqual([row["id"] for row in rows], ids)
-		# Each row carries its own count: no row wrote into another's dict.
-		self.assertEqual([row["running_subagents"] for row in rows], list(range(10)))
-		self.assertEqual(sorted(activity), sorted(ids))
-		self.assertEqual(peak[0], backend.RUNTIME_ROW_CONCURRENCY)
-
 	def test_activity_is_read_only_after_its_own_row_was_admitted_by_the_native_read(self):
 		self.drafts(6)
 		events = []
 
 		async def read(connection, ref, params, *, kind):
 			index = int(ref.session_id.rsplit("-", 1)[1])
-			# Uneven delays interleave the rows; odd rows are refused.
+			# Uneven delays, which would interleave rows read concurrently; odd rows are refused.
 			await asyncio.sleep(0.01 * (6 - index))
 			if index % 2:
 				events.append(("refused", ref.session_id))
@@ -197,6 +173,30 @@ class AuthoritySubagents(unittest.TestCase):
 		for sid in activity:
 			self.assertLess(events.index(("admitted", sid)), events.index(("activity", sid)))
 
+	def test_rows_are_read_one_after_another(self):
+		# Decided, not accidental: concurrent rows were withdrawn because the worker thread of a row's read cannot be cancelled.
+		ids = self.drafts(3)
+		events = []
+
+		async def read(connection, ref, params, *, kind):
+			events.append(("read", ref.session_id))
+			return {"subagents": []}
+
+		def authority_activity(authority, ref, owed, db_path):
+			events.append(("activity", ref.session_id))
+			return False, False
+
+		real = asyncio.to_thread
+
+		async def to_thread(fn, *args, **kwargs):
+			value = await real(fn, *args, **kwargs)
+			if fn is authority_activity:
+				events.append(("returned", args[1].session_id))
+			return value
+		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity), patch.object(asyncio, "to_thread", to_thread):
+			self.runtime()
+		self.assertEqual(events, [(kind, sid) for sid in ids for kind in ("read", "activity", "returned")])
+
 	def in_flight_reads(self, cancel_from):
 		"""Rows whose reads hang until cancelled; ``cancel_from`` row's own read raises CancelledError instead."""
 		started, pending = [], set()
@@ -213,21 +213,6 @@ class AuthoritySubagents(unittest.TestCase):
 			finally:
 				pending.discard(ref.session_id)
 		return read, started, pending
-
-	def test_a_row_cancelled_while_others_are_in_flight_cancels_the_whole_request(self):
-		self.drafts(6)
-		read, started, pending = self.in_flight_reads("live-1")
-
-		async def scenario():
-			with self.assertRaises(asyncio.CancelledError):
-				await backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile")
-			for _ in range(3):
-				await asyncio.sleep(0)
-			return set(pending)
-		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", side_effect=AssertionError("no activity")):
-			left = asyncio.run(asyncio.wait_for(scenario(), 5))
-		self.assertEqual(left, set(), "no row keeps reading after the request failed")
-		self.assertIn("live-1", started)
 
 	def test_cancelling_the_request_cancels_every_row_in_flight(self):
 		self.drafts(6)
@@ -248,101 +233,6 @@ class AuthoritySubagents(unittest.TestCase):
 			left = asyncio.run(asyncio.wait_for(scenario(), 5))
 		self.assertEqual(left, set())
 		self.assertTrue(started)
-
-	def test_four_activities_are_admitted_at_once_while_the_first_is_still_held(self):
-		self.drafts(10)
-		held, first_wave, release = [], [], asyncio.Event()
-		real = asyncio.to_thread
-
-		async def read(connection, ref, params, *, kind):
-			return {"subagents": []}
-
-		async def to_thread(fn, *args, **kwargs):
-			if fn is not backend.authority_activity:
-				return await real(fn, *args, **kwargs)
-			held.append(args[1].session_id)
-			if len(held) == 1:
-				# Every row able to start has run once by the time this callback runs: the semaphore holds the others.
-				def snapshot():
-					first_wave.extend(held)
-					release.set()
-				asyncio.get_running_loop().call_soon(snapshot)
-			await release.wait()
-			return False, False
-		with patch.object(ancillary, "read", read), patch.object(asyncio, "to_thread", to_thread):
-			self.runtime()
-		# The specified bound, written out rather than read from the constant it checks.
-		self.assertEqual(len(first_wave), 4, first_wave)
-
-	def unwinding_rows(self, request_failure):
-		"""Eight rows whose reads hang; once four have started, the request fails (``request_failure`` is "row": live-0 raises a BaseException, "parent": the request itself is cancelled). live-1's cancellation cleanup suspends until the test releases it."""
-		self.drafts(8)
-		started, done, second_cancel = [], [], []
-		failed, cleanup, cleaning = asyncio.Event(), asyncio.Event(), asyncio.Event()
-		request = []
-
-		class Abort(BaseException):
-			pass
-
-		async def read(connection, ref, params, *, kind):
-			sid = ref.session_id
-			started.append(sid)
-			if len(started) == 4:
-				if request_failure == "parent":
-					asyncio.get_running_loop().call_soon(request[0].cancel)
-				else:
-					failed.set()
-			try:
-				if sid == "live-0" and request_failure == "row":
-					await failed.wait()
-					raise Abort()
-				await asyncio.Future()
-			except asyncio.CancelledError:
-				if sid == "live-1":
-					cleaning.set()
-					try:
-						await cleanup.wait()
-					except asyncio.CancelledError:
-						second_cancel.append(sid)
-						await cleanup.wait()
-				raise
-			finally:
-				done.append(sid)
-
-		def rows_left():
-			return [task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("native_runtime.<locals>.project")]
-
-		async def scenario():
-			boundary = []
-
-			async def call():
-				try:
-					await backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile")
-				except (Abort, asyncio.CancelledError) as error:
-					# Observed where the request ends, before the loop runs anything else.
-					boundary.append((type(error).__name__, len(rows_left()), sorted(set(started) - set(done))))
-					raise
-			request.append(asyncio.ensure_future(call()))
-			await cleaning.wait()
-			for _ in range(5):
-				await asyncio.sleep(0)
-			# The cleanup still waits: the request must not have ended ahead of it.
-			ended_early = request[0].done()
-			cleanup.set()
-			with self.assertRaises((Abort, asyncio.CancelledError)):
-				await request[0]
-			return ended_early, boundary
-		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", side_effect=AssertionError("no activity")):
-			ended_early, boundary = asyncio.run(asyncio.wait_for(scenario(), 5))
-		return ended_early, boundary, second_cancel
-
-	def test_a_fatal_row_ends_the_request_only_after_every_other_row_finished_unwinding(self):
-		ended_early, boundary, second_cancel = self.unwinding_rows("row")
-		self.assertEqual((ended_early, boundary, second_cancel), (False, [("Abort", 0, [])], []))
-
-	def test_a_cancelled_request_ends_only_after_every_row_finished_unwinding_and_cancels_none_twice(self):
-		ended_early, boundary, second_cancel = self.unwinding_rows("parent")
-		self.assertEqual((ended_early, boundary, second_cancel), (False, [("CancelledError", 0, [])], []))
 
 	def test_retired_ghost_is_excluded_before_ancillary_read_but_absent_draft_is_not_deleted(self):
 		with closing(NativeWriter(self.home / "state.db")) as db:
