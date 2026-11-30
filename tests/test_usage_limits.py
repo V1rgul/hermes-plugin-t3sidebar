@@ -945,14 +945,14 @@ class FlightTests(unittest.TestCase):
 
 	def test_the_outcome_is_readable_as_soon_as_the_end_is_observable(self):
 		flight, outcome = limits._Flight(), {"error": "collector_failed:ValueError"}
-		observable, resume, seen = threading.Event(), threading.Event(), []
+		observable, resume, seen, parked = threading.Event(), threading.Event(), [], []
 		mark = flight._done.set
 
 		def held():
-			# The setter stops right after the end became observable, before it can do anything more.
+			# The setter stops right after the end became observable and stays parked until the observer has read the outcome.
 			mark()
 			observable.set()
-			resume.wait(5)
+			parked.append(resume.wait(10))
 		with patch.object(flight._done, "set", held):
 			setter = threading.Thread(target=flight.set, args=(outcome,))
 			setter.start()
@@ -962,7 +962,10 @@ class FlightTests(unittest.TestCase):
 				seen.append(flight.outcome)
 			finally:
 				resume.set()
-				setter.join(5)
+				setter.join(10)
+		self.assertFalse(setter.is_alive())
+		# A gate that opened by timeout let the setter run on before the observation: that proves nothing, so it fails.
+		self.assertEqual(parked, [True], "the setter was released by timeout, not by the observer")
 		self.assertIs(seen[0], outcome)
 
 	def test_a_closed_loop_registered_first_does_not_keep_a_live_loop_from_waking(self):
