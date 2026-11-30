@@ -12,7 +12,7 @@ Returns `{profile, sessions, offset, limit, has_more}`. Offset must be nonnegati
 
 The Desktop plugin requests 100 rows for the first archive page, then 500-row pages starting at offsets 100, 600 and onward. The first page retains the existing five-second recovery poll. Older loaded pages are cached separately for up to 30 seconds; history events invalidate them, and a changed page's ordered membership invalidates its later offsets to reconcile shifts. One aggregate cache entry per feed replaces pagination-depth prefixes. The HTTP endpoint remains uncached and retains its 500-row default for other callers. No new socket, event payload or delta protocol is introduced.
 
-The reader opens the exact profile's native SessionDB with `read_only=True` and invokes native `list_sessions_rich` with `archived_only=True`, compact rows, last-active ordering, and internal/cron source exclusion **before** native LIMIT/OFFSET. Native archived-only semantics intentionally recover archived-and-hidden sessions even though ordinary listings exclude hidden rows. There is no manual post-filter pagination or organization backfill for archives.
+The reader opens the served profile's native session store read-only, through Hermes's public storage interface, and runs the native rich listing with `archived_only=True`, compact rows, last-active ordering, and internal/cron source exclusion **before** native LIMIT/OFFSET. Native archived-only semantics intentionally recover archived-and-hidden sessions even though ordinary listings exclude hidden rows. There is no manual post-filter pagination or organization backfill for archives.
 
 Both `/sessions` and `/archives` card rows include an `archived` JSON boolean. Rich project, branch, provider, model, timestamps, unread, compression lineage and conversation token metadata retain the ordinary listing projection. Provider evidence comes from the tip's explicit model configuration; tokens are summed once per lineage segment. Raw model configurations/system prompts are not exposed. `/sessions` continues excluding native archives, including its organized-row backfill.
 
@@ -20,7 +20,7 @@ Both `/sessions` and `/archives` card rows include an `archived` JSON boolean. R
 
 `GET /sessions/{session_id}/archive`
 
-Returns `{profile, id, archived}` with `id` exactly equal to the validated requested ID. The native reader uses Hermes's public `get_session(session_id)`, an exact ID lookup. It does not resolve aliases, titles, substrings, or foreign lineage roots. A missing stored ID is 404 (`session_not_found`), never a fabricated `archived: false`. An unavailable/incompatible native store is 503. Only the optional exact-profile assertion is accepted on this endpoint.
+Returns `{profile, id, archived}` with `id` exactly equal to the validated requested ID. The native reader uses Hermes's public `sessions.list_row(session_id)`, an exact ID lookup of the listing columns only, without the stored system prompt and tool snapshots of the full record. When a listing column does not convert (a stored start time that is not a number), it answers from the exact full record (`get_session`) instead; store contention and any other storage error are not retried. It does not resolve aliases, titles, substrings, or foreign lineage roots. A missing stored ID is 404 (`session_not_found`), never a fabricated `archived: false`. An unavailable/incompatible native store is 503. Only the optional exact-profile assertion is accepted on this endpoint.
 
 ## Archive and unarchive
 
