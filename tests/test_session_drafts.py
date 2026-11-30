@@ -154,6 +154,22 @@ class DraftSync(unittest.TestCase):
 		project = next(draft for draft in drafts if draft["session_id"] == "b")["project"]
 		self.assertEqual((project["id"], project["cwd"]), ("/work/robot/firmware", "/work/robot/firmware"))
 
+	def test_the_catalog_is_read_beside_a_missing_or_empty_session_store(self):
+		from hermes_cli import projects_db
+
+		self.hermes_home.mkdir()
+		with closing(projects_db.connect(self.hermes_home / "projects.db")) as conn:
+			pid = projects_db.create_project(conn, name="Robot", folders=["/work/robot"])
+		# Decided, not accidental: drafts need only the store's location, so a fresh profile's catalog applies before its store exists or is initialized.
+		found = {}
+		for case, sid in (("missing", "a"), ("empty", "b")):
+			if case == "empty":
+				(self.hermes_home / "state.db").write_bytes(b"")
+			drafts = self.sync(changes=[{"session_id": sid, "text": "x", "cwd": "/work/robot/firmware"}])["drafts"]
+			project = next(draft for draft in drafts if draft["session_id"] == sid)["project"]
+			found[case] = (project["id"], project["name"])
+		self.assertEqual(found, {"missing": (pid, "Robot"), "empty": (pid, "Robot")})
+
 	def test_deleting_a_session_marks_its_drafts_deleted(self):
 		cursor = self.sync(changes=[{"session_id": sid, "text": sid} for sid in ("root", "tip", "other")])["cursor"]
 		receipt = {"ok": True, "profile": "fixture", "session_id": "root", "deleted_ids": ["root", "tip"]}
