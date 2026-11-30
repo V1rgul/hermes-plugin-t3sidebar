@@ -2,7 +2,7 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as mock from './sdk.mock.mjs';
-import { captureScope, createController, draftSyncKey } from '../desktop/plugin.js';
+import { captureScope, createController, draftHash, draftSyncKey } from '../desktop/plugin.js';
 
 const STORAGE_KEY = 'drafts:source-a:default';
 const stored = () => JSON.parse(mock.storageData.get(STORAGE_KEY) ?? 'null');
@@ -40,6 +40,16 @@ test('the focused poll stores and publishes nothing while the composer is unchan
 		assert.equal(mock.queryClient.getQueryState(draftSyncKey(scope))?.dataUpdateCount, published);
 		assert.equal(writes.length, saved);
 	} finally { mock.ctx.storage.set = set; }
+});
+
+test('a focused composer found to match its synced draft stores that fingerprint at once, so a restart before the next sync still has it', async () => {
+	// The fingerprint records that the composer holds this version and no local edit of it.
+	store({ cursor: 2, known: { design: { text: 'same', cwd: null, project: null, edited_at: 33, seen: null } }, pending: {} });
+	const scope = captureScope(), controller = make();
+	mock.control.mountedDrafts.design = 'same';
+	await controller.noteDraft(scope, target('design'));
+	assert.equal(mock.control.draftSyncs?.length ?? 0, 0, 'no sync ran');
+	assert.equal(stored().known.design.seen, draftHash('same'));
 });
 
 test('a draft edited here takes the time of its local edit, not the time it was last received', () => {

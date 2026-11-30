@@ -461,9 +461,9 @@ test('an expanded page read for a listing a write superseded never reaches the q
 });
 
 // A delete reports every compression segment and delegated child it removed; each must be verified absent before the action succeeds.
-function deleteFixture(t, { stillThere = null, failing = [], stalled = null } = {}) {
+function deleteFixture(t, { stillThere = null, failing = [], stalled = null, count = 20 } = {}) {
   const f = fixture(t, 'delete', { verify: false });
-  const children = Array.from({ length: 19 }, (_, index) => `child-${index}`);
+  const children = Array.from({ length: count - 1 }, (_, index) => `child-${index}`);
   const counts = { posts: 0, snapshots: 0, inFlight: 0, maxInFlight: 0, posted: false }, requested = [];
   const stall = gate();
   t.after(stall.release);
@@ -526,6 +526,24 @@ test('a failed read-back settles the delete and frees the writer at once, withou
   assert.equal(operation.error?.message, 'fixture snapshot read failed: design', 'the first id in order decides the error');
   await f.controller.mutate(f.scope, 'pinned', { action: 'unpin' });
   assert.deepEqual(f.requested, ['design', ...f.children.slice(0, 7)], 'the whole first chunk was sent, and no later chunk');
+  assert.ok(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), 'nothing published as deleted');
+  f.stall.release();
+  for (let step = 0; step < 10; step++) await turn();
+  assert.deepEqual(unhandled, []);
+});
+
+test('a failed read-back in a later chunk settles the delete at once too, without waiting for a stalled read of that chunk', async t => {
+  // 18 ids: the second chunk holds ids 8 to 15. Id 8 fails and id 15 never answers, so the delete must not wait for it, nor read ids 16 and 17.
+  const unhandled = [], listener = reason => unhandled.push(reason);
+  process.on('unhandledRejection', listener);
+  t.after(() => process.off('unhandledRejection', listener));
+  const f = deleteFixture(t, { count: 18, failing: 'child-7', stalled: 'child-14' });
+  const operation = track(f.controller.delete(f.scope, f.row));
+  for (let step = 0; step < 50 && !operation.settled; step++) await turn();
+  assert.equal(operation.settled, true, 'the delete does not wait for the stalled read');
+  assert.equal(operation.error?.message, 'fixture snapshot read failed: child-7', 'id 8 decides the error');
+  await f.controller.mutate(f.scope, 'pinned', { action: 'unpin' });
+  assert.deepEqual(f.requested, ['design', ...f.children.slice(0, 15)], 'both chunks were sent, and not ids 16 and 17');
   assert.ok(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), 'nothing published as deleted');
   f.stall.release();
   for (let step = 0; step < 10; step++) await turn();
