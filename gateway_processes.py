@@ -15,7 +15,7 @@ def gateway_runner():
 def owed_processes(runner):
 	"""``(session_key, owner)`` of every process whose completion turn the gateway still owes, its owner matched as native ``process.list`` matches it."""
 	from gateway.restart_when_idle import process_units
-	from tools.process_registry import process_registry
+	from terminal_backends.process_registry import process_registry
 
 	owed = []
 	for unit in process_units(runner, time.time()):

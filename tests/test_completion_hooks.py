@@ -92,7 +92,7 @@ class CompletionHookTests(unittest.TestCase):
 
 	def owe(self, name="waiting", unit="waiting-unit", state="resumable", home=None, **fields):
 		# The native record of a child whose stop promised an automatic resume: its unit reported silently (delivered), and the scheduler owes the unit's parent one report, the resumed run's result or a give-up failure.
-		from tools.delegate_tool_resumable import AUTO_AT, _upsert
+		from agent.subagents.resumable import AUTO_AT, _upsert
 		record = dict(owners=["human"], auto_promised=True, resume_mode=AUTO_AT, next_attempt_at=time.time() + 3600, unit_id=unit)
 		record.update(fields)
 		with closing(NativeWriter((home or self.home) / "state.db")) as db:
@@ -454,7 +454,7 @@ class CompletionHookTests(unittest.TestCase):
 
 	def test_in_a_gateway_a_process_is_owed_until_its_watcher_admits_the_completion_turn(self):
 		# The gateway delivers completions through per-process watchers and drops the registry queue's copy only every two seconds: a fast completion turn can end with its own completion still queued.
-		from tools.process_registry import ProcessSession, process_registry
+		from terminal_backends.process_registry import ProcessSession, process_registry
 
 		watchers, completions = set(), queue.Queue()
 		process = ProcessSession(id="proc_build", command="build", owner_task_id="task", session_key="route", started_at=1, notify_on_complete=True)
@@ -566,7 +566,7 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertTrue(self.runs()["human"]["pending"])
 
 	def test_every_owed_resume_state_blocks_done(self):
-		from tools import delegate_tool_auto_resume as auto
+		from agent.subagents import auto_resume as auto
 		self.delegate("waiting-unit", state="completed", delivery="delivered")
 		for index, state in enumerate(("resumable", "expired", "claimed")):
 			with self.subTest(state=state):
@@ -581,8 +581,8 @@ class CompletionHookTests(unittest.TestCase):
 				self.assertEqual(self.markers(), {})
 
 	def test_settled_foreign_or_other_profile_resume_debts_allow_done(self):
-		from tools import delegate_tool_auto_resume as auto
-		from tools.process_registry import process_registry
+		from agent.subagents import auto_resume as auto
+		from terminal_backends.process_registry import process_registry
 		self.db.create_session("other", "cli")
 		self.delegate("waiting-unit", state="completed", delivery="delivered")
 		self.delegate("other-unit", session="other", state="completed", delivery="delivered")

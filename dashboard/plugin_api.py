@@ -810,7 +810,7 @@ RUNTIME_FIELDS = frozenset({"id", "session_key", "status", "current", "last_acti
 def authority_activity(authority, ref, owed, db_path):
 	"""``(awaiting_processes, compacting)`` of one in-process authority session; None for what is unknown.
 
-	The session's agent is looked up like native ``process.list``: in a worker thread, under its event lock. Call it only after the native subagent read admitted the session, which also refuses a managed worker, whose agent lives in another interpreter. ``owed`` is what the gateway still owes (``gateway_processes``), or None when unknown. A process belongs to the session as native ``process.list`` decides it, by its route key and its spawning owner: the route keeps another profile's identical session id out. Owners are the task ids the live agent spawned under and the current physical id; when only an older id could match, the compression lineage of that id is added, so a process outlives both compression and the eviction of the agent that remembered its owner, while reset and branch predecessors stay out.
+	The session's agent is looked up like native ``process.list``: in a worker thread, under its event lock. Call it only after the native subagent read admitted the session, which also refuses a managed worker, whose agent lives in another interpreter. ``owed`` is what the gateway still owes (``gateway_processes``), or None when unknown. A process belongs to the session as native ``process.list`` decides it, by its route key and its spawning owner: the route keeps another profile's identical session id out. Keys are the route and the current physical id, owners the task ids the live agent spawned under and the current physical id; when none of these matches, the compression lineage of that id is added to both, as native ``_ownership`` does since Hermes 0.23.6: a process keeps the stored id it was spawned under, so it outlives both a rotating compression and the eviction of the agent that remembered its owner, while reset and branch predecessors stay out. The lineage is read only then, because an owed process is rare and most rows match or owe nothing.
 	"""
 	from gateway.session_ancillary import locked_projection, physical_target
 
@@ -829,11 +829,14 @@ def authority_activity(authority, ref, owed, db_path):
 	compacting = agent is not None and runtime_compacting({}, agent)
 	if owed is None:
 		return None, compacting
-	candidates = {owner for key, owner in owed if key in keys}
-	if candidates and not candidates & ids:
+	def owns():
+		return any(key in keys and owner in ids for key, owner in owed)
+
+	if owed and not owns():
 		with native_store.NativeStore(db_path) as db:
-			ids |= set(db.compression_lineage(target))
-	return bool(candidates & ids), compacting
+			lineage = set(db.compression_lineage(target))
+		keys, ids = keys | lineage, ids | lineage
+	return owns(), compacting
 
 
 async def native_runtime(request, profile):

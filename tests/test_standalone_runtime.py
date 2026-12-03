@@ -18,8 +18,8 @@ import tui_gateway.server as native_server
 import tui_gateway.server_requests as server_requests
 import tui_gateway.ws_legacy_fallback as legacy
 import gateway.session_ancillary as ancillary
-import tools.delegate_tool_registry as subagent_registry
-from tools.process_registry import ProcessSession, process_registry
+from agent.subagents import registry as subagent_registry
+from terminal_backends.process_registry import ProcessSession, process_registry
 
 from test_backend import backend
 from native_fixture import NativeWriter, native_fixture

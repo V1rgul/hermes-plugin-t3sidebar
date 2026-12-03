@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 # Native excludes these from human listings; also reject explicit worker hooks.
 NON_HUMAN = frozenset({"cron", "subagent", "delegate", "internal", "unknown", "kanban", "tool", "oneshot"})
 TERMINAL_DELEGATIONS = frozenset({"completed", "success", "error", "failed", "interrupted", "cancelled", "canceled"})
-# A child whose stop promised an automatic resume (delegation.auto_resume) finishes its async unit silently, already delivered, while Hermes still owes that unit's parent exactly one report: the resumed run's result or one give-up failure. Mirrors native delegate_tool_auto_resume.OWED_SQL, which a cancel clears (auto_promised false) and a give-up settles (auto_gave_up), over the states that can still hold the debt: waiting, expired before the scheduler reported it, or claimed by the scheduler and not yet running. Only these two record fields and the unit id are read, never the rest of the record.
+# A child whose stop promised an automatic resume (delegation.auto_resume) finishes its async unit silently, already delivered, while Hermes still owes that unit's parent exactly one report: the resumed run's result or one give-up failure. Mirrors native OWED_SQL (persistence/sqlite/authority/subagents.py), which a cancel clears (auto_promised false) and a give-up settles (auto_gave_up), over the states that can still hold the debt: waiting, expired before the scheduler reported it, or claimed by the scheduler and not yet running. Only these two record fields and the unit id are read, never the rest of the record.
 OWED_RESUME_SQL = (
 	"SELECT 1 FROM resumable_subagents WHERE state IN ('resumable', 'expired', 'claimed') "
 	"AND json_extract(record_json, '$.auto_promised') AND json_extract(record_json, '$.auto_gave_up') IS NULL "
@@ -150,8 +150,8 @@ def awaits_processes(owners):
 		runner = gateway_runner()
 		if runner is not None:
 			return any(owner in owners for _, owner in owed_processes(runner))
-		from tools.process_registry import process_registry
-		from tools.process_registry_awaiting import awaits_notification
+		from terminal_backends.process_registry import process_registry
+		from agent.completion_notices.awaiting import awaits_notification
 
 		return bool(awaits_notification(process_registry, owners))
 	except Exception:

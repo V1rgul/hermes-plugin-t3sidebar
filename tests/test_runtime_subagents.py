@@ -16,8 +16,8 @@ from hermes_constants import set_hermes_home_override, reset_hermes_home_overrid
 from persistence import AuthorityRefusal
 from persistence_assembly import open_persistence, profile_scope
 import gateway.session_ancillary as ancillary
-import tools.delegate_tool_registry as registry
-from tools.process_registry import ProcessSession, process_registry
+from agent.subagents import registry
+from terminal_backends.process_registry import ProcessSession, process_registry
 
 from test_backend import backend
 from native_fixture import NativeWriter, native_fixture
@@ -411,6 +411,20 @@ class AuthoritySubagents(unittest.TestCase):
 			db.create_session("continued", "cli", parent_session_id="durable")
 			db.create_session("after-reset", "cli", parent_session_id="durable", lineage_kind=SessionLineageKind.RESET)
 		self.process("proc_build", "durable")
+		self.point_at("continued")
+		self.assertEqual(self.activity(), (True, False))
+		self.point_at("after-reset")
+		self.assertEqual(self.activity(), (False, False))
+
+	def test_process_keyed_by_a_compressed_stored_id_stays_owned_but_not_after_a_reset(self):
+		# Native process.list (Hermes 0.23.6) admits the lineage as routing keys too: a process keeps the stored id it was spawned under.
+		from persistence.conversation.sessions import SessionLineageKind
+
+		with closing(NativeWriter(self.home / "state.db")) as db:
+			db.end_session("durable", "compression")
+			db.create_session("continued", "cli", parent_session_id="durable")
+			db.create_session("after-reset", "cli", parent_session_id="durable", lineage_kind=SessionLineageKind.RESET)
+		self.process("proc_build", "durable", route="durable")
 		self.point_at("continued")
 		self.assertEqual(self.activity(), (True, False))
 		self.point_at("after-reset")
