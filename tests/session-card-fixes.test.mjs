@@ -73,9 +73,18 @@ test('Move to project sits just before the divider and Project, and moves withou
 	const actions = [...menu.querySelector('[role=toolbar]').children].map(node => node.querySelector('button')?.getAttribute('aria-label') ?? '|');
 	assert.deepEqual(actions.slice(-3), ['Move to project', '|', 'Project']);
 	await click(button('Move to project', menu));
+	// Same picker as New session: name/path search, no All projects choice, and the session's folder marked as current.
+	const picker = document.querySelector('[aria-label="Choose project to move the session to"]');
+	assert.ok(picker.classList.contains('sf-project-picker'));
+	assert.ok(picker.querySelector('[aria-label="Search projects"]'));
+	assert.equal(button('All projects', picker), undefined);
+	const from = mock.control.rows.find(row => row.id === 'design').cwd;
+	assert.equal([...picker.querySelectorAll('.sf-project-choice[aria-pressed=true]')].map(node => node.getAttribute('title') ?? node.dataset.sfTip).join(), from);
 	await click(button('Move to Target'));
 	assert.equal(mock.control.rows.find(row => row.id === 'design').cwd, '/target');
 	assert.equal(document.querySelector('[data-session-id="design"] .sf-project-name').textContent, 'Target');
+	assert.equal(button('Move to Target').getAttribute('aria-pressed'), 'true', 'the picker stays open and shows the new folder');
+	await click(button('Move to Target'));
 	const writes = mock.calls.filter(call => call[2] === 'session.workspace.move');
 	assert.equal(writes.length, 1); assert.deepEqual(writes[0][3], { session_key: 'design', cwd: '/target' });
 	assert.ok(!mock.calls.some(call => ['open', 'new'].includes(call[0])));

@@ -27,7 +27,7 @@ Sending a prompt to a snoozed or parked session (a steer sent during a turn coun
 - **Hover:** Snooze and Archive (Unarchive on archived cards). On a parked card, **Unpark** replaces Snooze and acts at once, without a menu.
 - **Right-click menu:** title with **Rename** and **Rename with AutoTitler** (when that plugin is installed), the session ID with **Copy**, the unsent draft with **Discard draft**, token and activity figures, then **Pin/Unpin**, **Delete session**, **Move to project** and the **Project** menu. Menus stay open after an action and show its result.
 - **Project menu:** rename the project, filter by or copy each folder's path, and choose a color and icon. Right-click a project in the filter list for the same menu.
-- **Move to project** moves an idle stored session to another project folder without opening it.
+- **Move to project** moves an idle stored session to another project folder without opening it. It uses the same searchable project picker as **New session**, with the session's current folder highlighted.
 - **Delete** keeps Hermes's confirmation dialog; busy sessions are not interrupted.
 - Every action is reversed through an ordinary control (Unarchive, Unpin, Unsnooze, Unpark); there is no Undo toast. Unarchiving a snoozed or parked session returns it to Ready.
 

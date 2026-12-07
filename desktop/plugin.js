@@ -2271,30 +2271,10 @@ export function ProjectActions({ row, scope, controller, filterProject }) {
           onClick: () => update({ icon: project?.icon === icon ? null : icon }) }, projectMark({ icon })))))))),
     error ? h('div', { role: 'alert', className: 'sf-error' }, error) : null);
 }
-function MoveProjectActions({ row, scope, controller }) {
+// Move shares the Filter/New session picker so all three project choosers search, group and edit projects the same way.
+function MoveProjectActions({ row, scope, controller, filterProject }) {
   const glide = useMenuGlide(`${row.key}:move`);
-  const projects = useQuery({ queryKey: [...scopeKey(scope), 'projects'], queryFn: () => controller.projects(scope), retry: false, staleTime: 0 });
-  const [busy, setBusy] = useState(false), [error, setError] = useState('');
-  const alive = useRef(true);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const move = async project => {
-    if (busy) return;
-    setBusy(true); setError('');
-    try { await controller.moveProject(scope, row, project); controller.check(scope); }
-    catch (err) { if (alive.current && sameScope(scope, captureScope())) setError(err.message); }
-    finally { if (alive.current) setBusy(false); }
-  };
-  const choices = (projects.data?.projects || EMPTY_ROWS).filter(project => !project.isNoProject);
-  const folderCounts = new Map();
-  for (const project of choices) folderCounts.set(project.projectId, (folderCounts.get(project.projectId) || 0) + 1);
-  const folderLabel = project => `${project.name}${folderCounts.get(project.projectId) > 1 ? ` · ${project.path}` : ''}`;
-  return h('div', { ref: glide, className: 'sf-menu' },
-    h('div', { className: 'sf-menu-title' }, 'Move to project'),
-    ...choices.map(project => h(sdk.Button, { key: project.id, variant: 'ghost', size: 'sm', disabled: busy || row.cwd === project.path,
-      'aria-label': `Move to ${folderLabel(project)}`, onClick: () => void move(project) },
-      h('span', { className: 'sf-menu-icon', 'aria-hidden': true, style: { color: project.color || undefined } }, projectMark(project)), folderLabel(project))),
-    projects.isLoading ? h('p', null, 'Loading projects…') : !choices.length && !projects.isError ? h('p', null, 'No project folders available.') : null,
-    projects.isError || error ? h('div', { role: 'alert', className: 'sf-error' }, error || projects.error.message) : null);
+  return h(ProjectPicker, { mode: 'move', row, selected: row.cwd, controller, scope, filterProject, menuRef: glide });
 }
 function DraftLine({ row, scope, controller, disabled, onDiscard }) {
   const [text, setText] = useState(null);
@@ -2453,7 +2433,7 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
       row.archived !== true ? h(MenuIcon, { label: row.meta.pinned ? 'Unpin' : 'Pin', name: row.meta.pinned ? 'PinOff' : 'Pin', glyph: '♧', disabled: disabled || busy, onClick: () => run({ action: row.meta.pinned ? 'unpin' : 'pin' }) }) : null,
       h(MenuIcon, { label: 'Delete session', name: 'Trash2', glyph: '🗑', destructive: true, disabled: disabled || busy || !idle || typeof sdk.ConfirmDialog !== 'function', reason: !idle ? notIdle : typeof sdk.ConfirmDialog !== 'function' ? 'Deletion is unavailable in this Desktop version.' : null,
         onClick: () => { controller.check(scope); deleteSession(row); close(); } }),
-      submenu(moveOpen, setMoveOpen, 'Move to project', 'FolderSymlink', { glyph: '↪', disabled: disabled || busy || !idle, reason: idle ? null : notIdle }, () => h(MoveProjectActions, { row, scope, controller })),
+      submenu(moveOpen, setMoveOpen, 'Move to project', 'FolderSymlink', { glyph: '↪', disabled: disabled || busy || !idle, reason: idle ? null : notIdle }, () => h(MoveProjectActions, { row, scope, controller, filterProject })),
       h('span', { className: 'sf-menu-toolbar-divider', 'aria-hidden': true }),
       submenu(projectOpen, setProjectOpen, 'Project', 'FolderCog', { glyph: '⚙', disabled: busy }, () => h(ProjectActions, { row, scope, controller, filterProject }))),
     error ? h('div', { role: 'alert', className: 'sf-error' }, error) : null);
@@ -2905,21 +2885,23 @@ export function projectChoiceGroups(entries, query = '', home) {
 const NEW_PROJECT_MS = 24 * 3600 * 1000;
 // Hermes reports creation time in Unix seconds and omits empty sessions from its project counts, so opening a draft does not clear the New badge.
 export const isNewProject = (choice, now = Date.now()) => Number.isFinite(choice?.createdAt) && choice.sessionCount === 0 && now - choice.createdAt * 1000 < NEW_PROJECT_MS;
-export function ProjectPicker({ controller, scope, close, mode = 'new', selected = '*', filterProject }) {
+export function ProjectPicker({ controller, scope, close, mode = 'new', selected = '*', filterProject, row, menuRef }) {
   const [query, setQuery] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState('');
   const alive = useRef(true), creationKeys = useRef(new Map());
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const projects = useQuery({ queryKey: [...scopeKey(scope), 'projects'], queryFn: () => controller.projects(scope), retry: false });
   const home = useQuery({ queryKey: [...scopeKey(scope), 'project-home'], queryFn: () => controller.projectHome(scope), retry: false, staleTime: Infinity });
-  const filtering = mode === 'filter';
+  const filtering = mode === 'filter', moving = mode === 'move';
   const select = async project => {
-    if (busy) return;
+    if (busy || moving && project.path === selected) return;
     setBusy(true); setError('');
     try {
       controller.check(scope);
       if (filtering) filterProject(project.path);
+      else if (moving) await controller.moveProject(scope, row, project);
       else await controller.newChat(scope, project, creationKeys.current.get(project.id) || (() => { const key = `hermes-t3sidebar:${globalThis.crypto.randomUUID()}`; creationKeys.current.set(project.id, key); return key; })());
-      controller.check(scope); if (alive.current) close();
+      // Session-menu submenus stay open after an action so the moved session's new folder shows as selected.
+      controller.check(scope); if (alive.current && !moving) close();
     }
     catch (err) { if (alive.current && sameScope(scope, captureScope())) setError(err.message); }
     finally { if (alive.current) setBusy(false); }
@@ -2935,11 +2917,12 @@ export function ProjectPicker({ controller, scope, close, mode = 'new', selected
   const choose = useCallback(choice => void latestSelect.current(choice), []);
   const choiceProps = { scope, controller, filterProject, busy, setEditor, release, onSelect: choose };
   const owned = key => editor?.key === key ? editor : null;
+  const verb = filtering ? 'Filter by' : moving ? 'Move to' : 'New session in';
   const renderChoice = (choice, pathOnly = false) => h(ProjectChoice, { ...choiceProps, key: choice.id, owner: `choice:${choice.id}`, choice, pathOnly, editor: owned(`choice:${choice.id}`),
-    selected: filtering && selected === choice.path, label: `${filtering ? 'Filter by' : 'New session in'} ${choice.name}${pathOnly ? `: ${prepared.paths.get(choice)}` : ''}`,
+    selected: (filtering || moving) && selected === choice.path, label: `${verb} ${choice.name}${pathOnly ? `: ${prepared.paths.get(choice)}` : ''}`,
     displayPath: prepared.paths.get(choice) });
-  return h('div', { className: 'sf-menu sf-project-picker', 'aria-label': filtering ? 'Choose project filter' : 'Choose project for new session' },
-    h('strong', null, filtering ? 'Filter by project' : 'New session in…'),
+  return h('div', { ref: menuRef, className: 'sf-menu sf-project-picker', 'aria-label': filtering ? 'Choose project filter' : moving ? 'Choose project to move the session to' : 'Choose project for new session' },
+    h('strong', null, filtering ? 'Filter by project' : moving ? 'Move to…' : 'New session in…'),
     h('input', { type: 'search', 'aria-label': 'Search projects', placeholder: 'Search projects', value: query, onChange: event => setQuery(event.target.value) }),
     h('div', { className: 'sf-project-options' },
       filtering ? h(sdk.Button, { type: 'button', variant: 'ghost', className: 'sf-project-choice', 'aria-label': 'All projects', 'aria-pressed': selected === '*', disabled: busy,
@@ -2951,7 +2934,7 @@ export function ProjectPicker({ controller, scope, close, mode = 'new', selected
     projects.isLoading ? h('div', { role: 'status' }, 'Loading projects…') : null,
     projects.isError ? h('div', { role: 'alert' }, projects.error.message, h(sdk.Button, { onClick: () => projects.refetch() }, 'Retry projects')) : null,
     projects.data && !groups.length ? h('div', { role: 'status' }, prepared.groups.length ? 'No matching projects' : 'No projects available') : null,
-    busy ? h('div', { role: 'status' }, 'Creating session…') : null,
+    busy ? h('div', { role: 'status' }, moving ? 'Moving session…' : 'Creating session…') : null,
     error ? h('div', { role: 'alert' }, error) : null);
 }
 const ProjectChoice = memo(function ProjectChoice({ owner: key, choice, selected, scope, controller, filterProject, busy, label, displayPath, onSelect, editor, setEditor, release, heading = false, pathOnly = false }) {
