@@ -331,6 +331,15 @@ class AuthoritySubagents(unittest.TestCase):
 					self.assertEqual((exc.exception.status_code, exc.exception.detail), (403, "permission_denied" if mismatch == "capabilities" else "profile_mismatch"))
 					read.assert_not_called()
 
+	def test_authority_rows_report_stored_state_and_archive_flag(self):
+		with closing(NativeWriter(self.home / "state.db")) as db:
+			self.assertTrue(db.set_session_archived("durable", True, notify=False))
+		self.rows.append({"id": "draft", "session_key": "never-persisted", "source": "desktop", "message_count": 0})
+		with patch.object(ancillary, "read", AsyncMock(return_value={"subagents": []})):
+			rows = self.runtime()["sessions"]
+		self.assertEqual([(row["id"], row["stored"], row["archived"], row["root_id"]) for row in rows],
+			[("durable", True, True, "durable"), ("draft", False, False, None)])
+
 	def test_persisted_history_is_not_erased_by_authority_runtime_zero(self):
 		with closing(NativeWriter(self.home / "state.db")) as db:
 			db.append_message("durable", "user", "private-history")

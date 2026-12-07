@@ -1,5 +1,6 @@
 from contextlib import contextmanager, closing
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 from threading import RLock
@@ -380,6 +381,26 @@ class StandaloneRuntime(unittest.TestCase):
 		self.assertEqual({(row["id"], row["status"]) for row in response.json()["sessions"]}, {("runtime-a", "waiting"), ("draft", "idle")})
 		with closing(NativeStore(self.current / "state.db")) as db:
 			self.assertIsNone(db.get_session("unpersisted-draft"))
+
+	def test_runtime_rows_report_stored_state_and_the_lineage_root_archive_flag(self):
+		# An archived compression lineage still open in a tab, its tip's own flag disagreeing with the root's: the root's wins.
+		with closing(NativeWriter(self.current / "state.db")) as db:
+			db.create_session("archived-root", "desktop")
+			db.end_session("archived-root", "compression")
+			db.create_session("archived-tip", "desktop", parent_session_id="archived-root")
+			self.assertTrue(db.set_session_archived("archived-root", True, notify=False))
+		with closing(sqlite3.connect(self.current / "state.db")) as raw, raw:
+			raw.execute("UPDATE sessions SET archived = 0 WHERE id = 'archived-tip'")
+		self.registry.clear()
+		self.registry["stored"] = {**self.session("archived-tip", None), "source": "desktop"}
+		self.registry["draft"] = {**self.session("never-persisted", None), "source": "desktop", "history": [], "agent": None, "running": False}
+		self.registry["plain"] = self.session("collision", None)
+		before = (self.current / "state.db").read_bytes()
+		response = self.client.get("/runtime?profile=exact-profile")
+		self.assertEqual(response.status_code, 200, response.text)
+		facts = {row["id"]: (row["stored"], row["archived"], row["root_id"]) for row in response.json()["sessions"]}
+		self.assertEqual(facts, {"stored": (True, True, "archived-root"), "draft": (False, False, None), "plain": (True, False, "collision")})
+		self.assertEqual((self.current / "state.db").read_bytes(), before)
 
 	def test_retired_runtime_ghosts_stay_excluded_but_absent_drafts_survive_polling(self):
 		with closing(NativeWriter(self.current / "state.db")) as db:

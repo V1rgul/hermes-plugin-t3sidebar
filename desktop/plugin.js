@@ -10,6 +10,10 @@ const EMPTY_STATE = { version: 1, sessions: {} };
 const EMPTY_ROWS = [];
 const DEFAULT_META = { state: 'active', pinned: false };
 const ARCHIVE_FIRST_PAGE_SIZE = 100;
+// Query feeds whose cached data holds stored session rows; runtime rows are not stored history.
+const ROW_FEEDS = ['sessions', 'expanded', 'archives', 'page', 'archive-page', 'cards', 'runtime'];
+// The companion bounds one exact card lookup.
+const CARD_IDS_MAX = 50;
 const HISTORY_PAGE_SIZE = 500;
 // Keep this interval aligned with the backend's cap on reported edit age (SYNC_SLOT_SECONDS).
 const DRAFT_SYNC_MS = 30_000;
@@ -448,16 +452,41 @@ export function mergeStored(rich, extra = [], extraRich = false, archives = []) 
   const stored = [...rows.values()];
   return { rows: stored, known: new Set(stored.flatMap(aliases)) };
 }
+// Open sessions whose stored history no loaded page lists, such as an older archived conversation still open in a tab.
+export function unlistedRoots({ known }, live = []) {
+  const roots = new Set();
+  for (const item of live) {
+    if (!visibleSource(item) || item.stored !== true || typeof item.root_id !== 'string' || !item.root_id) continue;
+    if (!known.has(item.root_id) && !known.has(item.session_key)) roots.add(item.root_id);
+  }
+  return [...roots].sort().slice(0, CARD_IDS_MAX);
+}
 export function overlayLive({ rows, known }, live = []) {
-  const byStoredId = new Map(), liveOnly = [], added = new Set();
+  const byStoredId = new Map(), liveOnly = [], added = new Set(), joined = new Map();
   for (const item of live) {
     if (!visibleSource(item) || !item.session_key) continue;
     // Duplicate runtimes may disagree on workspace or provider.
     byStoredId.set(item.session_key, byStoredId.has(item.session_key) ? null : item);
     if (known.has(item.session_key) || added.has(item.session_key)) continue;
-    liveOnly.push({ ...item, id: item.session_key, _limited: !knownWorkspace(item), _liveOnly: true }); added.add(item.session_key);
+    // Stored history arrives in pages, so a runtime absent from the loaded pages can still be stored, such as an older archived
+    // conversation open in a tab. Only the server's stored === false proves an unsaved draft; a stored runtime gets a normal card
+    // keyed by its native root, so it lands in its native shelf and archive actions reach the whole lineage.
+    const root = item.stored === true && typeof item.root_id === 'string' && item.root_id;
+    if (root && (known.has(root) || added.has(root))) {
+      // A tip newer than the card owning its lineage joins that card as an alias, so its runtime status reaches the card.
+      if (!joined.has(root)) joined.set(root, []);
+      joined.get(root).push(item.session_key);
+      continue;
+    }
+    liveOnly.push(root
+      ? { ...item, id: item.session_key, ...(root !== item.session_key ? { _lineage_root_id: root } : {}), archived: item.archived === true, _limited: !knownWorkspace(item) }
+      : { ...item, id: item.session_key, _limited: !knownWorkspace(item), _liveOnly: true });
+    added.add(item.session_key);
+    if (root) added.add(root);
   }
   return (liveOnly.length ? [...rows, ...liveOnly] : rows).map(row => {
+    const tips = joined.size ? joined.get(durableId(row)) : undefined;
+    if (tips) row = { ...row, _lineage_ids: [...new Set([...(row._lineage_ids || []), ...tips])] };
     const runtime = byStoredId.get(row.resolved_id || row.id);
     if (!runtime) return row;
     // An explicit Home projection proves detachment; a null path alone does not.
@@ -761,7 +790,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     if (typeof client.getQueriesData !== 'function') return;
     const matches = row => aliases(row).some(id => ids.has(id)) || ids.has(row.session_key);
     const queries = client.getQueriesData({ queryKey: scopeKey(scope) })
-      .filter(([key, data]) => ['sessions', 'expanded', 'archives', 'page', 'archive-page', 'runtime'].includes(key[4]) && Array.isArray(data?.sessions));
+      .filter(([key, data]) => ROW_FEEDS.includes(key[4]) && Array.isArray(data?.sessions));
     // A runtime or metadata record is not a substitute for the native listing's history and project fields.
     let known;
     for (const [key, data] of queries) {
@@ -858,6 +887,15 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         sessions.push(...value.sessions); has_more = value.has_more;
       }
       return { sessions, has_more };
+    },
+    async cards(scope, ids) {
+      const ticket = generation;
+      readTicket(scope, ticket);
+      const query = ids.map(id => `id=${encodeURIComponent(id)}`).join('&');
+      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/cards?${query}`)));
+      const value = qualified(answer(), scope, route);
+      readTicket(scope, ticket);
+      return value;
     },
     async runtime(scope) {
       const route = await routeFor(scope);
@@ -1259,7 +1297,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           fields.some(key => (saved[key] ?? null) !== (expected[key] || null))) throw new Error('The server did not confirm this project change. Refresh and retry.');
         check(scope);
         for (const [key, data] of client.getQueriesData({ queryKey: scopeKey(scope) })) {
-          if (['sessions', 'expanded', 'archives', 'page', 'archive-page', 'runtime'].includes(key[4]) && Array.isArray(data?.sessions)) {
+          if (ROW_FEEDS.includes(key[4]) && Array.isArray(data?.sessions)) {
             const sessions = data.sessions.map(row => row.project?.id === project.id || row.project?.id === id
               ? { ...row, project: { ...row.project, id, name: saved.name, icon: saved.icon, color: saved.color } } : row);
             if (sessions.some((row, index) => row !== data.sessions[index])) client.setQueryData(key, { ...data, sessions });
@@ -2974,7 +3012,16 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const rich = sessions.data?.sessions || EMPTY_ROWS, extra = sessions.data?.capped ? EMPTY_ROWS : expanded.data?.sessions || EMPTY_ROWS;
   const archivedRows = archives.data?.sessions || EMPTY_ROWS;
   const serverDrafts = drafts.data || EMPTY_ROWS;
-  const stored = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
+  const listed = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
+  // Unlisted roots come from the loaded pages alone, so fetched cards cannot remove themselves from their own query key.
+  const unlisted = useMemo(() => unlistedRoots(listed, live), [listed, live]);
+  // Before both initial listings settle, every open session would look unlisted. Polling like the other feeds also replaces a read
+  // that a history event joined while in flight.
+  const listingsSettled = [sessions, archives].every(query => query.data !== undefined || query.isError);
+  const cards = useQuery({ ...opts, queryKey: [...key, 'cards', unlisted], enabled: listingsSettled && unlisted.length > 0, queryFn: () => controller.cards(scope, unlisted) });
+  const cardRows = unlisted.length ? cards.data?.sessions || EMPTY_ROWS : EMPTY_ROWS;
+  // Fetched cards rank below every loaded page.
+  const stored = useMemo(() => cardRows.length ? mergeStored(rich, [...cardRows, ...extra], true, archivedRows) : listed, [listed, cardRows, rich, extra, archivedRows]);
   const merged = useMemo(() => overlayLive(stored, live), [stored, live]);
   const rows = useMemo(() => withDraftRows(merged, serverDrafts), [merged, serverDrafts]);
   // Matching a conversation ID is useful visually, but does not authorize focused-session side effects on this gateway.
@@ -5168,7 +5215,7 @@ export default {
         if (disposed || pending !== work) return;
         pending = null;
         if (!sameScope(scope, captureScope())) return;
-        const resources = work.history ? ['sessions', 'expanded', 'page', 'archives', 'archive-page', 'metadata', 'runtime', 'stats'] : ['runtime'];
+        const resources = work.history ? [...ROW_FEEDS, 'metadata', 'stats'] : ['runtime'];
         return queryClient.invalidateQueries({ queryKey: scopeKey(scope), predicate: query => resources.includes(query.queryKey[4]), refetchType: 'active' }, { cancelRefetch: false });
       }).catch(() => { /* The pane handles errors stored by TanStack Query. */ });
     });

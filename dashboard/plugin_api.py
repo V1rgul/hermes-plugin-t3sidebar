@@ -603,6 +603,19 @@ def runtime_message_count(live_count, stored_count=None):
 	return max(counts) if counts else None
 
 
+def runtime_stored_state(db, session_id, record):
+	"""Stored history is listed in pages, so only a missing record proves a runtime unsaved. Native archives whole compression lineages and admits one by its root's flag, so report the root's flag and identity, not the tip's."""
+	if record is None:
+		return {"stored": False, "archived": False, "root_id": None}
+	root, archived = session_id, record.get("archived")
+	if record.get("parent_session_id"):
+		lineage = db.compression_lineage(root)
+		if lineage and lineage[0] != root:
+			root = lineage[0]
+			archived = (db.get_session(root) or {}).get("archived")
+	return {"stored": True, "archived": bool(archived), "root_id": root}
+
+
 def require_actor(request, actor, home, capability, *, missing):
 	if actor is None:
 		raise HTTPException(*missing)
@@ -699,6 +712,7 @@ def standalone_runtime(request, profile, actor):
 			item["message_count"] = runtime_message_count(
 				row.get("message_count") if captured["history_known"] else None,
 				record.get("message_count") if record else None)
+			item.update(runtime_stored_state(db, row["session_key"], record))
 			metadata = runtime_display_metadata(server, captured, projects, owners)
 			compaction_started_at = runtime_compression_started_at(
 				home, row["id"], parents[identity][0], compressing.get(identity, False))
@@ -732,8 +746,11 @@ def authority_runtime_rows(db_path, rows):
 		owners = project_owners(projects)
 		result = []
 		for row in rows:
-			record = stored.get(row.get("session_key") or row["id"], {})
+			key = row.get("session_key") or row["id"]
+			record = stored.get(key)
 			item = {k: row[k] for k in RUNTIME_FIELDS if k in row}
+			item.update(runtime_stored_state(with_db, key, record))
+			record = record or {}
 			item.update(cwd=None, project=None, provider=card_provider(record.get("model_config")), preview="")
 			if "cwd" in record:
 				item["cwd"] = record["cwd"]
@@ -992,27 +1009,49 @@ def native_listing(db, offset, limit, organized_ids, archived_only, excluded, tr
 		for sid in organized_ids:
 			if sid in covered:
 				continue
-			# Native id_query can return pages of substring collisions before the exact alias.
-			match_offset = 0
-			while True:
-				if sid in lookahead_matches:
-					matches = [lookahead_matches[sid]]
-				elif exhausted:
-					relied = True
-					break
-				else:
-					matches = db.list_sessions_rich(limit=500, offset=match_offset, id_query=sid, include_archived=False, include_hidden=False, exclude_sources=excluded)
-				found = False
-				for row in matches:
-					ids = set(row_aliases(row))
-					if sid in ids:
-						rows[row.get("_lineage_root_id") or row["id"]] = row
-						covered.update(value for value in ids if value)
-						found = True
-				if found or len(matches) < 500:
-					break
-				match_offset += 500
+			if sid in lookahead_matches:
+				matches = [lookahead_matches[sid]]
+			elif exhausted:
+				relied = True
+				continue
+			else:
+				matches = exact_rows(db, sid, excluded)
+			for row in matches:
+				rows[row.get("_lineage_root_id") or row["id"]] = row
+				covered.update(value for value in row_aliases(row) if value)
 	return page, rows, relied
+
+
+def exact_rows(db, sid, excluded, include_archived=False):
+	"""Native rows listing `sid` among their aliases; native id_query is a substring match that can return pages of collisions before the exact alias."""
+	offset = 0
+	while True:
+		page = db.list_sessions_rich(limit=500, offset=offset, id_query=sid, include_archived=include_archived, include_hidden=False, exclude_sources=excluded)
+		matches = [row for row in page if sid in row_aliases(row)]
+		if matches or len(page) < 500:
+			return matches
+		offset += 500
+
+
+# Exact lookups page through substring collisions, so bound one request.
+CARD_IDS_MAX = 50
+
+
+def native_cards(profile, session_ids):
+	"""Cards for open sessions whose stored history lies beyond the sidebar's loaded pages, archived ones included."""
+	excluded = [*usage_history.internal_listing_sources(), "cron"]
+	db = open_session_db(profile)
+	try:
+		rows, covered = {}, set()
+		for sid in dict.fromkeys(session_ids):
+			if sid in covered:
+				continue
+			for row in exact_rows(db, sid, excluded, include_archived=True):
+				rows[row.get("_lineage_root_id") or row["id"]] = row
+				covered.update(value for value in row_aliases(row) if value)
+		return {"sessions": card_rows(db, rows.values())}
+	finally:
+		db.close()
 
 
 def native_sessions(profile, offset, limit, organized_ids, archived_only=False):
@@ -1293,7 +1332,7 @@ class unavailable:
 		return False
 
 
-def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None) -> APIRouter:
+def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, cards_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None) -> APIRouter:
 	"""A test database does not sandbox provider calls; inject redeemers when exercising resets in tests."""
 	api = APIRouter(dependencies=[Depends(no_store)])
 	# Tests inspect this without starting a credential-bearing sampler.
@@ -1352,6 +1391,15 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		with unavailable("native_archive_listing_unavailable"):
 			profile = listing_profile(request, ("offset", "limit"))
 			value = (archives_reader or native_archives)(profile, offset, limit)
+			return {**value, "profile": profile}
+
+	@api.get("/cards")
+	def get_cards(request: Request, id: list[str] = Query(..., min_length=1, max_length=CARD_IDS_MAX)):
+		with unavailable("native_card_listing_unavailable"):
+			profile = listing_profile(request, ("id",))
+			if not all(re.fullmatch(SESSION_ID_PATTERN, sid) for sid in id):
+				raise HTTPException(422, "invalid_session_id")
+			value = (cards_reader or native_cards)(profile, id)
 			return {**value, "profile": profile}
 
 	@api.get("/sessions/{session_id}/archive")

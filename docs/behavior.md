@@ -9,7 +9,7 @@
 - **Working:** running sessions, with a blue dashed circle and the elapsed time of the current turn. A session also counts as working while its subagents run or while a background command it started will still report back. While the session compacts its context, the circle becomes a pinched ring.
 - **Snoozed:** sessions put aside until a chosen time (+1h, +2h, +4h, +1 day, Monday, +1 week or a custom date). A snoozed session that is still working stays here and also shows its Working time. When the snooze expires, the session returns to Ready with a purple **Woke** badge.
 - **Parked:** sessions put aside with no wake time, through **Indefinitely** at the bottom of the Snooze menu. The shelf appears only while it holds a session. A parked card shows its last activity; one that is still working stays here.
-- **Archived:** Hermes's own archived sessions, including those archived outside this plugin. Archive and Unarchive use Hermes's native archival; history is kept.
+- **Archived:** Hermes's own archived sessions, including those archived outside this plugin. Archive and Unarchive use Hermes's native archival; history is kept. The shelf loads the 100 most recent first (**Browse older archives** loads more); an older one still open in a tab shows here too, with its full card.
 
 Every shelf puts the most recent first: Working by turn start, Snoozed by wake time, the others by last activity. Working, Snoozed, Parked and Archived fold; folds are remembered per source and profile. Searching shows matching Working rows but never unfolds Snoozed, Parked or Archived.
 

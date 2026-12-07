@@ -210,6 +210,55 @@ test('rich rows win RPC fallback; durable roots dedupe; orphan live sessions ret
   assert.ok(flow.aliases(rows[0]).includes('old')); assert.equal(rows[2]._liveOnly, true);
 });
 
+test('an open session stored beyond the loaded pages keeps a stored card in its native shelf; only stored === false is unsaved', () => {
+  // An archived compression tip open in a tab, its root past the loaded archive page; and a genuine unsent draft.
+  const live = [
+    { session_key: 'tip', title: 'Old archived chat', source: 'desktop', status: 'idle', message_count: 270, stored: true, archived: true, root_id: 'root' },
+    { session_key: 'draft', source: 'desktop', status: 'idle', message_count: 0, stored: false, archived: false, root_id: null },
+  ];
+  const listed = flow.mergeStored([{ id: 'recent', title: 'Recent' }]);
+  assert.deepEqual(flow.unlistedRoots(listed, live), ['root']);
+  const rows = flow.overlayLive(listed, live);
+  const archived = rows.find(row => row.id === 'tip'), draft = rows.find(row => row.id === 'draft');
+  assert.equal(archived._liveOnly, undefined); assert.equal(flow.durableId(archived), 'root');
+  const sections = flow.buildSections(rows, { sessions: {} }, live);
+  assert.deepEqual(sections.archived.map(row => [row.key, row.archived]), [['root', true]]);
+  assert.equal(draft._liveOnly, true); assert.ok(sections.active.some(row => row.id === 'draft'));
+  // Once a page or exact card lists the root, its stored row replaces the runtime-built card instead of duplicating it.
+  for (const card of [{ id: 'root', archived: true, _lineage_ids: ['tip'] }, { id: 'root', archived: true }]) {
+    const loaded = flow.mergeStored([{ id: 'recent' }], [], true, [card]);
+    assert.deepEqual(flow.unlistedRoots(loaded, live), []);
+    assert.deepEqual(flow.overlayLive(loaded, live).map(flow.durableId).sort(), ['draft', 'recent', 'root']);
+  }
+  // A tip newer than the listed lineage (a stale cached page after compression) lends its Working status to that card.
+  const newer = [{ session_key: 'newer-tip', source: 'desktop', status: 'working', stored: true, archived: false, root_id: 'root' }];
+  const stale = flow.overlayLive(flow.mergeStored([{ id: 'tip', _lineage_root_id: 'root', _lineage_ids: ['root', 'tip'] }]), newer);
+  assert.deepEqual(stale.map(flow.durableId), ['root']);
+  assert.deepEqual(flow.buildSections(stale, { sessions: {} }, newer).working.map(row => row.key), ['root']);
+  // Two unlisted tips of one root build a single card carrying both.
+  const twins = [{ session_key: 'tip-a', source: 'desktop', status: 'idle', stored: true, archived: true, root_id: 'root' },
+    { session_key: 'tip-b', source: 'desktop', status: 'waiting', stored: true, archived: true, root_id: 'root' }];
+  const one = flow.overlayLive(flow.mergeStored([]), twins);
+  assert.equal(one.length, 1); assert.ok(flow.aliases(one[0]).includes('tip-b'));
+  assert.deepEqual(flow.buildSections(one, { sessions: {} }, twins).active.map(row => [row.key, row.status]), [['root', 'waiting']]);
+});
+
+test('an open archived session beyond the first archive page shows its full stored card in Archived', async () => {
+  mock.control.rows = [{ id: 'recent', archived: false, title: 'Recent' }];
+  mock.control.extra = [
+    ...Array.from({ length: 100 }, (_, i) => ({ id: `archive-${i}`, archived: true, title: `Archive ${i}` })),
+    // The shelf renders a window of cards, so sort this one first; the fixture's pages still list it after the first 100.
+    { id: 'old-open', archived: true, last_active: 9e9, title: 'Old open archive', provider: 'anthropic', total_tokens: 4321, cwd: '/old', project: { name: 'Old project' } },
+  ];
+  mock.control.live = [{ id: 'runtime-old', session_key: 'old-open', source: 'desktop', status: 'idle', title: 'Old open archive', stored: true, archived: true, root_id: 'old-open' }];
+  await mount(); await tick();
+  assert.deepEqual(mock.control.cardRequests, [['old-open']]);
+  const card = row('old-open');
+  assert.equal(card?.closest('section')?.getAttribute('aria-label'), 'Archived');
+  assert.match(card.textContent, /4K/); assert.equal(card.querySelector('.sf-project-name').textContent, 'Old project');
+  assert.equal(all('[data-session-id="old-open"]').length, 1);
+});
+
 test('relative timestamps and local future snooze validation', () => {
   assert.equal(flow.relative(940, 1000), '1m'); assert.equal(flow.relative(4600, 1000), 'in 1h'); assert.equal(flow.relative(null), '—');
   assert.equal(flow.seconds('2026-01-01T00:00:00Z'), 1767225600);

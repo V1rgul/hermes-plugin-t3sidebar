@@ -198,6 +198,15 @@ export const ctx = {
       if (control.runtimeError) throw new Error('fixture runtime disconnected');
       return { profile: control.runtimeProfile || host.state.profile.get(), sessions: clone(control.live) };
     }
+    if (path.startsWith('/cards?')) {
+      if (control.cardsError) throw new Error('fixture cards unavailable');
+      const ids = new URLSearchParams(path.split('?')[1]).getAll('id');
+      (control.cardRequests ||= []).push(ids);
+      // Exact aliases, archived rows included; internal sources stay hidden as in the native listings.
+      const sessions = [...control.rows, ...(control.extra || [])].filter(row => !['cron', 'tool', 'oneshot', 'kanban'].includes(row.source)
+        && [row.id, row._lineage_root_id, ...(row._lineage_ids || [])].some(id => ids.includes(id)));
+      return { profile: host.state.profile.get(), sessions: clone(sessions) };
+    }
     if (path.startsWith('/sessions?') || path.startsWith('/archives?')) {
       const archives = path.startsWith('/archives?');
       if (!archives && control.listGate) await control.listGate;

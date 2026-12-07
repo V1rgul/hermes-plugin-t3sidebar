@@ -86,6 +86,34 @@ class NativeArchives(unittest.TestCase):
 				self.assertIs(client.get(f"/sessions/{sid}/archive").json()["archived"], False)
 		self.assertEqual(self.db_path.read_bytes(), before_restore_reads)
 
+	def test_exact_cards_cover_archived_lineages_and_active_rows_read_only(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("root", "desktop", model_config={"provider": "old"})
+			db.update_token_counts("root", input_tokens=100, output_tokens=20, absolute=True)
+			db.end_session("root", "compression")
+			db.create_session("tip", "desktop", parent_session_id="root", model_config={"provider": "actual-provider"})
+			db.update_token_counts("tip", input_tokens=200, output_tokens=30, absolute=True)
+			self.assertTrue(db.set_session_archived("root", True, notify=False))
+			# Native id_query is a substring match: "root" also matches this unrelated row.
+			db.create_session("rooted", "desktop")
+			db.create_session("scheduled", "cron")
+			self.assertTrue(db.set_session_archived("scheduled", True, notify=False))
+		before = self.db_path.read_bytes()
+		with patch.object(backend, "open_session_db", side_effect=self.open_db):
+			client = self.client()
+			response = client.get("/cards?id=tip&id=root&id=rooted&id=scheduled&id=missing")
+			self.assertEqual(response.status_code, 200, response.text)
+			payload = response.json()
+			self.assertEqual(set(payload), {"profile", "sessions"})
+			cards = {row.get("_lineage_root_id") or row["id"]: row for row in payload["sessions"]}
+			self.assertEqual(set(cards), {"root", "rooted"})
+			self.assertIs(cards["root"]["archived"], True)
+			self.assertEqual((cards["root"]["provider"], cards["root"]["total_tokens"]), ("actual-provider", 350))
+			self.assertIs(cards["rooted"]["archived"], False)
+			for query in ("", "?id=", "?id=../x", "?id=a&offset=0", "?" + "&".join(f"id=s{i}" for i in range(backend.CARD_IDS_MAX + 1))):
+				self.assertEqual(client.get(f"/cards{query}").status_code, 422, query)
+		self.assertEqual(self.db_path.read_bytes(), before)
+
 	def test_archived_elsewhere_hidden_recovery_cron_internal_filtered_before_paging(self):
 		with closing(native_fixture(self.db_path)) as db:
 			for sid, source in [("older", "cli"), ("hidden", "cli"), ("newer", "cli"), ("job", "cron"), *((f"internal-{source}", source) for source in INTERNAL_LISTING_SOURCES)]:
