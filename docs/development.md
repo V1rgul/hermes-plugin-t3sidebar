@@ -34,7 +34,7 @@ README screenshots are captures of that Webapp: Midnight dark, en-GB locale, 2x.
 
 ## Performance regression benchmarks
 
-Run before merging a feature:
+Run before committing a change that can affect runtime cost (rule in [AGENTS.md](../AGENTS.md)):
 
 ```sh
 npm run perf                      # Chromium: sidebar, Usage and Limits pages
