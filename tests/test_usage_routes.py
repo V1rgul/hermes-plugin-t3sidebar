@@ -1,7 +1,3 @@
-"""Usage page HTTP routes: profile assertion, validation, and sampler start policy.
-
-Every router here injects scratch paths, a fixed clock and a fake sampler starter, so no test reads live state or reaches provider credentials.
-"""
 
 from contextlib import closing
 import importlib.util
@@ -25,7 +21,7 @@ SPEC.loader.exec_module(backend)
 
 PREFIX = "/api/plugins/hermes-t3sidebar"
 NOW = 1_793_224_518.0
-# Minimal Hermes state.db shape the aggregator reads; empty tables avoid any pricing lookup.
+# Empty usage tables avoid reaching the pricing catalog.
 SCHEMA = """
 CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, parent_session_id TEXT, title TEXT, started_at REAL NOT NULL);
 CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT, tool_calls TEXT, reasoning TEXT, reasoning_content TEXT, timestamp REAL NOT NULL, token_count INTEGER, active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0, display_kind TEXT, _compressed_summary INTEGER NOT NULL DEFAULT 0);
@@ -68,7 +64,6 @@ class UsageRouteTests(unittest.TestCase):
 		body = response.json()
 		self.assertEqual(body["profile"], "default")
 		self.assertEqual((body["days"], body["tz"], body["resolution"], body["bucket_minutes"]), (7, "Europe/Paris", "60m", 60))
-		# Six whole days in hourly steps plus today's steps up to the one in progress (stretched by an hour on a fall-back night).
 		self.assertTrue(6 * 24 < len(body["buckets"]) <= 7 * 24, len(body["buckets"]))
 		self.assertIn(body["window_end"] - body["buckets"][-1], (3600, 7200))
 		self.assertEqual((body["by_provider"], body["by_model"]), ([], []))
@@ -129,7 +124,7 @@ class UsageRouteTests(unittest.TestCase):
 		with TestClient(app) as client:
 			self.assertEqual(client.get("/runtime").status_code, 200)
 		self.assertEqual(calls, [])
-		# The module-level router is the one Hermes mounts; it must carry the real starter.
+		# Hermes mounts the module-level router directly.
 		self.assertIs(backend.router.t3sidebar_limits_sampler, original)
 
 	def test_redeem_passes_the_account_and_records_a_fresh_reading_after_a_reset(self):
@@ -178,7 +173,6 @@ class UsageRouteTests(unittest.TestCase):
 		self.assertEqual((claimed, runs), ([("claude-code", "grant_fable_1")], [1]))
 		refused = self.client(anthropic_redeemer=lambda account, grant: claim(account, grant, "not_limited"), limits_sampler=Sampler).post(f"{PREFIX}/usage/limits/redeem", json=body)
 		self.assertEqual((refused.json()["status"], runs), ("not_limited", [1]))
-		# A Codex body never names a grant, and an Anthropic one always does.
 		client = self.client(anthropic_redeemer=lambda account, grant: self.fail("not sent"), limits_redeemer=lambda account: self.fail("not sent"))
 		for bad in ({"provider": "openai-codex", "account": "7ad3ca", "grant": "grant_fable_1"}, {"provider": "anthropic", "account": "claude-code", "grant": "Bad!"}):
 			self.assertEqual(client.post(f"{PREFIX}/usage/limits/redeem", json=bad).status_code, 422, bad)
@@ -221,7 +215,6 @@ class UsageRouteTests(unittest.TestCase):
 			self.assertNotIn("secret", response.text)
 
 	def test_a_real_collection_failure_answers_503_even_while_its_worker_has_not_returned(self):
-		# The real sampler, its worker held right after it wakes its waiters: the route must still read the failure it stored.
 		home = Path(self.temp.name) / "home"
 		home.mkdir()
 
@@ -247,7 +240,6 @@ class UsageRouteTests(unittest.TestCase):
 
 
 	def test_there_is_no_experimental_settings_route(self):
-		# Every Codex account's banked-reset list is always read; the switch and its routes are gone.
 		client = self.client()
 		self.assertEqual(client.get(f"{PREFIX}/settings/experimental").status_code, 404)
 		self.assertEqual(client.put(f"{PREFIX}/settings/experimental/pool_credits", json={"enabled": False}).status_code, 404)

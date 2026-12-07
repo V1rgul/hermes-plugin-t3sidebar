@@ -1,4 +1,3 @@
-"""Bounded contention regressions; synthetic registries and scratch SQLite only."""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -17,7 +16,6 @@ NativeStore = backend.native_store.NativeStore
 
 
 def closed(reader):
-	"""Whether a reader released both its storage-interface handle and its own SQLite connection."""
 	try:
 		reader.store.sessions
 	except RuntimeError:
@@ -35,7 +33,7 @@ def closed(reader):
 
 @contextmanager
 def counted_listings(path, after_listing=None):
-	"""Serve the plugin's store reads from ``path`` and record every native rich listing as ``(request, id_query)``, request being the index of the reader the listing used. Each listing is one full native rich projection (one recursive lineage seed), the unit of work these tests bound. ``after_listing(calls)`` runs after each listing returns. Every reader opened must be closed when the block ends."""
+	"""Each rich listing counts as one recursive lineage seed."""
 	native_list = NativeStore.list_sessions_rich
 	readers, calls = [], []
 	def open_db(profile):
@@ -131,7 +129,6 @@ class NativeAliasPerformance(unittest.TestCase):
 	def test_real_native_projection_of_loaded_aliases_has_one_rich_seed(self):
 		with tempfile.TemporaryDirectory(prefix="flow-alias-performance-") as temp:
 			path = Path(temp) / "state.db"
-			# Seed only synthetic compact session columns, avoiding lifecycle hooks.
 			with closing(native_fixture(path)) as db:
 				with db._conn:
 					for i in range(20):
@@ -148,7 +145,6 @@ class NativeAliasPerformance(unittest.TestCase):
 class OrganizedHistoryPerformance(unittest.TestCase):
 	@staticmethod
 	def exact_backfill_reference(db, limit, organized_ids):
-		"""Pre-optimization exact-ID path (fixtures stay below the lookahead threshold)."""
 		from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
 
 		options = dict(include_archived=False, include_hidden=False, exclude_sources=[*INTERNAL_LISTING_SOURCES, "cron"])
@@ -177,7 +173,6 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 
 	def test_short_and_full_pages_match_exact_backfill_with_native_visibility_and_aliases(self):
 		from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
-		# The SQLite store's own key for a local session's launch-policy receipt (persistence/authority/bindings.py names its format); no public constant carries it.
 		from persistence.sqlite.conversation._store.local import POLICY_PREFIX
 
 		with tempfile.TemporaryDirectory(prefix="flow-short-organized-") as temp:
@@ -233,7 +228,6 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 				before = self.exact_backfill_reference(db, 100, ("restored", "new"))
 			self.assertEqual(before["sessions"][0]["total_tokens"], 17)
 			def mutate_after_first_page(calls):
-				# A separate WAL writer commits after native admission but before organized backfill/segment enrichment; never touch a user store.
 				if calls == [(0, None)]:
 					with closing(sqlite3.connect(path)) as writer, writer:
 						writer.execute("UPDATE sessions SET archived = 1 WHERE id = 'root'")
@@ -246,7 +240,7 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 			with closing(NativeStore(path)) as db:
 				after = self.exact_backfill_reference(db, 100, ("restored", "new"))
 			self.assertEqual({row["id"] for row in after["sessions"]}, {"restored", "new"})
-			# One generation either way: the pre-mutation snapshot where the backend pins one read transaction, else the listing read again once the snapshot reports the write; never the old page with the new rows' counters or a lost organized row.
+			# A pinned snapshot or a retry is valid, but the page and its enrichment must use the same generation.
 			self.assertIn(first, (before, after))
 			first_listings = [query for request, query in calls if request == 0]
 			self.assertEqual(first_listings, [None] if first == before else [None, None])
@@ -258,7 +252,7 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 			path = Path(temp) / "state.db"
 			with closing(native_fixture(path)) as db:
 				db._conn.execute("INSERT INTO sessions(id, source, started_at) VALUES ('recent', 'cli', 1)")
-			# The read-only reader pins no read transaction, so its snapshot proves one generation only while no other connection committed.
+			# The reader checks for intervening commits without pinning a transaction.
 			with closing(NativeStore(path)) as reader:
 				with reader.read_snapshot() as check:
 					reader.list_sessions_rich(limit=10)
@@ -268,7 +262,6 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 					with closing(sqlite3.connect(path)) as writer, writer:
 						writer.execute("UPDATE sessions SET title = 'renamed' WHERE id = 'recent'")
 					self.assertFalse(check())
-			# Undisturbed, the short page's exhaustion stands in for the exact-ID search of an organized id it does not hold.
 			with counted_listings(path) as calls:
 				quiet = backend.native_sessions("exact-profile", 0, 100, ("absent",))
 			self.assertEqual(calls, [(0, None)])
@@ -277,7 +270,6 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 				if calls == [(0, None)]:
 					with closing(sqlite3.connect(path)) as writer, writer:
 						writer.execute("INSERT INTO sessions(id, source, started_at) VALUES ('new', 'cli', 2)")
-			# A commit between the page and the snapshot check voids that exhaustion: the listing is read again and the organized id searched exactly.
 			with counted_listings(path, write_after_first_page) as calls:
 				busy = backend.native_sessions("exact-profile", 0, 100, ("absent",))
 			self.assertEqual(calls, [(0, None), (0, None), (0, "absent")])
@@ -310,7 +302,6 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 				value = backend.native_sessions("exact-profile", 0, 500, tuple(f"archive-{i:04d}" for i in range(500)))
 			self.assertEqual({row["id"] for row in value["sessions"]}, {f"regular-{i:04d}" for i in range(500)})
 			self.assertTrue(value["has_more"])
-			# The page and one bounded lookahead, no per-id search.
 			self.assertEqual(calls, [(0, None), (0, None)])
 			self.assertEqual(path.read_bytes(), before)
 
@@ -323,7 +314,6 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 					for i in range(32):
 						root, tip = f"root-{i}", f"tip-{i}"
 						db._conn.execute("INSERT INTO sessions(id, source, started_at, archived, end_reason) VALUES (?, 'cli', ?, ?, 'compression')", (root, i + 1, i % 2))
-						# Tip flags deliberately disagree: native root archive wins.
 						db._conn.execute("INSERT INTO sessions(id, source, started_at, archived, parent_session_id) VALUES (?, 'cli', ?, ?, ?)", (tip, i + 100, 1 - i % 2, root))
 					db._conn.execute("INSERT INTO sessions(id, source, started_at) VALUES ('recent', 'cli', 1000)")
 					for source in ("cron", "tool", "kanban", "oneshot"):
@@ -348,7 +338,6 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 				return []
 			@contextmanager
 			def read_snapshot(self):
-				# Full pages never stand in for exact-ID searches, so the listing never asks whether its reads saw one generation.
 				yield lambda: test.fail("a full page relied on its exhaustion")
 			def close(self):
 				pass

@@ -1,4 +1,3 @@
-"""Project projection of cards and drafts: degrades without Hermes's version-sensitive helpers, and owns descendants with either separator."""
 
 import ntpath
 from pathlib import Path
@@ -23,7 +22,6 @@ def project(pid, *folders):
 
 class MissingProjectHelpers(unittest.TestCase):
 	def setUp(self):
-		# A core whose projects module lacks the helpers the plugin borrows.
 		stub = ModuleType("hermes_cli.projects_db")
 		for patcher in (patch.dict(sys.modules, {"hermes_cli.projects_db": stub}), patch.object(hermes_cli, "projects_db", stub, create=True)):
 			patcher.start()
@@ -51,7 +49,7 @@ class MissingProjectHelpers(unittest.TestCase):
 
 class WindowsDescendants(unittest.TestCase):
 	def setUp(self):
-		# Hermes on Windows: its normalizer yields backslash paths and os.sep is a backslash.
+		# Hermes's Windows normalizer returns backslash paths.
 		normalize = lambda path: ntpath.abspath(str(path).strip()).rstrip("/\\") or path
 		for patcher in (patch.object(projects_db, "_normalize_path", normalize), patch.object(backend, "os", SimpleNamespace(sep="\\"))):
 			patcher.start()

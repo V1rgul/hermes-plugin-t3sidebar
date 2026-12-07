@@ -19,7 +19,6 @@ afterEach(async () => {
   mock.reset();
 });
 
-// Two Codex accounts at 50% weekly, each holding banked resets, read a minute ago.
 const pool = now => ({ generated_at: now, sampler: null, providers: [{ provider: 'openai-codex', label: 'OpenAI Codex', auth: 'ok', history: [], accounts: ['a', 'b'].map(id => ({
   id, label: id, plan: 'prolite', priority: 0, fetched_at: now - 60, stale: false, error: null, banked_resets: 2,
   windows: [{ key: 'weekly', label: 'Weekly', window_seconds: 604800, remaining_percent: 50, resets_at: now + 86400 }] })) }] });
@@ -31,7 +30,6 @@ async function openLimits() {
 const redeemButton = id => $(`.su-account[data-account="${id}"] .su-redeem-use`);
 const dialogButton = label => [...document.querySelectorAll('[role=dialog] button')].find(node => node.textContent === label);
 const postedAccounts = () => mock.calls.filter(call => call[0] === 'rest' && call[1] === '/usage/limits/redeem').map(call => call[2].body.account);
-// Every redeem response is answered by the test, per account.
 function gatedRedeems() {
   const gates = {};
   mock.control.redeemResult = ({ account }) => new Promise((resolve, reject) => { gates[account] = { resolve, reject }; });
@@ -51,7 +49,6 @@ test('a later unknown outcome for a second account keeps the first account waiti
   const gates = gatedRedeems();
   await click(redeemButton('a')); await click(dialogButton('Use reset'));
   assert.deepEqual(postedAccounts(), ['a']);
-  // The page is left and opened again while account a's request is still in transit.
   await act(async () => root.render(null));
   await openLimits();
   await click(redeemButton('b')); await click(dialogButton('Use reset'));
@@ -63,7 +60,6 @@ test('a later unknown outcome for a second account keeps the first account waiti
   await tick();
   await click(dialogButton('Cancel'));
   assert.deepEqual(['a', 'b'].map(id => redeemButton(id).dataset.state), ['locked', 'locked'], 'both uncertain accounts show as waiting');
-  // A definite refusal from here on would not lock anything, so only the uncertainty guard can hold this request back.
   mock.control.redeemResult = { status: 'not_exhausted' };
   await click(redeemButton('a'));
   if (dialogButton('Use reset')) await click(dialogButton('Use reset'));
@@ -73,7 +69,6 @@ test('a later unknown outcome for a second account keeps the first account waiti
   assert.deepEqual(['a', 'b'].map(id => redeemButton(id).dataset.state), ['usable', 'usable'], 'a newer limits read releases both accounts');
   await click(redeemButton('a')); await click(dialogButton('Use reset'));
   assert.deepEqual(postedAccounts(), ['a', 'b', 'a'], 'a confirmation opened after the read may spend');
-  // The definite refusal keeps the confirmation open with its reason and does not lock the account.
   await click(dialogButton('Use reset'));
   assert.deepEqual(postedAccounts(), ['a', 'b', 'a', 'a'], 'a definite refusal never locks the action');
 });

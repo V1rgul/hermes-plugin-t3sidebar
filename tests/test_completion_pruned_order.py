@@ -1,4 +1,3 @@
-"""An older turn's end that is already running cannot complete once the newer turn's order entry was pruned (evicted or expired)."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -10,7 +9,6 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
-# Only the module object: importing its TestCase class here would run those tests twice under discovery.
 import test_completion_hooks as base
 
 
@@ -32,7 +30,7 @@ class PrunedOrderTests(unittest.TestCase):
 
 	@contextmanager
 	def paused_end(self, turn):
-		# Holds the end inside its native end snapshot, after it has taken its receipt and before it decides on Done.
+		# Hold the end after it takes its receipt but before the Done decision.
 		entered, release = threading.Event(), threading.Event()
 		original = hooks.native_snapshot
 
@@ -75,7 +73,7 @@ class PrunedOrderTests(unittest.TestCase):
 			self.begin(turn="B")
 		clock[0] = 102.0
 		with self.paused_end("A"):
-			# B (started at 101) has expired; A's end marker (written at 102) has not.
+			# The newer order entry expires before the older turn's end receipt.
 			clock[0] = 101.0 + self.observer._ttl + 0.5
 			self.db.create_session("other", "cli")
 			self.begin(session="other", turn="other")

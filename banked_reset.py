@@ -1,7 +1,4 @@
-"""Redeem one banked Codex reset credit, or use one Anthropic limit reset, on one account, on the user's explicit request from the Limits page.
-
-Kept apart from ``usage_limits``: the sampler module must never reference a path that spends credits, and reaches a token refresh only through the one exception its own docstring documents (an expired Claude Code login handed to Hermes's refresh); its policy test enforces the rest. This module reuses the sampler's read-only pool and route helpers through the shared ``usage_limits`` instance passed in by the caller.
-"""
+"""Keep credit spending out of the background sampler; redemption requires explicit user confirmation."""
 
 import json
 import re
@@ -10,24 +7,20 @@ import uuid
 
 
 PROVIDER = "openai-codex"
-# Hermes's CodexResetRedeemResult statuses; anything else is reported as unavailable.
 STATUSES = frozenset({"reset", "nothing_to_reset", "no_credit", "already_redeemed", "not_exhausted", "no_credits_banked", "unavailable"})
-# Outcomes after which the account's allowance and credit list changed upstream.
 REDEEMED = frozenset({"reset", "already_redeemed"})
-# One redemption at a time per process: each call mints its own idempotency key, so two concurrent clicks would spend two credits.
+# Hermes mints a fresh idempotency key per Codex call, so overlapping clicks could spend two credits.
 _LOCK = threading.Lock()
 
 
 ANTHROPIC = "anthropic"
 ANTHROPIC_API = "https://api.anthropic.com"
 ANTHROPIC_PROGRAM = "cedar_ember"
-# Anthropic's claim outcomes, as Claude Code and T3 Code read them; `unknown` is the plugin's own: the claim may have gone through.
 ANTHROPIC_STATUSES = frozenset({"reset", "already_used", "not_limited", "cooldown", "ineligible", "rate_limited", "signed_out", "unavailable", "unknown"})
-# Outcomes after which the account's allowance and reset list changed upstream (`already_used`: an earlier unanswered claim with the same request id went through).
 ANTHROPIC_REDEEMED = frozenset({"reset", "already_used"})
 _UUID_PATTERN = re.compile(r"^[0-9a-fA-F-]{36}$")
 _TIMEOUT_S = 25.0
-# Request ids of claims whose outcome never arrived, per (account, grant): the next attempt on that grant reuses its id, so Anthropic answers `already_used` instead of spending a second reset. Process memory only; a claim that went through also shows on the next read.
+# Reuse an unconfirmed claim's request ID so Anthropic returns `already_used` instead of spending another reset.
 _PENDING_CLAIMS = {}
 
 
@@ -49,10 +42,7 @@ def _count(value):
 
 
 def redeem(account_id, *, limits, symbols=None, lock=_LOCK):
-	"""Redeem one credit through Hermes's own `/usage reset --force`; after a redemption the account's credit list is due again, and the caller's next collection reads its usage.
-
-	The entry's own token and route are passed explicitly, so Hermes never re-resolves the credential to another pool account. ``force`` skips Hermes's "a window is fully used" guard: the page shows what the reset loses before the user confirms, and Codex itself still refuses (``nothing_to_reset``, credit kept) while every allowance has 80% or more left. Codex picks which credit is spent. Only the status code and counts are returned: Hermes's messages can carry exception text.
-	"""
+	"""Pass the pool entry explicitly to prevent Hermes from selecting another account. The confirmation UI replaces Hermes's exhaustion guard; Codex still keeps the credit if every window has at least 80% left. Omit Hermes's messages because they can contain raw exception text."""
 	symbols = symbols if symbols is not None else _native_symbols(limits)
 	if any(symbols.get(name) is None for name in ("read_credential_pool", "PooledCredential", "redeem_codex_reset_credit")):
 		raise RuntimeError("unavailable")
@@ -85,7 +75,6 @@ def redeem(account_id, *, limits, symbols=None, lock=_LOCK):
 
 
 def _anthropic_login(account_id, limits, symbols):
-	"""(token, organization uuid or None) of one Anthropic account: Claude Code's login for its fallback account, else that Hermes pool entry; None when it has no usable token."""
 	if account_id == limits.CLAUDE_CODE_ACCOUNT_ID:
 		login = limits.claude_code_login()
 		if login is None:
@@ -107,7 +96,6 @@ def _anthropic_login(account_id, limits, symbols):
 
 
 def _claude_organization():
-	"""The organization of Claude Code's login, from its own ``.claude.json`` (honouring CLAUDE_CONFIG_DIR like the CLI), or None."""
 	import os
 	from pathlib import Path
 	config = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
@@ -120,7 +108,6 @@ def _claude_organization():
 
 
 def _profile_organization(client, headers):
-	"""The token's organization from Anthropic's OAuth profile, or None."""
 	try:
 		response = client.get(f"{ANTHROPIC_API}/api/oauth/profile", headers=headers)
 		value = response.json().get("organization", {}).get("uuid") if response.status_code == 200 else None
@@ -130,10 +117,6 @@ def _profile_organization(client, headers):
 
 
 def redeem_anthropic(account_id, grant_id, *, limits, symbols=None, client_factory=None, lock=_LOCK, version=None):
-	"""Use one Anthropic limit reset (``grant_id``, as listed by /usage/limits) on one account, as Claude Code's ``/limit-reset`` does: one POST to ``reset_rate_limits`` with the account's own token, named as the installed Claude Code CLI.
-
-	Never refreshes a token: an expired Claude Code login answers ``signed_out``. A claim whose answer never arrived keeps its request id for the next attempt on that grant. Only the outcome and the resets left are returned.
-	"""
 	if not isinstance(grant_id, str) or not limits.GRANT_ID_PATTERN.fullmatch(grant_id):
 		raise LookupError("grant_not_found")
 	symbols = symbols if symbols is not None else limits.native_symbols()
@@ -142,7 +125,7 @@ def redeem_anthropic(account_id, grant_id, *, limits, symbols=None, client_facto
 	if login is None:
 		return {"status": "signed_out", "resets_left": None}
 	if not version:
-		# Anthropic only answers Claude Code for resets; without an installed CLI there is no version to name.
+		# Anthropic requires the installed Claude Code version on reset claims.
 		return {"status": "unavailable", "resets_left": None}
 	if not lock.acquire(blocking=False):
 		raise Busy("redeem_in_progress")
@@ -152,7 +135,7 @@ def redeem_anthropic(account_id, grant_id, *, limits, symbols=None, client_facto
 		import httpx
 		headers = limits.claude_headers(token, version)
 		with (client_factory or (lambda: httpx.Client(timeout=_TIMEOUT_S, follow_redirects=False)))() as client:
-			# The profile read needs no Claude Code CLI identity, so it is named as Hermes's own Anthropic reads are; only the claim names the CLI.
+			# The OAuth profile read does not require the Claude Code identity.
 			organization = organization or _profile_organization(client, limits.hermes_headers(token))
 			if organization is None:
 				return {"status": "signed_out", "resets_left": None}
@@ -170,7 +153,7 @@ def redeem_anthropic(account_id, grant_id, *, limits, symbols=None, client_facto
 			except Exception:
 				body = None
 			result = body.get("result") if isinstance(body, dict) else None
-			# Anthropic's own `unavailable` is an unconfirmed claim too: Claude Code and T3 Code retry it with the same request id.
+			# An Anthropic `unavailable` response does not establish whether the claim went through.
 			if result not in ANTHROPIC_STATUSES or result in ("unavailable", "unknown"):
 				return {"status": "unknown", "resets_left": None}
 			_PENDING_CLAIMS.pop(key, None)

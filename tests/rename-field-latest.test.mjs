@@ -1,4 +1,3 @@
-// Rename fields start from the title or project name current when Rename is chosen, not when the menu opened, and never overwrite what the user types.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
@@ -19,7 +18,6 @@ async function type(node, value) {
 	await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); });
 	await tick();
 }
-// A poll bringing a change made elsewhere to the design session while its menu stays open.
 async function poll(change) {
 	await act(async () => mock.queryClient.setQueryData([...scopeKey(captureScope()), 'sessions'], previous => ({ ...previous, sessions: previous.sessions.map(row => row.id === 'design' ? change(row) : row) })));
 	await tick();

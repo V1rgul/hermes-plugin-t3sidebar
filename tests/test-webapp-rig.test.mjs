@@ -1,4 +1,4 @@
-// tools/test-webapp/t3webapp.sh against a stub container runtime: a copy of the script runs in a scratch Git checkout, with HOME, the data directories and the runtime redirected into one scratch directory, so no real container, demo directory or browser profile can be reached.
+// Isolate the rig's HOME and runtime so tests cannot reach real containers, demo data, or browser profiles.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -12,7 +12,6 @@ const source = fileURLToPath(new URL('../tools/test-webapp/', import.meta.url));
 const root = mkdtempSync(join(tmpdir(), 't3webapp-rig-'));
 after(() => rmSync(root, { recursive: true, force: true }));
 
-// wait_ready polls the Webapp port; this loopback server answers it instead of any real container.
 const server = createServer((request, response) => { response.writeHead(200); response.end('ok'); });
 await new Promise(done => server.listen(0, '127.0.0.1', done));
 server.unref();
@@ -53,7 +52,7 @@ const git = (cwd, ...args) => run('git', ['-c', 'user.name=Rig', '-c', 'user.ema
 const write = (path, text = '') => { mkdirSync(join(path, '..'), { recursive: true }); writeFileSync(path, text); };
 
 let checkouts = 0;
-// A fresh scratch checkout holding a copy of the rig, so the script's own location makes it the repository it serves.
+// The rig derives its checkout from its own path, so make a scratch copy rather than invoking the original.
 async function checkout(files = {}) {
   const repo = join(root, `checkout-${++checkouts}`);
   for (const name of ['t3webapp.sh', 'enable-sidebar.js']) { write(join(repo, 'tools/test-webapp', name)); copyFileSync(join(source, name), join(repo, 'tools/test-webapp', name)); }
@@ -64,7 +63,6 @@ async function checkout(files = {}) {
   return repo;
 }
 
-// Runs the rig with nothing of the caller's environment but PATH; returns its exit code, output and every runtime invocation as an argument list.
 async function rig(repo, args, env = {}) {
   const log = join(root, `runtime-${checkouts}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
   writeFileSync(log, '');
@@ -78,7 +76,6 @@ async function rig(repo, args, env = {}) {
 mkdirSync(join(root, 'tmp'), { recursive: true });
 const shared = join(root, 'home/t3sidebar-demo');
 
-// Every host path the rig hands to the runtime as a volume stays inside the scratch directory.
 function assertScratchVolumes(calls) {
   for (const call of calls) for (let i = 0; i < call.length - 1; i++) if (call[i] === '-v') assert.equal(call[i + 1].startsWith(root + '/'), true, `volume outside scratch: ${call[i + 1]}`);
 }
@@ -93,7 +90,7 @@ test('destroy refuses the shared data directory whatever the container name or s
   write(join(locked, 'data/state.db'), 'locked');
   chmodSync(locked, 0);
   try {
-    // Root could enter the locked directory, so it is only a case for an ordinary user. A symlink followed by `..` resolves, on the file system, to the symlink target's parent, not to the directory holding the symlink.
+    // Root can enter the locked directory; the kernel resolves a symlink followed by .. to the target's parent.
     const other = dir => ({ T3WEBAPP_NAME: 't3demo-other', T3WEBAPP_DIR: dir });
     for (const env of [{ T3WEBAPP_NAME: 't3demo-other' }, other(`${shared}/`), other(join(root, 'home/./t3sidebar-demo')), other(alias), other(`${alias}/../t3sidebar-demo`), ...(process.getuid() === 0 ? [] : [other(locked)]), {}]) {
       const result = await rig(repo, ['destroy'], { STUB_EXISTING: 't3demo-other t3demo', ...env });
@@ -176,7 +173,6 @@ test('sync refuses an archive without a plugin.yaml, even with a name that diffe
   assert.deepEqual(result.calls.filter(call => call[0] === 'exec' || call[0] === 'restart').map(call => call.join(' ')), []);
 });
 
-// A linked worktree of a fresh scratch checkout: its first setup clones the shared container's data.
 async function worktree() {
   const main = await checkout({ '__init__.py': '' });
   const path = join(root, `worktree-${checkouts}`, 'feature');
@@ -194,7 +190,6 @@ test('an interrupted worktree setup unpauses the shared container it paused, and
   assert.equal(completed.code, 0, completed.stderr);
   assert.deepEqual(pauses(completed.calls), ['pause t3demo', 'unpause t3demo']);
   const stopped = await rig(await worktree(), ['setup'], { STUB_RUNNING: '', STUB_INTERRUPT: '1' });
-  // Nothing was paused, so nothing intercepts the signal: the run simply ends with it.
   assert.notEqual(stopped.code, 0);
   assert.deepEqual(pauses(stopped.calls), []);
   for (const result of [interrupted, completed, stopped]) assertScratchVolumes(result.calls);
@@ -205,7 +200,6 @@ test('prune stops only the browser whose profile argument is exactly the gone wo
   const gone = join(root, 'gone/wt.1'), data = join(root, 'gone-data');
   write(join(data, 'data/state.db'), 'x');
   const profiles = { target: `${gone}/.t3webapp/browser-profile`, longer: `${gone}/.t3webapp/browser-profile-other`, pattern: `${join(root, 'gone/wtx1')}/.t3webapp/browser-profile` };
-  // The last one has no such argument: its only one merely contains the target's between two newlines.
   const args = { ...Object.fromEntries(Object.entries(profiles).map(([name, profile]) => [name, `--user-data-dir=${profile}`])), embedded: `not-a-profile\n--user-data-dir=${profiles.target}\nnot-a-profile` };
   const browsers = Object.fromEntries(Object.entries(args).map(([name, arg]) => [name, spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', arg], { stdio: 'ignore' })]));
   const ended = Object.fromEntries(Object.entries(browsers).map(([name, child]) => [name, new Promise(resolve => child.once('exit', (code, signal) => resolve(signal)))]));

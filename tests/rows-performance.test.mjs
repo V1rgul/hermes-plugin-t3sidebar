@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mergeRows, mergeStored, overlayLive, aliases, durableId, visibleSource, isEmptySession } from '../desktop/plugin.js';
 
-// Frozen pre-optimization semantics, including direct-key priority and first alias match.
 function reference(rich, extra = [], live = [], extraRich = false, archives = []) {
 	const rows = new Map();
 	for (const row of [...extra.map(r => ({ ...r, _limited: !extraRich })), ...rich.map(r => ({ ...r, _limited: false })), ...archives.map(r => ({ ...r, _limited: false }))]) {
@@ -29,7 +28,7 @@ test('indexed lineage merge preserves baseline ordering, rich/archive precedence
 		const sets = Array.from({ length: 3 }, () => Array.from({ length: 35 }, () => ({ id: `id${random(18)}`, _lineage_root_id: random(3) ? undefined : `id${random(18)}`, _lineage_ids: Array.from({ length: random(3) }, () => `id${random(18)}`), title: `Version ${random(1000)}`, source: random(10) ? 'desktop' : 'cron', archived: !!random(2) })));
 		const live = Array.from({ length: 4 }, () => ({ session_key: `id${random(25)}`, source: 'desktop' }));
 		assert.deepEqual(mergeRows(sets[0], sets[1], live, true, sets[2]), reference(sets[0], sets[1], live, true, sets[2]));
-		// The split form on the same cases: one stored merge, overlaid with this live array and others drawn from a separate sequence, so the cases above stay the same.
+		// Use a separate seed sequence so extra overlay passes do not change the lineage parity cases.
 		const base = mergeStored(sets[0], sets[1], true, sets[2]), frozen = structuredClone(base);
 		for (const snapshot of [live, ...Array.from({ length: 3 }, () => Array.from({ length: other(6) }, () => ({ session_key: `id${other(25)}`, source: other(8) ? 'desktop' : 'cron' })))]) {
 			assert.deepEqual(overlayLive(base, snapshot), reference(sets[0], sets[1], snapshot, true, sets[2]));
@@ -38,7 +37,6 @@ test('indexed lineage merge preserves baseline ordering, rich/archive precedence
 	}
 });
 
-// mergeRows as it was before the stored merge and the live overlay were split, runtime fill-in included (d270d27).
 const knownWorkspace = row => typeof row.cwd === 'string' || row.project?.is_home === true;
 const knownProvider = value => typeof value === 'string' && value.trim().length > 0 && !/^(auto|unknown|default|none)$/i.test(value.trim());
 function unsplit(rich, extra = [], live = [], extraRich = false, archives = []) {
@@ -97,7 +95,6 @@ test('a stored merge reused under successive live snapshots matches the unsplit 
 			source: random(10) ? 'desktop' : 'cron', archived: !!random(2), message_count: random(3), provider: providers[random(4)], ...(random(4) ? { cwd: `/p${random(3)}` } : {}) })));
 		const base = mergeStored(sets[0], sets[1], true, sets[2]), frozen = structuredClone(base);
 		for (let snapshot = 0; snapshot < 4; snapshot++) {
-			// Repeated keys make ambiguous runtimes; Home projects and providers exercise the fill-in.
 			const live = Array.from({ length: random(7) }, () => ({ id: `rt${random(9)}`, session_key: `id${random(25)}`, source: random(8) ? 'desktop' : 'cron', status: statuses[random(4)],
 				message_count: random(2), provider: providers[random(4)], ...(random(3) ? {} : { cwd: null, project: { is_home: true } }), ...(random(5) ? {} : { cwd: `/p${random(3)}`, project: { id: 'p' } }) }));
 			assert.deepEqual(overlayLive(base, live), unsplit(sets[0], sets[1], live, true, sets[2]));
@@ -108,7 +105,6 @@ test('a stored merge reused under successive live snapshots matches the unsplit 
 });
 
 test('a live-only row keeps its resolved_id, so a runtime keyed on that id lends it its provider, in both forms and without reordering', () => {
-	// No stored history: both rows are live-only. The first resolves to the second's session, whose runtime knows the provider.
 	const live = [{ id: 'first', session_key: 'only', resolved_id: 'borrow' }, { id: 'second', session_key: 'borrow', provider: 'real' }];
 	for (const [form, rows] of [['split', overlayLive(mergeStored([]), live)], ['unsplit', mergeRows([], [], live)]]) {
 		assert.deepEqual(rows.map(row => [row.id, row.resolved_id, row.provider]), [['only', 'borrow', 'real'], ['borrow', undefined, 'real']], form);
@@ -116,7 +112,6 @@ test('a live-only row keeps its resolved_id, so a runtime keyed on that id lends
 });
 
 test('a stored row no runtime matches is the very same object in every overlay of one stored merge', () => {
-	// Overlays run on every runtime poll; a row nothing lends a field to is not copied again.
 	const stored = mergeStored([{ id: 'card', title: 'written', provider: 'fixed', message_count: 1 }, { id: 'other', title: 'busy' }]);
 	const quiet = overlayLive(stored, [{ session_key: 'another' }]), busy = overlayLive(stored, [{ id: 'run', session_key: 'other', status: 'working', provider: 'real' }]);
 	assert.strictEqual(quiet[0], stored.rows[0]);

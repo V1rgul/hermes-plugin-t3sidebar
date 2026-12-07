@@ -1,4 +1,3 @@
-"""A late end yields to a newer turn of the same conversation even when a turn's start could not be written to the ledger."""
 
 from contextlib import closing
 from pathlib import Path
@@ -7,7 +6,6 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
-# Only the module object: importing its TestCase class here would run those tests twice under discovery.
 import test_completion_hooks as base
 
 
@@ -54,7 +52,6 @@ class FailedStartOrderingTests(unittest.TestCase):
 		self.begin(turn="first")
 		with self.unwritable_start():
 			self.begin(turn="second")
-		# The ledger still names the older turn; the newer one is current and gets its Done.
 		self.end(turn="second")
 		self.assertEqual(self.markers()["human"]["done_token"], "second")
 		self.acknowledge("second")
@@ -77,7 +74,6 @@ class FailedStartOrderingTests(unittest.TestCase):
 		for sid in ("human", "other-1", "other-2"):
 			with self.unwritable_start():
 				self.begin(session=sid, turn=f"{sid}:turn")
-		# The oldest receipt was evicted, and the order of its conversation with it.
 		self.assertEqual(sorted(self.observer._latest), ["other-1", "other-2"])
 		self.observer.close()
 		self.assertEqual(self.observer._latest, {})

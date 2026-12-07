@@ -1,4 +1,3 @@
-// Reusable ephemeral static server, used by harness and browser smoke.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';

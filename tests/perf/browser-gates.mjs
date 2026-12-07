@@ -1,6 +1,4 @@
-// Gate decisions of browser-bench.mjs, free of browser, server and file work so that `npm test` can check them without measuring anything.
 
-// An unknown or empty selection would measure nothing and still pass, so it is refused before any work starts.
 export function selectSuites(suites, only) {
   if (only === undefined) return suites;
   const names = only.split(',').map(name => name.trim()).filter(Boolean);
@@ -10,7 +8,6 @@ export function selectSuites(suites, only) {
   return suites.filter(suite => names.includes(suite.name));
 }
 
-// A missing budget file would otherwise gate nothing; only a recording run may start without one. `text` is null when the file does not exist.
 export function parseBudgets(text, { path, recording }) {
   if (text === null) {
     if (recording) return { ops: {}, steady: {} };
@@ -22,14 +19,12 @@ export function parseBudgets(text, { path, recording }) {
   return budgets;
 }
 
-// Every measured operation and every measured suite's resting card count must have a budget, otherwise a new operation would never be gated.
 export function missingBudgets(budgets, operations, suites) {
   const missing = operations.filter(key => !budgets.ops?.[key]).map(key => `${key}: no budget; record it with --update-budgets`);
   for (const suite of suites) if (budgets.steady?.[suite]?.mountedRows === undefined) missing.push(`${suite}: no budget for cards mounted at rest; record it with --update-budgets`);
   return missing;
 }
 
-// A partial recording replaces only the suites it measured, in suite order, and keeps the others' budgets as they were.
 export function mergeBudgets(existing, measured, suites, measuredSuites) {
   const ops = {}, steady = {};
   for (const suite of suites) {

@@ -1,4 +1,3 @@
-// A late marker-acknowledgment failure decides against the action error already queued, not only the one last rendered.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
@@ -24,12 +23,11 @@ afterEach(async () => {
 test('a marker failure does not replace a foreground error queued in the same render batch', async () => {
 	const wokeAt = Math.floor(Date.now() / 1000) - 60;
 	mock.control.metadata.sessions.design = { state: 'active', pinned: false, settled_at: null, wake_at: null, woke_at: wokeAt, updated_at: wokeAt };
-	// The Woke acknowledgment's write is held until fail(); the retry that follows stays pending, so the outcome is observed once.
+	// Hold the retry pending to isolate the first acknowledgment failure.
 	let fail, attempts = 0;
 	const held = new Promise((_, reject) => { fail = reject; });
 	mock.ctx.rest = (path, options) => options?.body?.action !== 'ack_wake' ? rest.call(mock.ctx, path, options) : attempts++ ? new Promise(() => {}) : held;
 	controller = createController(mock.ctx);
-	// Signals the moment the sidebar reads the refused archive's message to queue it as the action error; the message itself is unchanged.
 	let foregroundQueued;
 	const queued = new Promise(resolve => { foregroundQueued = resolve; });
 	const mutate = controller.mutate;
@@ -50,7 +48,6 @@ test('a marker failure does not replace a foreground error queued in the same re
 	await act(async () => {
 		document.querySelector('[data-session-id="readme"] [aria-label="Archive session"]').click();
 		await queued;
-		// Still inside the same batch, before the foreground error is rendered.
 		fail(new Error('fixture acknowledgment failed'));
 		await microtasks();
 	});

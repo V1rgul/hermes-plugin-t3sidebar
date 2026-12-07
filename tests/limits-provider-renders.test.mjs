@@ -20,7 +20,7 @@ afterEach(async () => {
 });
 
 test('unfolding one provider\'s accounts re-renders that provider only', async () => {
-  // Every provider section draws one disclosure chevron per render, so the chevron counts section renders by provider.
+  // One disclosure chevron per provider section makes it a render counter.
   const renders = [];
   mock.icons.ChevronRight = props => { renders.push(null); return original(props); };
   plugin.register(mock.ctx);
@@ -37,7 +37,6 @@ test('unfolding one provider\'s accounts re-renders that provider only', async (
   assert.equal(sections[0].querySelector('.su-disclosure').getAttribute('aria-expanded'), 'true');
   assert.equal(renders.length, 1, 'only the unfolded provider\'s section rendered again');
   assert.deepEqual(pooled(), before, 'the charts are unchanged');
-  // Chart preferences still reach every provider.
   renders.length = 0;
   const step = sections[1].querySelector('.su-axis-range[data-side="future"] .su-axis-step:not([disabled])');
   await act(async () => step.click());

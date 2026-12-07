@@ -1,4 +1,3 @@
-"""Native archives: real scratch native store fixtures, never live history writes."""
 from contextlib import closing
 import json
 from pathlib import Path
@@ -51,10 +50,8 @@ class NativeArchives(unittest.TestCase):
 			self.assertTrue(db.set_session_archived("root", True, notify=False))
 			db.create_session("active", "cli")
 		before = {path: path.read_bytes() for path in (self.db_path, self.home / "projects.db")}
-		# Exact rows are read through Hermes's public get_session; its full row, prompt included, never reaches a response.
 		with patch.object(backend, "open_session_db", side_effect=self.open_db):
 			client = self.client()
-			# Old plugin settlement is not a native archive migration.
 			self.assertEqual(client.post("/sessions/active", json={"action": "settle"}).status_code, 200)
 			self.assertEqual(client.post("/sessions/root", json={"action": "pin"}).status_code, 409)
 			regular = client.get("/sessions").json()["sessions"]
@@ -80,7 +77,6 @@ class NativeArchives(unittest.TestCase):
 				self.assertEqual(client.get(f"/sessions/{sid}/archive").json(), {"profile": self.profile, "id": sid, "archived": True})
 		for path, content in before.items():
 			self.assertEqual(path.read_bytes(), content)
-		# Only fixture setup mutates native state, simulating the frontend's native RPC.
 		with closing(NativeWriter(self.db_path)) as db:
 			self.assertTrue(db.set_session_archived("root", False, notify=False))
 		before_restore_reads = self.db_path.read_bytes()
@@ -111,8 +107,6 @@ class NativeArchives(unittest.TestCase):
 			self.assertTrue(all(row["archived"] is True for row in rows))
 			self.assertEqual(client.get("/sessions").json()["sessions"], [])
 		self.assertEqual(self.db_path.read_bytes(), before)
-		# Archives don't need or create plugin organization metadata.
-		# /sessions above creates its usual store, so exercise a distinct fresh path.
 		with patch.object(backend, "native_archives", return_value={"sessions": [], "offset": 0, "limit": 500, "has_more": False}), patch.object(backend.HermesT3SidebarStore, "state", side_effect=AssertionError("no archive backfill")):
 			self.assertEqual(self.client().get("/archives").status_code, 200)
 
@@ -153,7 +147,6 @@ class NativeArchives(unittest.TestCase):
 			db.set_session_title("exact-longer", "Longer title")
 			db.create_session("untitled", "cli")
 		before = self.db_path.read_bytes()
-		# The full record joins the stored prompt and tool snapshots; none of these reads needs it.
 		with patch.object(backend, "open_session_db", side_effect=self.open_db), \
 			patch.object(NativeStore, "get_session", side_effect=AssertionError("full record read")):
 			self.assertEqual(backend.native_archive(self.profile, "exact"), {"id": "exact", "archived": True})
@@ -173,7 +166,7 @@ class NativeArchives(unittest.TestCase):
 			db.create_session("broken-time", "cli")
 			db.create_session("ordinary", "cli")
 			db.set_session_archived("ordinary", True, notify=False)
-		# SQLite keeps any value in a non-STRICT REAL column; the listing read cannot turn this one into an instant.
+		# SQLite permits text in a non-STRICT REAL column.
 		with closing(sqlite3.connect(self.db_path)) as conn:
 			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id = 'broken-time'")
 			conn.commit()
@@ -187,7 +180,6 @@ class NativeArchives(unittest.TestCase):
 			"absent": (404, {"detail": "session_not_found"})})
 
 	def traced_reads(self, reads, *, after_read=None, narrow_read=None):
-		"""Record each narrow (``list_row``) and full (``get``) read of the native sessions repository; ``after_read`` runs once each read ended, ``narrow_read`` replaces the narrow read's body."""
 		with closing(NativeStore(self.db_path)) as db:
 			repository = type(db.store.sessions)
 
@@ -208,7 +200,7 @@ class NativeArchives(unittest.TestCase):
 	def test_store_contention_during_the_narrow_read_answers_503_without_a_full_read(self):
 		with closing(native_fixture(self.db_path)) as db:
 			db.create_session("known", "cli")
-		# In DELETE journal mode a writer's exclusive lock blocks readers, as at the base.
+		# Use DELETE journaling so an exclusive write lock blocks readers.
 		with closing(sqlite3.connect(self.db_path)) as conn:
 			self.assertEqual(conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
 		writer = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -217,20 +209,19 @@ class NativeArchives(unittest.TestCase):
 
 		def opener(profile):
 			db = self.open_db(profile)
-			# Open the reader's own connection before the writer takes its lock, so the lock meets the read, not the open.
+			# Warm the reader before locking so contention affects the read, not the open.
 			self.assertIsNotNone(db.store.sessions.get("known"))
 			writer.execute("BEGIN EXCLUSIVE")
 			reads.clear()
 			return db
 
 		def release():
-			# The writer gives the lock up without changing anything just after the first read: a second read would find the store free.
+			# Release on the first attempt so an unintended fallback read could succeed.
 			if writer.in_transaction:
 				writer.rollback()
 		self.traced_reads(reads, after_read=release)
 		client = self.client()
 		answers = {}
-		# The reader's lock wait, 5 s in Hermes, shortened so the test does not wait it out.
 		with patch.object(sqlite_holder, "_READ_BUSY_TIMEOUT_S", 0.2), patch.object(backend, "open_session_db", side_effect=opener):
 			for route in ("archive", "stats"):
 				response = client.get(f"/sessions/absent/{route}")
@@ -274,7 +265,7 @@ class NativeArchives(unittest.TestCase):
 	def test_a_storage_error_from_the_narrow_read_answers_503_without_a_full_read(self):
 		with closing(native_fixture(self.db_path)) as db:
 			db.create_session("known", "cli")
-		# A store without the listing's hidden column (Hermes has it at the plugin's floor): the narrow read fails with a storage error, not a conversion error, and the full read would still answer.
+		# Renaming hidden breaks the narrow projection without breaking the full-row read.
 		with closing(sqlite3.connect(self.db_path)) as conn:
 			conn.execute("ALTER TABLE sessions RENAME COLUMN hidden TO old_hidden")
 			conn.commit()

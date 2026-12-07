@@ -18,11 +18,10 @@ afterEach(async () => {
   mock.control.disposers.forEach(dispose => dispose());
   mock.reset();
 });
-// The chart's markup without the hover overlay (crosshair and inline tooltip).
 const staticMarkup = chart => { const copy = chart.cloneNode(true); copy.querySelectorAll('.su-cross, .su-tip-inline').forEach(node => node.remove()); return copy.outerHTML; };
 
 test('inspecting the pooled limits chart draws only the overlay and leaves the chart itself untouched', async () => {
-  // The averaging label's edit button draws a pencil on every render of its chart.
+  // The averaging control draws one pencil per chart render, so it serves as a render counter.
   let pencils = 0;
   mock.icons.Pencil = props => { pencils++; return original(props); };
   plugin.register(mock.ctx);
@@ -39,7 +38,6 @@ test('inspecting the pooled limits chart draws only the overlay and leaves the c
   assert.equal(chart.querySelectorAll('.su-cross').length, 1, 'the keyboard inspects the chart');
   assert.match(chart.querySelector('.su-tip-inline').textContent, / units left/);
   assert.equal(staticMarkup(chart), before, 'everything but the overlay is the same markup while inspecting');
-  // A pointer over the plot inspects the time under it.
   plot.getBoundingClientRect = () => ({ left: 100, top: 0, right: 600, bottom: 200, width: 500, height: 200, x: 100, y: 0 });
   for (const x of [150, 400, 590]) await act(async () => plot.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: x })));
   assert.equal(chart.querySelector('.su-cross').style.left, '98%');

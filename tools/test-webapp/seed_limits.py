@@ -1,10 +1,4 @@
-"""Synthetic Limits history for the test Webapp container (tools/test-webapp), recorded through the plugin's own LimitsStore.
-
-Runs inside that container only. Every account, label, plan and number is invented; nothing is read from a real Hermes. The simulation is a pure function of a fixed start time, so `follow` can recompute the curve each minute and append the newest sample, keeping the page fresh (the plugin marks readings older than 15 minutes as stale).
-
-Usage: python seed_limits.py backfill   (wipe the plugin's limit tables, write 10 days of history up to now)
-       python seed_limits.py follow     (append the current sample every minute, forever)
-"""
+"""All account labels, plans and readings are synthetic; no provider credentials are used."""
 
 import json
 import math
@@ -27,7 +21,6 @@ HISTORY_S = 10 * 86400
 WEEK = 7 * 86400
 FIVE_H = 5 * 3600
 
-# Pool order is fill-first: the lowest priority number is drained before the next account is touched.
 ACCOUNTS = [
 	{"provider": "openai-codex", "id": "demo-codex-business", "label": "acme-business", "priority": 0, "plan": "team", "weekly_units": 20.0,
 	 "labels": ("Session", "Weekly"), "weekly_anchor": (1, 8, 0), "credits": []},
@@ -36,17 +29,15 @@ ACCOUNTS = [
 	{"provider": "anthropic", "id": "demo-claude-max", "label": "claude-max", "priority": 0, "plan": "default_claude_max_20x", "weekly_units": 200.0,
 	 "labels": ("Current session", "Current week"), "weekly_anchor": (4, 18, 0), "credits": None},
 ]
-# Units per active hour at full activity; Codex runs hot enough to empty its pool before the next reset, Claude leaves most of its week unused.
+# The rates exercise both projection outcomes: Codex runs out before reset and Claude leaves quota unused.
 RATE = {"openai-codex": 3.8, "anthropic": 1.1}
 FIVE_H_SHARE = 1 / 6.0
 
 
 def activity(t):
-	"""Share of a working hour spent with an agent: weekday office hours, quiet evenings and nights, light weekends, plus bursts."""
 	local = datetime.fromtimestamp(t, TZ)
 	hour = local.hour + local.minute / 60.0
 	if local.weekday() >= 5:
-		# A hackathon weekend: long afternoons and evenings, a short night.
 		base = 0.7 if 10 <= hour < 24 or hour < 1.5 else 0.0
 	elif 9 <= hour < 12 or 14 <= hour < 19:
 		base = 1.0
@@ -62,7 +53,6 @@ def activity(t):
 
 
 def last_weekly_reset(t, anchor):
-	"""Epoch of the most recent weekly reset at (weekday, hour, minute) Paris time, at or before *t*."""
 	weekday, hour, minute = anchor
 	local = datetime.fromtimestamp(t, TZ)
 	day = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -73,12 +63,10 @@ def last_weekly_reset(t, anchor):
 
 
 def simulate(start, until):
-	"""Yield (t, readings) every STEP seconds from *start* to *until*."""
 	state = {a["id"]: {"week_start": last_weekly_reset(start, a["weekly_anchor"]), "week_used": 0.0, "five_start": None, "five_used": 0.0} for a in ACCOUNTS}
 	t = start
 	while t <= until:
 		for provider in RATE:
-			# Recent days run a little hotter, so the projection crosses empty before the next reset.
 			ramp = 1.0 + 0.35 * max(0.0, 1.0 - (until - t) / (3 * 86400))
 			demand = RATE[provider] * ramp * activity(t) * STEP / 3600.0
 			for account in sorted((a for a in ACCOUNTS if a["provider"] == provider), key=lambda a: a["priority"]):
@@ -121,7 +109,7 @@ def readings_at(t, state):
 		if account["credits"] is not None:
 			entry["snapshot"]["banked_resets"] = len(account["credits"])
 			entry["snapshot"]["banked_applicable"] = 0
-			# Each credit was granted N days ago and lives 30 days, so the oldest expires inside the chart's week ahead.
+			# The oldest credit expires within the chart's seven-day forecast.
 			entry["credits"] = [{"status": "available", "granted_at": t - days * 86400, "expires_at": t + (30 - days) * 86400} for days in account["credits"]]
 		by_provider.setdefault(account["provider"], {"provider": account["provider"], "accounts": []})["accounts"].append(entry)
 	return list(by_provider.values())
@@ -139,7 +127,7 @@ def start_time():
 def backfill():
 	STATE.unlink(missing_ok=True)
 	store = LimitsStore(STORE)
-	# On a fresh container the plugin has not polled yet, so neither the folder nor the tables exist.
+	# Backfill can run before the first plugin poll creates the directory and schema.
 	STORE.parent.mkdir(parents=True, exist_ok=True)
 	with sqlite3.connect(STORE) as connection:
 		LimitsStore.ensure_schema(connection)

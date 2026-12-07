@@ -1,4 +1,3 @@
-"""The profile boundary of the three native entry points, refusal by refusal: synthetic actors, grants and authorities over a scratch home, no native store or registry."""
 import asyncio
 from pathlib import Path
 import sys
@@ -16,11 +15,11 @@ from test_backend import backend
 
 
 class Admitted(Exception):
-	"""Raised by the first step after the guard, so a case that passes the boundary is told apart from every refusal."""
+	"""Signals that the guard admitted the call."""
 
 
 class PassedRoute(BaseException):
-	"""Admitted's signal through the route, whose failure mapping would turn an Exception into its 503."""
+	"""Signals admission without being caught and mapped to HTTP 503."""
 
 
 class ActorGuard(unittest.TestCase):
@@ -52,7 +51,6 @@ class ActorGuard(unittest.TestCase):
 		return SimpleNamespace(state=state, query_params=QueryParams(""))
 
 	def standalone(self, request, actor, authority):
-		# The standalone reader has no authority; it is given the actor its caller resolved.
 		with patch.dict(sys.modules, {"tui_gateway.server": None}):
 			try:
 				backend.standalone_runtime(request, "fixture", actor)
@@ -78,7 +76,6 @@ class ActorGuard(unittest.TestCase):
 		raise Admitted()
 
 	def route(self, request, actor, authority):
-		# The real /runtime endpoint, whose failure mapping answers any other Exception, a malformed native object's included, with its 503.
 		api = backend.create_router(Path(self.temp.name) / "state.sqlite3", profile_reader=lambda: "fixture")
 		endpoint = next(route.endpoint for route in api.routes if route.path == "/runtime")
 		with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(authority, actor)), \
@@ -103,7 +100,6 @@ class ActorGuard(unittest.TestCase):
 		read_only = ("session:read",)
 		control_only = ("session:control",)
 		cases = {
-			# name: (request, actor, authority) -> {site: expected}
 			"valid with authority": ((self.request(), self.actor(), self.authority()), {"runtime": "admitted", "control": "admitted"}),
 			"valid without authority": ((self.request(), self.actor(), None), {"standalone": "admitted", "runtime": "admitted", "control": "admitted"}),
 			"missing actor with authority": ((self.request(), None, self.authority()), {"runtime": (403, "profile_mismatch"), "control": (503, "native_control_unavailable")}),
@@ -116,7 +112,6 @@ class ActorGuard(unittest.TestCase):
 			"foreign native grant": ((self.request(grant=foreign), self.actor(), self.authority()), {"runtime": (403, "profile_mismatch"), "control": (403, "profile_mismatch")}),
 			"foreign native grant, no authority": ((self.request(grant=foreign), self.actor(), None), {"standalone": (403, "profile_mismatch"), "runtime": (403, "profile_mismatch"), "control": (403, "profile_mismatch")}),
 			"matching native grant": ((self.request(grant=home), self.actor(), self.authority()), {"runtime": "admitted", "control": "admitted"}),
-			# A grant that is present but names no home is not one for this home.
 			"empty native grant": ((self.request(principal={}), self.actor(), self.authority()), {"runtime": (403, "profile_mismatch"), "control": (403, "profile_mismatch")}),
 			"empty native grant, no authority": ((self.request(principal={}), self.actor(), None), {"standalone": (403, "profile_mismatch"), "runtime": (403, "profile_mismatch"), "control": (403, "profile_mismatch")}),
 			"read-only actor": ((self.request(), self.actor(capabilities=read_only), self.authority()), {"runtime": "admitted", "control": (403, "permission_denied")}),
@@ -124,14 +119,10 @@ class ActorGuard(unittest.TestCase):
 			"control-only actor, no authority": ((self.request(), self.actor(capabilities=control_only), None), {"standalone": (403, "permission_denied"), "runtime": (403, "permission_denied")}),
 			"foreign authority": ((self.request(), self.actor(), self.authority(profile_id=foreign)), {"runtime": (403, "profile_mismatch"), "control": (403, "profile_mismatch")}),
 			"foreign authority store": ((self.request(), self.actor(), self.authority(store_home=self.foreign)), {"runtime": (403, "profile_mismatch"), "control": (403, "profile_mismatch")}),
-			# Both wrong: the authority store wins at the runtime, the capability at the control guard, as each always checked them.
 			"foreign authority and missing capability": ((self.request(), self.actor(capabilities=()), self.authority(profile_id=foreign)), {"runtime": (403, "profile_mismatch"), "control": (403, "permission_denied")}),
 			"hosted admission": ((self.request(hosted=True), self.actor(), self.authority()), {"runtime": (503, "session_authority_unavailable"), "control": (503, "native_control_unavailable")}),
-			# The runtime refuses only a hosted admission that is exactly True; the control guard any recorded value.
 			"hosted admission recorded as false": ((self.request(hosted=False), self.actor(), self.authority()), {"runtime": "admitted", "control": (503, "native_control_unavailable")}),
-			# Decided, not accidental: the runtime checks the authority before reading the actor, so a foreign authority is refused before a profile id that is not a path is read.
 			"actor profile id not a path, foreign authority": ((self.request(), self.actor(99), self.authority(profile_id=foreign)), {"route": (403, "profile_mismatch")}),
-			# Decided, not accidental: an authority without a profile id fails before the missing actor is noticed, and the route maps that failure to its 503.
 			"authority without a profile id, missing actor": ((self.request(), None, SimpleNamespace(persistence=SimpleNamespace(scope=profile_scope(home=self.home)))), {"route": (503, "native_runtime_unavailable")}),
 			"valid with authority, through the route": ((self.request(), self.actor(), self.authority()), {"route": "admitted"}),
 		}

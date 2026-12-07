@@ -1,4 +1,3 @@
-"""Exact read-only delete snapshots and canonical deletion against scratch native storage."""
 from contextlib import closing
 from pathlib import Path
 import tempfile
@@ -56,11 +55,10 @@ class DeleteSnapshots(unittest.TestCase):
 			epoch = db.store.runtime.begin_epoch(instance_id="scratch-owner")
 			before = self.client.get("/sessions/empty/snapshot").json()
 			def delete():
-				# The scratch rows carry no owner stamp, so no owner rule (host data Hermes builds from its config) is read.
+				# Unstamped native rows do not trigger config-derived ownership lookups.
 				return db.store.runtime.mutate(epoch, principal_id="scratch-human", session_id="empty", request_id="confirmed-delete", expected_revision=before["runtime_revision"], expected_generation=before["runtime_generation"], command=Delete(), media_root=str(self.path / "media"), owner=None)
 			first = delete()
 			replay = delete()
-			# Only the first commit deleted anything: Hermes runs the deletion hooks for ``gone`` alone, so a replay cannot fire them twice.
 			self.assertFalse(first.replayed)
 			self.assertEqual(first.gone.session_ids, ("empty",))
 			self.assertTrue(replay.replayed)

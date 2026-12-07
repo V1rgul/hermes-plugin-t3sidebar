@@ -1,4 +1,3 @@
-// Sidebar presentation: the status strip, the no-match state, skeleton loading, the draft pencil, the shared card tooltip and the footer page toggle.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
@@ -23,7 +22,6 @@ async function input(node, value) {
 	await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); }); await tick();
 }
 async function refresh() { await act(async () => mock.queryClient.invalidateQueries()); await tick(); }
-// The workspace beside the sidebar: a plugin page while `page` names one, as Desktop mounts route pages.
 function Workspace() {
 	const route = mock.useValue(page);
 	return h(React.Fragment, null, h(HermesT3Sidebar, { ctx: mock.ctx, controller }), route ? h(UsagePage, { ctx: mock.ctx, view: route === LIMITS_ROUTE ? 'limits' : 'usage' }) : null);
@@ -58,7 +56,6 @@ test('several problems share one single-line strip; its details keep every compl
 	await click(toggle);
 	assert.equal(toggle.getAttribute('aria-expanded'), 'true'); assert.equal(details.hidden, false);
 	assert.equal(toggle.getAttribute('aria-controls'), details.id);
-	// Retry reads the failed feeds again.
 	const before = mock.calls.length;
 	mock.control.runtimeError = false; mock.control.backendMissing = false;
 	await click(button('Retry')); await tick(); await tick();
@@ -87,7 +84,6 @@ test('a search without loaded matches says so under the search field and offers 
 	assert.match(empty.textContent, /^No matching sessions/);
 	assert.doesNotMatch(document.body.textContent, /All caught up/);
 	assert.equal(empty.querySelector('.sf-no-match-hint').textContent, 'Search covers loaded sessions only.');
-	// The search field's cross already clears the query: the state adds no Clear search or Clear filter action.
 	assert.deepEqual([...empty.querySelectorAll('button')].map(node => node.textContent), ['Browse older sessions']);
 	assert.equal(all('button').filter(node => node.textContent === 'Browse older sessions').length, 1, 'the list foot does not repeat it');
 	await click(empty.querySelector('button')); await tick();
@@ -126,7 +122,6 @@ test('the draft pencil marks every card with a draft, the viewed one included, f
 	assert.equal(row('readme').dataset.hasDraft, 'true');
 	assert.equal(mark('readme').getAttribute('aria-label'), 'Unsent draft');
 	assert.equal(mark('readme').getAttribute('role'), 'img');
-	// Right of the time and the status badge: the last item of the metadata line, where the hover actions cover it, so the card's own tip and description name the draft.
 	assert.equal(mark('readme') === row('readme').querySelector('.sf-card-meta').lastElementChild, true);
 	assert.equal(mark('readme').previousElementSibling.classList.contains('sf-time'), true);
 	const readme = row('readme').querySelector('.sf-open');
@@ -134,7 +129,7 @@ test('the draft pencil marks every card with a draft, the viewed one included, f
 	assert.match(readme.getAttribute('aria-description'), /, Unsent draft$/);
 	assert.doesNotMatch(row('design').querySelector('.sf-open').dataset.sfTip, /Unsent draft/);
 	assert.equal(!!mark('design'), false);
-	// The viewed card follows its composer through its own existing read, which Desktop repeats every two seconds (React Query runs no intervals here, having loaded before the DOM, so the test runs that read itself; the browser smoke covers the interval).
+	// React Query loaded before the DOM and does not schedule intervals here, so trigger the focused read directly.
 	const readComposers = async () => { await act(async () => mock.queryClient.refetchQueries({ queryKey: ['hermes-t3sidebar-drafts'], type: 'active' })); await tick(); };
 	assert.equal(row('design').dataset.current, 'true');
 	mock.control.mountedDrafts.design = 'typing';
@@ -154,7 +149,7 @@ test('sending from the viewed composer drops its pencil and pending change at on
 	await controller.noteDraft(captureScope(), { key: 'design', ids: ['design'], address: 'design', cwd: null });
 	assert.ok(mark('design'));
 	assert.deepEqual(controller.localDrafts(captureScope()).map(draft => draft.session_id), ['design']);
-	// Desktop empties the composer, then raises awaitingResponse; no periodic read runs here.
+	// Desktop empties the composer before setting awaitingResponse.
 	mock.control.mountedDrafts.design = '';
 	await act(async () => mock.host.state.awaitingResponse.set(true)); await tick();
 	assert.equal(!!mark('design'), false);
@@ -176,10 +171,8 @@ test('card details open one shared tooltip on hover instead of a native title', 
 	assert.ok(tip);
 	const lines = [...tip.querySelectorAll('span > span')];
 	assert.deepEqual(lines.map(node => node.textContent), ['Sidebar layout', '/projects/hermes-t3sidebar', 'feature/sidebar', 'idle']);
-	// The title leads in bold and only the folder line is dimmed.
 	assert.deepEqual(lines.map(node => [node.style.fontWeight, node.style.opacity]), [['700', ''], ['', '0.6'], ['', ''], ['', '']]);
 	assert.equal(tip.dataset.side, 'right', 'out of the pane rather than over the neighbouring cards');
-	// Moving to another labelled part while a tip shows switches at once.
 	await over(row('design').querySelector('.sf-archive'));
 	assert.equal($('[role=tooltip]').textContent, 'Archive session');
 	await act(async () => { row('design').dispatchEvent(new window.MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body })); });
@@ -187,7 +180,6 @@ test('card details open one shared tooltip on hover instead of a native title', 
 });
 
 test('a trigger whose menu is open shows no tip, even when the pointer armed it before the click', async t => {
-	// Hovering the card starts its title reveal, which runs on animation frames.
 	const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame };
 	Object.assign(globalThis, { requestAnimationFrame: callback => setTimeout(() => callback(performance.now()), 16), cancelAnimationFrame: clearTimeout });
 	t.after(() => Object.assign(globalThis, { requestAnimationFrame: saved.raf, cancelAnimationFrame: saved.caf }));
@@ -196,12 +188,10 @@ test('a trigger whose menu is open shows no tip, even when the pointer armed it 
 	const snooze = () => row('design').querySelector('[aria-label="Snooze session"]');
 	await over(snooze());
 	await act(async () => snooze().click()); await tick();
-	// Opening the menu remounts the trigger, whose pointerover arms the tip again.
 	await over(snooze());
 	await tick(300);
 	assert.equal(snooze().getAttribute('aria-expanded'), 'true');
 	assert.equal(all('[role=tooltip]').length, 0, 'the tip would cover the menu and take its first Escape');
-	// Once the menu is closed, the same trigger shows its tip again.
 	await act(async () => { document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); }); await tick();
 	await act(async () => { row('design').dispatchEvent(new window.MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body })); });
 	await over(snooze());
@@ -216,9 +206,7 @@ test('re-clicking the shown page\'s footer button returns to the session it cove
 	await show(USAGE_ROUTE);
 	const usage = $(`.sf-footer [data-route="${USAGE_ROUTE}"]`);
 	assert.equal(usage.getAttribute('aria-current'), 'page'); assert.equal(usage.getAttribute('aria-label'), 'Close Usage');
-	// The host may drop its selection while a page is up; the session shown before the page is what comes back.
 	await act(async () => mock.host.state.focusedStoredSessionId.set(null));
-	// Limits from Usage switches pages; re-clicking Limits goes back past Usage to the session.
 	await click($(`.sf-footer [data-route="${LIMITS_ROUTE}"]`));
 	assert.deepEqual(mock.calls.filter(call => call[0] === 'navigate').at(-1), ['navigate', LIMITS_ROUTE]);
 	await show(LIMITS_ROUTE);

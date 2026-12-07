@@ -1,4 +1,3 @@
-// Synthetic SDK fixtures exercise the real React tree; counters measure work, not latency.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';

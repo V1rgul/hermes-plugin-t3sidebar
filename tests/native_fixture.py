@@ -1,4 +1,3 @@
-"""Fresh file-backed native stores without repeating Hermes's empty-schema migrations."""
 
 from contextlib import ExitStack, closing
 from functools import cache
@@ -11,22 +10,18 @@ import tempfile
 def _empty_schema():
 	from persistence_assembly import open_persistence, profile_scope
 
-	# Close the native writer before copying: the image must include any journal/checkpoint work, not a live connection or test data.
 	with tempfile.TemporaryDirectory(prefix="t3-native-schema-") as directory:
 		with open_persistence(profile_scope(home=Path(directory)), eager=True):
 			pass
 		path = Path(directory) / "state.db"
-		# The store runs in WAL mode: fold the log into the main file so its bytes alone are the whole empty store.
+		# Checkpoint the WAL so the main file is a complete image.
 		with closing(sqlite3.connect(path)) as connection:
 			connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 		return path.read_bytes()
 
 
 class NativeWriter:
-	"""A test-only writable handle on one profile's store, through Hermes's storage interface.
-
-	The legacy ``SessionDB`` names the tests use map to the store's repositories, as Hermes's ``hermes_state`` stand-in maps the ones it carries. ``_conn`` is a separate writable SQLite connection to the same file in autocommit mode, as the retired ``SessionDB._conn`` was, for the raw rows a test plants that no repository verb writes.
-	"""
+	"""The raw connection lets fixtures plant rows Hermes's repositories cannot write."""
 
 	def __init__(self, path):
 		from persistence_assembly import open_persistence, profile_scope
@@ -80,7 +75,7 @@ class NativeWriter:
 		return self.store.sessions.update_cwd(session_id, cwd, git_branch, git_repo_root, replace_git_meta=replace_git_meta)
 
 	def delete_session(self, session_id):
-		"""Native deletion, which retires every removed id; the plugin hooks and file cleanup Hermes runs afterwards are not part of the store."""
+		"""Hermes runs deletion hooks and file cleanup outside the store."""
 		from gateway.session_ingress_media import native_inputs_root
 
 		return bool(self.store.sessions.delete(session_id, media_root=str(native_inputs_root())))
@@ -91,7 +86,7 @@ class NativeWriter:
 		return self.store.messages.append(session_id, NewMessage.from_live({"role": role, "content": content, **fields}))
 
 	def update_token_counts(self, session_id, *, input_tokens=0, output_tokens=0, cache_read_tokens=0, cache_write_tokens=0, reasoning_tokens=0, model=None, billing_provider=None, absolute=False):
-		"""Account usage as Hermes core does, with one queued delta applied before returning. ``absolute`` sets the counters, as the retired gateway path did: the store accounts deltas only, so the delta is the difference from the stored counters, which must not decrease."""
+		"""The store accepts deltas only; absolute counters must not decrease."""
 		from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
 
 		counts = {"input_tokens": input_tokens, "output_tokens": output_tokens, "cache_read_tokens": cache_read_tokens, "cache_write_tokens": cache_write_tokens, "reasoning_tokens": reasoning_tokens}
@@ -119,14 +114,12 @@ class NativeWriter:
 
 
 def native_fixture(path):
-	"""Open an independent native writer on a new ``state.db`` path, with normal SQLite durability and locking."""
 	path = Path(path)
-	# The storage interface opens a profile folder's state.db; any other name would silently open a different file.
+	# Hermes opens state.db by profile directory, ignoring the supplied basename.
 	if path.name != "state.db":
 		raise ValueError(f"a native store is a profile folder's state.db, not {path.name}")
 	path.parent.mkdir(parents=True, exist_ok=True)
 	schema = _empty_schema()
-	# Reusing a path is a fixture bug, not permission to erase an existing store.
 	with path.open("xb") as destination:
 		destination.write(schema)
 	return NativeWriter(path)

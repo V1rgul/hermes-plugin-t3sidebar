@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Backend performance regression gate on scratch SQLite fixtures only.
-
-Run (same interpreter resolution as `npm run test:backend`):
-	python -W error::ResourceWarning tests/perf/backend_bench.py [--samples 15] [--baseline <git-ref>] [--update-budgets] [--allow-output-change]
-
-Statement counts are the primary, machine-independent gate; wall-clock budgets in backend-budgets.json are deliberately generous so only catastrophic regressions trip on a noisy machine. `--baseline` compares interleaved against another revision on identical fixtures, which is the precise check for a single change. Nothing here reads or writes live Hermes profile storage: every database is created under $TMPDIR and the native listing adapter is patched to open only that scratch file read-only.
-"""
+"""Backend performance regression gate on scratch SQLite fixtures only."""
 
 import os
 import sys
@@ -14,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 AGENT_ROOT = Path(os.environ.get("HERMES_AGENT_ROOT", Path.home() / ".hermes" / "hermes-agent"))
 
-# hermes_bootstrap must be the first Hermes import: it may os.execv into the managed interpreter, and plugin modules importing fastapi before it fail with "No module named 'fastapi'". The PATH python used by `npm run test:backend` already finds it; a bare interpreter needs the agent checkout on sys.path.
+# Bootstrap can re-exec into Hermes's managed interpreter before plugin imports.
 try:
 	import hermes_bootstrap  # noqa: F401
 except ModuleNotFoundError:
@@ -44,26 +38,23 @@ for _path in (str(AGENT_ROOT), str(ROOT / "tests")):
 SCRATCH = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
 OUT_DIR = SCRATCH / "t3sidebar-perf"
 BUDGETS_PATH = Path(__file__).resolve().with_name("backend-budgets.json")
-# Fixed clock: buckets, windows, snooze deadlines and therefore statement counts must not drift with the wall clock.
 NOW = 1_800_000_000.0
 DAY = 86400.0
 PROFILE = "t3sidebar-bench"
-# Timing budgets are this many times the measured median, never below the floor, so a tiny read cannot trip on scheduler noise.
+# The timing floor absorbs scheduler noise on very short reads.
 BUDGET_FACTOR = 4.0
 BUDGET_FLOOR_MS = 5.0
 
 
 def bench_price(provider, model, usage):
-	# Deterministic linear prices keep usage-history timings independent of Hermes's pricing catalog, which can load data lazily and differ between installs. One module-level function so the history cache key stays stable across calls.
+	# Hermes's pricing data can load lazily and vary by install; a stable pricing function also keeps the cache key stable.
 	return (usage["input_tokens"] * 3e-6 + usage["output_tokens"] * 15e-6
 		+ usage["cache_read_tokens"] * 3e-7 + usage["cache_write_tokens"] * 3.75e-6)
 
 
-# ─── Fixtures ───
 
 
 class Fixtures:
-	"""One scratch tree shared by every implementation so baseline and candidate read byte-identical data."""
 
 	def __init__(self, root: Path):
 		self.root = root
@@ -84,7 +75,6 @@ class Fixtures:
 		return time.perf_counter() - started
 
 	def _native(self):
-		"""500 regular + 500 archived conversations, 50 compression chains on each side, 1000 delegated children, messages and usage rows: the shape that made organized backfill and usage history expensive."""
 		from native_fixture import native_fixture
 
 		rng = random.Random(20261104)
@@ -92,7 +82,7 @@ class Fixtures:
 		models = [("openai-codex", "gpt-5.5"), ("anthropic", "claude-opus-4-6"), ("openai-codex", "gpt-5.4-mini")]
 
 		def started_at(index, total):
-			# Quadratic recency skew: roughly a fifth of conversations fall in the last day, so the 1-day Usage window is not empty and 30 days covers nearly everything.
+			# Skew recency so the 1-day window has enough work and 30 days covers nearly everything.
 			return NOW - 30 * DAY * (index / total) ** 2 - 60.0
 
 		def conversation(sid, start, source, archived=0, parent=None, end_reason=None, config=None, turns=None):
@@ -120,7 +110,6 @@ class Fixtures:
 			usage.append((sid, model, provider, "", calls, in_tokens // 4, out_tokens, in_tokens * 3 // 4, in_tokens // 20, out_tokens // 5, first, last))
 			if rng.random() < .3:
 				usage.append((sid, "gpt-5.4-mini", "openai-codex", "title_generation", 1, 800, 20, 0, 0, 0, first + 5, first + 5))
-			# message_count is filled from the inserted rows afterwards, as the native writer keeps it.
 			sessions.append((sid, source, start, archived, parent, end_reason, json.dumps(config) if config else None,
 				f"/work/project-{rng.randrange(25)}", in_tokens // 4, out_tokens, 0, model, provider, f"Session {sid}", last))
 
@@ -129,7 +118,6 @@ class Fixtures:
 			conversation(sid, started_at(2 * index, total), "cli" if index % 3 else "desktop")
 		for index, sid in enumerate(self.archived):
 			conversation(sid, started_at(2 * index + 1, total), "cli", archived=1)
-		# Compression chains: a root that ended in compression plus a tip continuing it. Archived chains are archived through the native lineage writer below, the way Desktop archives them.
 		for side, ids in (("regular", self.regular), ("archive", self.archived)):
 			for i in range(50):
 				root, tip = f"{side}-root-{i:03d}", f"{side}-tip-{i:03d}"
@@ -138,7 +126,6 @@ class Fixtures:
 				conversation(tip, start + 1800, "cli", parent=root, turns=4)
 				if side == "archive":
 					chains.append(tip)
-		# Delegated subagent rows hang below conversations; listings hide them by the _delegate_from marker and card usage sums them recursively.
 		parents = self.regular + self.archived
 		for i in range(1000):
 			parent = parents[(i * 7) % len(parents)]
@@ -147,10 +134,10 @@ class Fixtures:
 		self.chain_tips = chains
 		self.counts = {"sessions": len(sessions), "messages": len(messages), "usage_rows": len(usage)}
 
-		# Seed compact columns directly, avoiding lifecycle hooks and plugin notifications; only the archive flip uses the native writer, with notify=False so the real profile's plugins are never loaded.
+		# Bulk inserts bypass native hooks; suppress notifications on the native archive write so it cannot load real profile plugins.
 		with closing(native_fixture(self.native)) as db:
 			conn = db._conn
-			# The fixture's raw connection is in autocommit mode, where `with conn:` opens no transaction and every inserted row would pay its own fsync; one explicit transaction keeps the build to seconds.
+			# The raw connection is in autocommit, so a context manager alone would pay an fsync per insert.
 			conn.execute("BEGIN IMMEDIATE")
 			try:
 				conn.executemany("""INSERT INTO sessions(id, source, started_at, archived, parent_session_id, end_reason, model_config, cwd,
@@ -166,14 +153,12 @@ class Fixtures:
 				raise
 			for tip in chains:
 				assert db.set_session_archived(tip, True, notify=False)
-		# Fold the WAL into the main file once every native connection is closed, so the read-only digest check below covers all fixture data.
+		# Checkpoint after closing native handles so the file digest covers the entire fixture.
 		with closing(sqlite3.connect(self.native)) as connection:
 			connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 	def _metadata(self, plugin_api):
-		"""~1000 organized sessions (active, pinned, settled, future snoozes) plus completion markers and runs; nothing is due, so state() stays on the read-only fast path."""
 		store = plugin_api.HermesT3SidebarStore(self.metadata, lambda: NOW)
-		# One real mutation creates the current schema through production code; bulk rows follow in one transaction.
 		store.mutate(self.regular[0], plugin_api.SessionAction(action="pin"))
 		ids = self.regular[1:] + self.archived
 		rows = []
@@ -196,9 +181,7 @@ class Fixtures:
 		self.metadata_ids = (self.regular[0], *ids)
 
 	def _limits(self, limits):
-		"""Five Codex accounts and Claude Code, ten days of 15-minute samples (~13k rows) with realistic step changes, error streaks and banked credits."""
 		store = limits.LimitsStore(self.limits, clock=lambda: NOW)
-		# A real record() creates the schema and WAL mode through production code.
 		store.record([], checked_at=NOW - 10 * DAY)
 		accounts: list[tuple[str, str, str, int, str, list[tuple[str, str, int, str, str | None]]]] = [("openai-codex", f"codex-{i}", f"codex-{i}", i, "pro" if i else "team",
 			[("five_hour", "Session", 18000, "account", None), ("weekly", "Weekly", 604800, "account", None)]) for i in range(5)]
@@ -210,7 +193,7 @@ class Fixtures:
 		for provider, account_id, label, priority, plan, windows in accounts:
 			for tick in range(ticks):
 				t = NOW - (ticks - tick) * 900 + 30
-				# Readings change every few ticks, the way the provider's percentages move, so history compaction keeps a realistic fraction of samples.
+				# Model provider stair-step readings so compaction retains a realistic fraction of samples.
 				if account_id == "codex-4" and 300 <= tick < 320:
 					if tick == 300:
 						rows.append((t, provider, account_id, label, priority, None, None, None, None, None, None, None, None, None, "refresh_failed"))
@@ -242,11 +225,10 @@ def digest(path):
 	return sha.hexdigest()
 
 
-# ─── Implementations under test ───
 
 
 class Impl:
-	"""The plugin's backend modules loaded from one source tree under a unique module name, exactly as Hermes loads dashboard/plugin_api.py via importlib."""
+	"""Use distinct importlib module names to mirror Hermes's loader without sharing baseline and candidate state."""
 
 	def __init__(self, label, root: Path):
 		self.label = label
@@ -258,13 +240,11 @@ class Impl:
 		sys.modules[name] = module
 		spec.loader.exec_module(module)
 		self.api = module
-		# Older revisions may predate a module; their scenarios are reported as skipped rather than failing the comparison.
 		self.history = getattr(module, "usage_history", None)
 		self.limits = getattr(module, "usage_limits", None)
 
 
 def scenarios(fx: Fixtures):
-	"""(name, description, needs(impl) -> bool, prepare(impl) -> callable, reset(impl) | None). Reset runs untimed before every sample."""
 
 	def metadata(impl):
 		store = impl.api.HermesT3SidebarStore(fx.metadata, lambda: NOW)
@@ -287,7 +267,7 @@ def scenarios(fx: Fixtures):
 		impl.history.clear_cache()
 
 	def history_layouts_only(impl):
-		# A poll after new activity misses the payload cache (the change marker moved) but keeps per-session layouts; drop only the payload cache to measure that path.
+		# A poll after new activity misses the payload cache but can reuse the per-session layouts.
 		with impl.history._cache_lock:
 			impl.history._cache.clear()
 
@@ -318,12 +298,11 @@ def scenarios(fx: Fixtures):
 	return result
 
 
-# ─── Measurement ───
 
 
 @contextmanager
 def traced_statements():
-	"""Count every SQL statement on every connection opened meanwhile, the way test_backend_performance.py does; trace callbacks see BEGIN/COMMIT and internal schema reads too, so counts are exact and deterministic."""
+	"""SQLite trace callbacks also see transaction control and internal schema reads."""
 	statements = []
 	connect = sqlite3.connect
 
@@ -346,7 +325,6 @@ def timed(fn, reset, impl):
 
 
 def percentile(values, fraction):
-	# Nearest-rank, matching the earlier docs/performance.md reports.
 	ordered = sorted(values)
 	return ordered[max(0, math.ceil(fraction * len(ordered)) - 1)]
 
@@ -357,14 +335,12 @@ def summarize(samples):
 
 
 def comparable(value):
-	# generated_at echoes the request clock and differs by construction.
 	if isinstance(value, dict):
 		value = {k: v for k, v in value.items() if k != "generated_at"}
 	return json.dumps(value, sort_keys=True, default=str)
 
 
 def select_scenarios(names, only):
-	"""Names selected by the --only substrings. A token that matches nothing would silently measure less and still pass, so it is an error, as is a blank one, which would match everything."""
 	if any(not token.strip() for token in only):
 		raise ValueError("--only needs a non-blank scenario substring")
 	unknown = [token for token in only if not any(token in name for name in names)]
@@ -374,7 +350,6 @@ def select_scenarios(names, only):
 
 
 def output_difference(baseline, candidate):
-	"""Path and values of the first difference between two comparable() outputs, so a failing parity gate says where the output changed."""
 	def walk(a, b, path):
 		if type(a) is not type(b):
 			return f"{path}: {type(a).__name__} in baseline, {type(b).__name__} in candidate"
@@ -419,14 +394,13 @@ def run_scenarios(fx, impls, warmup, samples, only):
 				calls[impl.label] = prepare(impl)
 				timed(calls[impl.label], reset, impl)
 			except Exception as exc:
-				# An old baseline can be incompatible with the installed Hermes; report it instead of aborting the comparison. The candidate must always work.
 				if impl.label == "candidate":
 					raise
 				active.remove(impl)
 				entry["impls"][impl.label] = {"skipped": f"{type(exc).__name__}: {exc}"[:300]}
 		times = {impl.label: [] for impl in active}
 		for index in range(warmup + samples):
-			# Alternate order each round so cache warmth and CPU frequency drift do not systematically favour one side.
+			# Alternate order to balance cache warmth and CPU frequency drift.
 			order = active if index % 2 == 0 else list(reversed(active))
 			for impl in order:
 				elapsed, _ = timed(calls[impl.label], reset, impl)
@@ -434,7 +408,7 @@ def run_scenarios(fx, impls, warmup, samples, only):
 					times[impl.label].append(elapsed)
 		outputs = {}
 		for impl in active:
-			# One extra traced call: tracing overhead stays out of the timed samples.
+			# Keep tracing overhead out of the timings.
 			if reset is not None:
 				reset(impl)
 			with traced_statements() as statements:
@@ -459,7 +433,6 @@ def statement_kinds(statements):
 	return dict(sorted(kinds.items()))
 
 
-# ─── Gates ───
 
 
 def load_budgets(path):
@@ -469,7 +442,7 @@ def load_budgets(path):
 
 
 def nice_ceiling(value):
-	# Round budgets up to readable numbers so regenerated files do not churn on every run.
+	# Round budgets to avoid churn from timing noise.
 	if value <= 20:
 		return float(math.ceil(value))
 	if value <= 200:
@@ -483,7 +456,6 @@ def apply_gates(results, budgets, candidate, baseline, ratio, min_delta_ms, timi
 		failures.append("no scenario was measured")
 	for name, entry in results.items():
 		measured = entry["impls"].get(candidate)
-		# Only an old baseline may lack a module or seam; a candidate that skips a selected scenario has not been measured.
 		if not measured or "skipped" in measured:
 			failures.append(f"{name}: the candidate did not run it ({measured['skipped'] if measured else 'not measured'})")
 			entry["status"] = ["SKIPPED"]
@@ -508,7 +480,6 @@ def apply_gates(results, budgets, candidate, baseline, ratio, min_delta_ms, timi
 			if timing_gate and measured["median_ms"] > base["median_ms"] * ratio and measured["median_ms"] > base["median_ms"] + min_delta_ms:
 				failures.append(f"{name}: median {measured['median_ms']:.2f} ms vs baseline {base['median_ms']:.2f} ms (> x{ratio} and > +{min_delta_ms} ms)")
 				status.append("AB-TIME")
-		# A faster implementation that drops rows or fields must not pass; an intended contract change says so explicitly.
 		if entry.get("same_output") is False and not allow_output_change:
 			failures.append(f"{name}: output differs from the baseline at {entry.get('output_difference')} (pass --allow-output-change if the change is intended)")
 			status.append("OUTPUT")
@@ -517,7 +488,6 @@ def apply_gates(results, budgets, candidate, baseline, ratio, min_delta_ms, timi
 
 
 def baseline_skips(results, baseline):
-	"""Scenarios the baseline revision could not run, reported so that a missing comparison is never silent."""
 	if not baseline:
 		return []
 	return [f"{name}: baseline skipped ({entry['impls'][baseline]['skipped']})" for name, entry in results.items()
@@ -578,11 +548,10 @@ def write_budgets(path, results, candidate, existing, samples):
 	path.write_text(json.dumps(document, indent="\t") + "\n", encoding="utf-8")
 
 
-# ─── Baseline checkout ───
 
 
 def default_baseline():
-	# Same rule as tests/perf/browser-bench.mjs, so `npm run perf:all` compares both sides against one revision.
+	# Match the browser benchmark's baseline so perf:all compares the same revisions.
 	def git(*argv):
 		return subprocess.run(["git", "-C", str(ROOT), *argv], check=True, capture_output=True, text=True).stdout.strip()
 	try:
@@ -603,7 +572,6 @@ def git_describe(root, ref):
 
 
 def extract_ref(ref, destination: Path):
-	"""Only tracked Python sources of <ref>; the candidate keeps running from the working tree."""
 	destination.mkdir(parents=True)
 	archive = subprocess.Popen(["git", "-C", str(ROOT), "archive", "--format=tar", ref, "--", ":(glob)**/*.py"], stdout=subprocess.PIPE)
 	assert archive.stdout is not None
@@ -617,7 +585,6 @@ def extract_ref(ref, destination: Path):
 		raise SystemExit(f"{ref} has no dashboard/plugin_api.py")
 
 
-# ─── Entry point ───
 
 
 def main(argv=None):
@@ -642,7 +609,6 @@ def main(argv=None):
 	with ExitStack() as stack:
 		scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="bench-", dir=OUT_DIR)))
 		fx = Fixtures(scratch / "fixtures")
-		# Any home lookup during the run resolves to scratch, never the live profile.
 		os.environ["HERMES_HOME"] = str(fx.home)
 		impls = [Impl("candidate", ROOT)]
 		baseline_label = None
@@ -651,7 +617,7 @@ def main(argv=None):
 			extract_ref(args.baseline, baseline_root)
 			baseline_label = "baseline"
 			impls.insert(0, Impl(baseline_label, baseline_root))
-		# The candidate's own read-only reader over the storage interface. A baseline written for the retired SessionDB cannot read this Hermes's store and is reported as skipped.
+		# A SessionDB-era baseline may not be able to read a storage-interface fixture.
 		NativeStore = impls[-1].api.native_store.NativeStore
 
 		sys.stderr.write("building fixtures...\n")
@@ -659,13 +625,13 @@ def main(argv=None):
 		sys.stderr.write(f"  {fx.counts} + {fx.limit_rows} limit rows in {build_s:.1f} s\n")
 
 		def open_db(profile, *, read_only=True):
-			# The plugin only ever asks for read-only listings (older baselines say so with read_only=True; the current reader takes no flag); refuse anything else so a regression cannot write to the fixture or reach a real profile.
+			# Some baselines pass read_only explicitly; reject writable opens under either contract.
 			if profile != PROFILE or read_only is not True:
 				raise AssertionError(f"unexpected native open: {profile!r} read_only={read_only!r}")
 			return NativeStore(fx.native)
 
 		stack.enter_context(patch("hermes_cli.web_server_sessions._open_session_db_for_profile", open_db))
-		# Current builds open the store through their own reader helper; older baselines through Hermes's.
+		# Patch both seams because baselines can open via Hermes rather than the plugin helper.
 		for impl in impls:
 			if hasattr(impl.api, "open_session_db"):
 				stack.enter_context(patch.object(impl.api, "open_session_db", open_db))

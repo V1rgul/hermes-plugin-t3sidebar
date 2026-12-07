@@ -1,4 +1,3 @@
-"""Fail-open compatibility catches keep working and leave a diagnostic naming the failure's class, never its message."""
 
 from pathlib import Path
 import tempfile
@@ -11,7 +10,6 @@ from fastapi.testclient import TestClient
 from persistence import AuthorityRefusal
 
 from test_backend import backend
-# Only the module objects: importing their TestCase classes here would run those tests twice under discovery.
 import test_completion_hooks as hook_fixture
 import test_runtime_subagents as subagent_fixture
 

@@ -1,4 +1,3 @@
-// Actual Python HTTP companion + actual frontend controller; SDK routing is a test adapter.
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
@@ -8,15 +7,14 @@ import { startFixture } from './child-fixture.mjs';
 
 test('frontend controller interoperates with real FastAPI and persistent SQLite metadata', { timeout: 15000 }, async () => {
 	const fixture = startFixture(process.env.PYTHON || 'python', [new URL('./backend_fixture.py', import.meta.url).pathname], { readyMs: 12000 });
-	// The test's own timeout abandons this function without running its finally; the watchdog still stops the fixture so the runner can exit.
+	// Node's test timeout can leave the child alive without running finally, so use a separate watchdog.
 	const timeout = setTimeout(() => fixture.stop(), 14000);
 	try {
 		const line = await fixture.ready;
 		const base = `http://127.0.0.1:${Number(line)}/api/plugins/${plugin.id}`;
 		const rest = async (path, options = {}) => {
 			const url = new URL(base + path);
-			// Desktop's profileScoped -> pathWithProfileScope injects this even
-			// when the plugin itself supplies only /runtime or /sessions.
+			// Desktop's profileScoped adds the profile query parameter even when a plugin supplies only a bare path.
 			url.searchParams.set('profile', 'default');
 			const response = await fetch(url, { method: options.method || 'GET', headers: { 'content-type': 'application/json' }, ...(options.body ? { body: JSON.stringify(options.body) } : {}) });
 			const body = await response.json();
@@ -37,7 +35,6 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 			removeQueries: options => pageCache.removeQueries(options), invalidateQueries: async () => {}
 		};
 		const route = { connectionId: 'fixture', profile: 'default', targetProfile: 'default' };
-		// No RPC: archiving goes through the companion's native HTTP edit, which the fixture applies to its scratch history.
 		const env = { capture: () => scope, routes: async () => [route], host: {} };
 		const controller = createController({ rest }, client, env);
 		const offline = await controller.metadata(scope);
@@ -144,7 +141,6 @@ test('two clients sync one draft through the real HTTP companion: it appears, th
 		assert.ok(ready, `HTTP fixture did not start: ${fixture.stderr()}`);
 		const scope = { connectionId: 'fixture', profile: 'default', epoch: 1 };
 		const route = { connectionId: 'fixture', profile: 'default', targetProfile: 'default' };
-		// One Desktop per client: its own plugin storage, query cache, composers (only a mounted one, present in `composers`, accepts text) and focused stored session.
 		const desktop = initialFocus => {
 			const storage = new Map(), composers = {}, cache = new QueryClient();
 			let focused = initialFocus;
@@ -165,10 +161,8 @@ test('two clients sync one draft through the real HTTP companion: it appears, th
 		const elsewhere = { key: 'recent-2', ids: ['recent-2'], address: 'recent-2', cwd: '/recent' };
 		const listed = view => view.map(draft => draft.session_id);
 
-		// Typed in A, focused on the session.
 		a.composers['recent-1'] = 'typed in A';
 		assert.deepEqual(listed(await a.controller.syncDrafts(scope, () => target)), ['recent-1']);
-		// B, focused elsewhere, learns that the session has a draft; entering it puts the text into its empty composer.
 		b.composers['recent-2'] = '';
 		const seen = await b.controller.syncDrafts(scope, () => elsewhere);
 		assert.deepEqual(listed(seen), ['recent-1']);
@@ -178,7 +172,6 @@ test('two clients sync one draft through the real HTTP companion: it appears, th
 		await b.controller.enterDraft(scope, target);
 		assert.equal(b.composers['recent-1'], 'typed in A');
 
-		// Both edit before either syncs; B's edit is the newer one and wins even though A sends last.
 		a.composers['recent-1'] = 'older edit in A';
 		await a.controller.noteDraft(scope, target);
 		await delay(100);
@@ -190,7 +183,6 @@ test('two clients sync one draft through the real HTTP companion: it appears, th
 		await b.controller.syncDrafts(scope, () => target);
 		assert.equal(b.composers['recent-1'], 'newer edit in B');
 
-		// Cleared in B: the deletion reaches A, whose composer still held the synced text.
 		b.composers['recent-1'] = '';
 		assert.deepEqual(listed(await b.controller.syncDrafts(scope, () => target)), []);
 		assert.deepEqual(listed(await a.controller.syncDrafts(scope, () => target)), []);

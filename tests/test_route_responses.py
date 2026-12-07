@@ -1,7 +1,3 @@
-"""Every route's status, error code and Cache-Control on success, on a refusal it raises, on an unexpected failure and on invalid input.
-
-Readers and native operations are injected stubs over scratch stores: no native store, provider or credential is reached.
-"""
 import asyncio
 import inspect
 from pathlib import Path
@@ -21,7 +17,6 @@ class Failure(Exception):
 
 
 def fails(kind):
-	"""A stub body: a refusal the route must pass on, or an unexpected failure it must map."""
 	if kind == "refused":
 		raise HTTPException(409, "stub_refusal")
 	raise Failure("private detail")
@@ -79,7 +74,6 @@ class RouteResponses(unittest.TestCase):
 		self.addCleanup(self.client.close)
 
 	ROUTES = {
-		# name: (method, path, body, code of an unexpected failure, or None when the route does not map one)
 		"environment": ("GET", "/environment", None, None),
 		"runtime": ("GET", "/runtime", None, "native_runtime_unavailable"),
 		"sessions": ("GET", "/sessions", None, "native_session_listing_unavailable"),
@@ -113,7 +107,6 @@ class RouteResponses(unittest.TestCase):
 				self.assertEqual(self.call(name), (200, None, "no-store"))
 
 	def test_a_raised_refusal_keeps_its_status_and_code_without_the_header(self):
-		# Stubs behind the routes that pass refusals on; the Usage routes have none to raise, the redeem stub's refusals are below.
 		for name, (_method, _path, _body, code) in self.ROUTES.items():
 			if code is None or name in ("history", "limits", "collect", "redeem"):
 				continue
@@ -143,7 +136,7 @@ class RouteResponses(unittest.TestCase):
 		api = backend.create_router(self.root / "state.sqlite3", profile_reader=lambda: "fixture", runtime_reader=cancelled)
 		endpoint = next(route.endpoint for route in api.routes if route.path == "/runtime")
 		request = Request({"type": "http", "method": "GET", "path": "/runtime", "query_string": b"", "headers": []})
-		# Before the shared no-store dependency, each route took the response as a parameter; the same call then still works.
+		# Keep compatibility with direct callers that supply a Response.
 		extra = {"response": Response()} if "response" in inspect.signature(endpoint).parameters else {}
 		with self.assertRaises(asyncio.CancelledError):
 			asyncio.run(endpoint(request, **extra))
@@ -159,7 +152,6 @@ class RouteResponses(unittest.TestCase):
 		with self.assertRaises(HTTPException) as mapped:
 			asyncio.run(endpoint(request))
 		self.assertEqual((mapped.exception.status_code, mapped.exception.detail), (503, "native_runtime_unavailable"))
-		# Kept for the server's own log of the 503, which the response never shows.
 		self.assertIs(mapped.exception.__cause__, error)
 
 	def test_an_async_route_answers_while_every_worker_thread_is_taken(self):
@@ -177,7 +169,7 @@ class RouteResponses(unittest.TestCase):
 				tokens = limiter.total_tokens
 				limiter.total_tokens = 1
 				try:
-					# The only worker thread token is held: setting the header must not need one.
+					# Hold the only AnyIO worker token to catch a sync dependency.
 					async with limiter:
 						request = asyncio.ensure_future(client.get("/runtime"))
 						await anyio.wait_all_tasks_blocked()
@@ -189,7 +181,6 @@ class RouteResponses(unittest.TestCase):
 		self.assertEqual(asyncio.run(scenario()), (True, 200, "no-store"))
 
 	def test_the_routes_that_map_failures_their_own_way_keep_doing_so(self):
-		# Usage history and limits answer 422 for a bad argument; redeem answers 404 and 409 for an unknown account and a redemption in progress.
 		for owner, name in ((backend.usage_history, "history_payload"), (backend.usage_limits, "limits_payload")):
 			with patch.object(owner, name, side_effect=ValueError("days must be one of 1, 7, 30, 90")):
 				route = "history" if owner is backend.usage_history else "limits"

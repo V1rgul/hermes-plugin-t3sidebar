@@ -1,4 +1,3 @@
-"""Listing enrichment does its per-card work in time that does not grow with unrelated parts of the request."""
 
 from pathlib import Path
 import random
@@ -10,7 +9,7 @@ from test_backend import backend
 
 
 class Id(str):
-	"""A session id that counts the equality tests made against it, the unit of work of a list membership scan."""
+	"""Count equality tests rather than time to detect list-membership work."""
 
 	comparisons = 0
 
@@ -22,12 +21,10 @@ class Id(str):
 
 
 def compressed_card_comparisons(children):
-	"""Enrich one card of a 100-segment compression chain whose first segment spawned ``children`` subagents; return the card and the id comparisons made."""
 	chain = [Id(f"segment-{index}") for index in range(100)]
 	row = {"id": Id("tip"), "_lineage_ids": chain, "title": "t", "source": "cli"}
 	segments = {sid: {"id": sid, "input_tokens": 1, "output_tokens": 1} for sid in ["tip", *map(str, chain)]}
 	segments["tip"]["model_config"] = {"provider": "fixture-provider"}
-	# One subagent's own compression continuation is also a chain segment and must count once.
 	subagents = {"segment-0": {**{f"child-{index}": (2, 3) for index in range(children)}, "segment-5": (1, 1)}}
 	with patch.object(backend, "stored_rows", return_value=segments), \
 			patch.object(backend, "card_subagent_usage", return_value=subagents), \
@@ -47,7 +44,7 @@ class LineageMembership(unittest.TestCase):
 
 
 class CountedProject:
-	"""A catalog project that counts how often its folders are read, the unit of work of flattening the catalog."""
+	"""Count folder reads to measure how often the catalog is flattened."""
 
 	reads = 0
 
@@ -62,7 +59,6 @@ class CountedProject:
 
 
 def reference_card_project(cwd, projects):
-	"""card_project as it was before folder owners were prepared once per request."""
 	if not isinstance(cwd, str) or not cwd.strip():
 		return {"id": "__no_project__", "name": "Home", "icon": None, "color": None, "cwd": None, "is_home": True}
 	from hermes_cli.projects_db import _normalize_path
@@ -90,7 +86,6 @@ class ProjectOwners(unittest.TestCase):
 
 	def test_a_draft_sync_flattens_the_catalog_once_whatever_its_number_of_drafts(self):
 		drafts = [{"session_id": f"d{index}", "text": "kept", "cwd": f"/work/repo/{index}"} for index in range(40)]
-		# A synthetic store location: drafts need only its path, and no home is resolved.
 		with patch.object(backend, "session_db_path", return_value=Path("/synthetic/state.db")), patch.object(backend, "card_projects", return_value=self.catalog):
 			value = backend.native_drafts("default", drafts)
 		self.assertEqual(CountedProject.reads, len(self.catalog))
@@ -98,7 +93,6 @@ class ProjectOwners(unittest.TestCase):
 
 	def test_an_authority_runtime_poll_flattens_the_catalog_once_whatever_its_number_of_rows(self):
 		rows = [{"id": f"r{index}", "session_key": f"r{index}", "status": "idle", "source": "cli"} for index in range(40)]
-		# Nested, secondary, boundary-only prefix, unregistered and Home folders.
 		folders = ["/work/repo/nested/a", "/second/x", "/work/repository", "/unregistered", ""]
 		records = {row["id"]: {"cwd": folders[index % len(folders)], "source": "cli"} for index, row in enumerate(rows)}
 		db = SimpleNamespace(close=lambda: None)

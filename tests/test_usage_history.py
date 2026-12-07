@@ -1,4 +1,3 @@
-"""Usage history aggregation: time attribution, buckets, human messages, pricing and the read-only cache."""
 from contextlib import closing
 from datetime import datetime
 import hashlib
@@ -36,7 +35,7 @@ CREATE TABLE session_model_usage (
 	PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
 );
 """
-# Linear test prices per token, deliberately distinct per class so a misattributed class shows up in the cost.
+# Distinct per-token prices expose attribution to the wrong class.
 RATES = {"input_tokens": 1e-3, "output_tokens": 4e-3, "cache_read_tokens": 1e-4, "cache_write_tokens": 2e-3}
 
 
@@ -79,7 +78,6 @@ def series(payload, key, view="by_model"):
 
 
 def daily(payload, values):
-	"""Fold sub-day buckets into their local days, oldest first."""
 	zone = ZoneInfo(payload["tz"])
 	totals = {}
 	for start, value in zip(payload["buckets"], values):
@@ -93,7 +91,6 @@ class UsageHistoryTests(unittest.TestCase):
 		history.clear_cache()
 		self.tmp = tempfile.TemporaryDirectory()
 		self.db = Fixture(self.tmp.name)
-		# Wednesday 2026-10-14 12:30 Paris; the daily window is Oct 8..14.
 		self.now = local(PARIS, 2026, 10, 14, 12, 30)
 		self.day = [local(PARIS, 2026, 10, day) for day in range(8, 16)]
 
@@ -111,13 +108,11 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.message("s1", "assistant", first, "a" * 20, reasoning="r" * 10)
 		self.db.message("s1", "tool", first + 1, "t" * 60)
 		self.db.message("s1", "assistant", second, "", tool_calls="c" * 9)
-		# Context before call 1 = 9 chars, before call 2 = 9 + 20 + 10 + 60 = 99; the +1 keeps weights positive.
 		self.db.usage("s1", "gpt-x", "openai-codex", first, second, calls=2, input=1100, cache_read=2200, output=410, reasoning=41)
 		payload = self.payload()
 		entry = series(payload, "gpt-x")
 		self.assertEqual(daily(payload, entry["input"])[5:7], [100, 1000])
 		self.assertEqual(daily(payload, entry["cache_read"])[5:7], [200, 2000])
-		# Reply sizes 30 and 9 -> weights 31 and 10.
 		self.assertEqual(daily(payload, entry["output"])[5:7], [310, 100])
 		self.assertEqual(daily(payload, entry["reasoning"])[5:7], [31, 10])
 		self.assertEqual(daily(payload, entry["tokens"])[5:7], [610, 3100])
@@ -126,7 +121,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertAlmostEqual(daily(payload, entry["cost_usd"])[5], 100e-3 + 200e-4 + 310 * 4e-3, places=6)
 		self.assertAlmostEqual(daily(payload, entry["cost_usd"])[6], 1000e-3 + 2000e-4 + 100 * 4e-3, places=6)
 		self.assertEqual(payload["totals"]["tokens"], 3710)
-		# Six whole days in hourly steps, then today's steps up to the one in progress (12:00-13:00).
 		self.assertEqual((payload["resolution"], payload["bucket_minutes"], len(payload["buckets"])), ("60m", 60, 6 * 24 + 13))
 		self.assertEqual(payload["window_end"], int(local(PARIS, 2026, 10, 14, 13)))
 		self.assertTrue(payload["approximate"])
@@ -138,14 +132,13 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.session("s1")
 		self.db.message("s1", "user", call - 5, "u" * 9)
 		self.db.message("s1", "assistant", call, "a" * 20)
-		# In-place compaction rewrites the same rows under new ids.
+		# In-place compaction can reassign message row IDs.
 		self.db.message("s1", "user", call - 5, "u" * 9)
 		self.db.message("s1", "assistant", call, "a" * 20)
 		self.db.message("s1", "assistant", call + 600, "b" * 20)
 		self.db.usage("s1", "m", "p", call, call + 600, calls=2, input=40)
 		payload = self.payload()
 		entry = series(payload, "m")
-		# Contexts 9 and 29 (not 18 and 58) -> weights 10 and 30.
 		self.assertEqual(daily(payload, entry["input"])[6], 40)
 		self.assertEqual(daily(payload, entry["user_messages"])[6], 1)
 		layout = history._layouts[(str(self.db.path.resolve()), "s1")][1]
@@ -166,7 +159,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertEqual(sum(alpha["input"]), 500)
 		self.assertEqual(daily(payload, alpha["input"])[3], 500)
 		self.assertEqual(daily(payload, beta["input"]), [0, 0, 0, 0, 0, 70, 0])
-		# Each user message belongs to the model that answered it.
 		self.assertEqual(daily(payload, alpha["user_messages"])[3], 1)
 		self.assertEqual(daily(payload, beta["user_messages"])[5], 1)
 		self.assertEqual([entry["key"] for entry in payload["by_provider"]], ["anthropic", "openai-codex"])
@@ -181,7 +173,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.usage("s1", "solo", "openrouter", times[2], times[2], calls=1, input=5)
 		payload = self.payload()
 		self.assertEqual([(entry["key"], entry["label"], entry["model"]) for entry in payload["by_model"]], [("gpt", "gpt", "gpt"), ("solo", "solo", "solo")])
-		# A model served by several providers names none; a single provider stays named.
 		self.assertEqual([entry["provider"] for entry in payload["by_model"]], [None, "openrouter"])
 		self.assertEqual(sum(series(payload, "gpt")["input"]), 42)
 		self.assertEqual(sum(series(payload, "openrouter", "by_provider")["input"]), 7)
@@ -189,9 +180,7 @@ class UsageHistoryTests(unittest.TestCase):
 	def test_auxiliary_and_unmatched_rows_spread_evenly(self):
 		self.db.session("s1")
 		self.db.message("s1", "assistant", self.day[6] + 10, "main")
-		# Three calls spread over first_seen, midpoint, last_seen: days 4, 5 and 6.
 		self.db.usage("s1", "luna", "openai-codex", self.day[4] + 3600, self.day[6] + 3600, task="title_generation", calls=3, input=300, output=30)
-		# A main-loop row whose window contains no assistant message.
 		self.db.session("s2")
 		self.db.usage("s2", "sol", "openai-codex", self.day[2] + 7200, self.day[3] + 7200, calls=2, input=50)
 		payload = self.payload()
@@ -208,7 +197,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.message("s1", "assistant", inside, "b")
 		self.db.usage("s1", "m", "p", before, inside, calls=2, input=400)
 		entry = series(self.payload(), "m")
-		# Weights 10 and 30 computed over the whole session; only the in-window share is shown.
 		self.assertEqual(sum(entry["input"]), 300)
 		self.db.session("s2")
 		self.db.usage("s2", "old", "p", before - 86400 * 3, before - 86400 * 2, calls=1, input=999)
@@ -219,12 +207,11 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.session("s1")
 		paris_now = local(PARIS, 2026, 10, 27, 9)
 		payload = self.payload(now=paris_now)
-		# Oct 21..26 whole, then Oct 27's steps up to the 09:00 one, which starts exactly now.
 		expected = [int(local(PARIS, 2026, 10, day, hour)) for day in range(21, 27) for hour in range(24)] + [int(local(PARIS, 2026, 10, 27, hour)) for hour in range(10)]
 		self.assertEqual(payload["buckets"], expected)
 		self.assertEqual(payload["window_end"], int(local(PARIS, 2026, 10, 27, 10)))
 		gaps = [b - a for a, b in zip(payload["buckets"], payload["buckets"][1:])]
-		# Oct 25 2026 is the 25-hour fall-back day in Paris: only its 02:00 step (first pass) stretches over the repeated hour.
+		# On fall-back, the first 02:00 bucket spans both occurrences of the hour.
 		self.assertEqual(sorted(set(gaps)), [3600, 7200])
 		self.assertEqual(gaps.count(7200), 1)
 		ny_now = local(NEW_YORK, 2026, 11, 3, 20)
@@ -237,18 +224,16 @@ class UsageHistoryTests(unittest.TestCase):
 		spring = self.payload(tz="America/New_York", now=local(NEW_YORK, 2027, 3, 16, 1), days=30)
 		self.assertEqual((spring["resolution"], len(spring["buckets"])), ("360m", 29 * 4 + 1))
 		self.assertEqual(spring["window_end"], int(local(NEW_YORK, 2027, 3, 16, 6)))
-		# Mar 14 2027 loses its 02:00 hour, so its 00:00-06:00 step lasts five hours.
 		self.assertIn(5 * 3600, [b - a for a, b in zip(spring["buckets"], spring["buckets"][1:])])
 		quarter = self.payload(days=90, now=paris_now)
 		self.assertEqual((quarter["resolution"], len(quarter["buckets"])), ("1440m", 90))
 		self.assertEqual(quarter["window_end"], int(local(PARIS, 2026, 10, 28)))
 
 	def test_bucket_edges_assign_to_the_later_bucket_and_drop_outside_points(self):
-		# A cron run, so the user rows below are not human messages: each call is a turn of its own, and without them the days between the calls would read as one agent running throughout.
+		# Cron's synthetic user rows bound individual calls; without them the intervening idle days look like agent work.
 		self.db.session("s1", "cron")
 		edge = self.day[3]
 		for call in (edge, self.day[0] - 0.001, self.day[7]):
-			# Same instant as the call: no agent time, so only the calls decide which models appear.
 			self.db.message("s1", "user", call, "go")
 			self.db.message("s1", "assistant", call, "x")
 		self.db.usage("s1", "a", "p", edge, edge, calls=1, input=10)
@@ -264,7 +249,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertNotIn("c", keys)
 
 	def test_24h_mode_across_spring_forward(self):
-		# 2026-03-29 02:00 Paris jumps to 03:00; buckets stay ten real minutes apart.
 		now = local(PARIS, 2026, 3, 29, 12, 40)
 		self.db.session("s1")
 		call = local(PARIS, 2026, 3, 29, 3, 15)
@@ -279,7 +263,6 @@ class UsageHistoryTests(unittest.TestCase):
 		entry = series(payload, "m")
 		index = payload["buckets"].index(int(local(PARIS, 2026, 3, 29, 3, 10)))
 		self.assertEqual(entry["tokens"][index], 6)
-		# The step before 03:00 summer time is 01:50 winter time.
 		self.assertEqual(payload["buckets"][index - 1], int(local(PARIS, 2026, 3, 29, 3)))
 		previous = datetime.fromtimestamp(payload["buckets"][index - 2], PARIS)
 		self.assertEqual((previous.hour, previous.minute), (1, 50))
@@ -301,14 +284,13 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.message("human", "user", call - 9, "✔ [default] @default Kanban t_123 done — x")
 		self.db.message("human", "user", call - 8, "[Heartbeat — recurring instruction, fires every 1h]")
 		self.db.message("human", "user", call - 7, "[IMPORTANT: The user has invoked the \"plan\" skill]")
-		# A continuation child carries a verbatim copy of an earlier human message.
+		# A continuation can copy an earlier human message verbatim.
 		self.db.session("child", "desktop", parent="human")
 		self.db.message("child", "user", call - 60, "please do it")
 		self.db.message("child", "user", call + 100, "next question")
 		self.db.message("child", "assistant", call + 200, "answer")
 		self.db.usage("child", "m2", "p", call + 200, call + 200, calls=1, input=1)
 		payload = self.payload()
-		# please do it + steer + skill invocation in the parent, next question in the child.
 		self.assertEqual(daily(payload, series(payload, "m")["user_messages"])[6], 3)
 		self.assertEqual(daily(payload, series(payload, "m2")["user_messages"])[6], 1)
 		self.assertEqual(payload["totals"]["user_messages"], 4)
@@ -316,16 +298,14 @@ class UsageHistoryTests(unittest.TestCase):
 
 	def test_delegated_runs_with_interactive_sources_are_not_user_messages(self):
 		call = self.day[6] + 600
-		# Delegated children often keep the parent's desktop/tui source; only the native marker tells them apart. Malformed configuration must not break the read.
+		# Delegated children can inherit desktop/tui source; only the native marker distinguishes them.
 		for offset, (session_id, config) in enumerate((("parent", '{"provider": "p"}'), ("delegated", '{"_delegate_from": "parent"}'), ("broken", "{not json"))):
 			self.db.session(session_id, "desktop", model_config=config)
-			# Distinct times: identical (time, size) copies are deliberately merged across sessions.
 			self.db.message(session_id, "user", call - 60 - offset, f"prompt for {session_id}")
 			self.db.message(session_id, "assistant", call, "ok")
 			self.db.usage(session_id, "m", "p", call, call, calls=1, input=10)
 		payload = self.payload()
 		self.assertEqual(payload["totals"]["user_messages"], 2)
-		# Their tokens still count: subagent work costs the same.
 		self.assertEqual(payload["totals"]["tokens"], 30)
 
 	def test_parallel_agents_are_the_mean_running_count_per_bucket(self):
@@ -333,16 +313,12 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.session("parent")
 		self.db.message("parent", "user", hour, "go")
 		self.db.message("parent", "assistant", hour + 600, "", tool_calls="delegate")
-		# Blocking delegation: the parent waits while its subagent works, so only the subagent counts.
 		self.db.message("parent", "tool", hour + 1800, "result", tool_name="delegate_task")
 		self.db.message("parent", "assistant", hour + 2400, "done")
-		# Idle until the next user row, typed or injected.
 		self.db.message("parent", "user", hour + 3000, "[IMPORTANT: Background process proc_1 completed normally]")
 		self.db.message("parent", "assistant", hour + 3300, "", tool_calls="ask")
-		# Waiting for a person's answer is not agent work either.
 		self.db.message("parent", "tool", hour + 3500, "answer", tool_name="clarify")
 		self.db.message("parent", "assistant", hour + 3540, "", tool_calls="run")
-		# A tool run straddling the bucket edge is split between both buckets.
 		self.db.message("parent", "tool", hour + 4200, "output", tool_name="terminal")
 		self.db.usage("parent", "main", "p", hour + 600, hour + 3540, calls=4, input=10)
 		self.db.session("child", "desktop", parent="parent", model_config='{"_delegate_from": "parent"}')
@@ -353,7 +329,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.usage("child", "sub", "p", hour + 1200, hour + 1799.5, calls=2, input=10)
 		payload = self.payload()
 		index = payload["buckets"].index(int(hour))
-		# Parent: 600 + 600 + 300 + 40 + 60 seconds in the first hour, 600 in the next; subagent: 1199 seconds.
 		self.assertEqual(series(payload, "main")["agents"][index:index + 2], [round(1600 / 3600, 6), round(600 / 3600, 6)])
 		self.assertEqual(series(payload, "sub")["agents"][index], round(1199 / 3600, 6))
 		self.assertAlmostEqual(series(payload, "p", "by_provider")["agents"][index], 2799 / 3600, places=6)
@@ -375,7 +350,6 @@ class UsageHistoryTests(unittest.TestCase):
 
 	def test_fork_copies_count_their_agent_time_once(self):
 		hour = self.day[6] + 3600
-		# The fork sorts first, copies only part of a turn that waited on a subagent, and runs another model: the original keeps its own time and model whatever the order.
 		self.db.session("b-original", started_at=hour - 1)
 		self.db.message("b-original", "user", hour, "go")
 		self.db.message("b-original", "assistant", hour + 600, "", tool_calls="delegate")
@@ -384,7 +358,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.message("b-original", "tool", hour + 1560, "output", tool_name="terminal")
 		self.db.message("b-original", "assistant", hour + 1800, "done")
 		self.db.usage("b-original", "orig", "p", hour + 600, hour + 1800, calls=3, input=10)
-		# A fork copies the user and assistant rows with their timestamps, not the tool rows, then goes on by itself.
 		self.db.session("a-fork", parent="b-original", started_at=hour + 1900)
 		self.db.message("a-fork", "user", hour, "go")
 		self.db.message("a-fork", "assistant", hour + 600, "", tool_calls="delegate")
@@ -394,7 +367,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.usage("a-fork", "forked", "p", hour + 3000, hour + 3000, calls=1, input=10)
 		payload = self.payload()
 		index = payload["buckets"].index(int(hour))
-		# Original: 600 + 300 + 60 + 240 seconds; fork: only its own 600.
 		self.assertEqual(series(payload, "orig")["agents"][index], round(1200 / 3600, 6))
 		self.assertEqual(series(payload, "forked")["agents"][index], round(600 / 3600, 6))
 
@@ -403,7 +375,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.db.session("s1")
 		self.db.message("s1", "user", hour, "go")
 		self.db.message("s1", "assistant", hour + 600, "", tool_calls="run")
-		# Typed while the agent works, so the time before it is still work.
 		self.db.message("s1", "user", hour + 1200, "also check the logs", display_kind="steer")
 		self.db.message("s1", "tool", hour + 1800, "output", tool_name="terminal")
 		self.db.message("s1", "assistant", hour + 2400, "done")
@@ -422,7 +393,6 @@ class UsageHistoryTests(unittest.TestCase):
 		payload = self.payload(days=90)
 		index = payload["buckets"].index(int(self.day[6]))
 		models = [series(payload, model)["agents"][index] for model in ("m1", "m2")]
-		# Three seconds in a day is 0.0000347 agents: still drawn, and the provider is the sum of its models.
 		self.assertTrue(all(value > 0 for value in models))
 		self.assertAlmostEqual(series(payload, "p", "by_provider")["agents"][index], sum(models), delta=2e-6)
 
@@ -468,7 +438,7 @@ class UsageHistoryTests(unittest.TestCase):
 
 	def test_class_costs_keep_tiered_total_and_probe_proportions(self):
 		def tiered(provider, model, usage):
-			# Whole-request tier: above 1500 prompt tokens per call every class costs double, and each call carries a flat fee the class probes must cancel out.
+			# The class probes must cancel the flat fee even when the whole request enters the higher tier.
 			calls = usage["request_count"]
 			prompt = (usage["input_tokens"] + usage["cache_read_tokens"] + usage["cache_write_tokens"]) / calls
 			return linear_price(provider, model, usage) * (2 if prompt > 1500 else 1) + 0.5 * calls
@@ -478,7 +448,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertTrue(priced)
 		total = tiered("p", "m", {"input_tokens": 1000, "output_tokens": 500, "cache_read_tokens": 3000, "cache_write_tokens": 0, "reasoning_tokens": 0, "request_count": 2})
 		self.assertAlmostEqual(sum(costs.values()), total)
-		# 6.6 of tiered token cost plus the 1.0 flat fee, shared in token-cost proportions.
 		scale = 7.6 / 6.6
 		self.assertAlmostEqual(costs["input"], 2 * 1.0 * scale)
 		self.assertAlmostEqual(costs["output"], 2 * 2.0 * scale)
@@ -538,7 +507,6 @@ class UsageHistoryTests(unittest.TestCase):
 		payload = history.history_payload(empty, days=30, tz="UTC", now=self.now, pricing=linear_price)
 		self.assertEqual((payload["by_model"], payload["by_provider"], payload["pricing_missing"]), ([], [], []))
 		self.assertEqual(payload["totals"], {"tokens": 0, "cost_usd": 0.0, "user_messages": 0})
-		# 10:30 UTC: 29 whole days in 6-hour steps, then today's 00:00 and 06:00 steps.
 		self.assertEqual(len(payload["buckets"]), 29 * 4 + 2)
 
 	def test_rejects_bad_arguments(self):
@@ -556,7 +524,6 @@ class UsageHistoryTests(unittest.TestCase):
 		times = [self.day[index] + 100 for index in range(7)]
 		for timestamp in times:
 			self.db.message("s1", "assistant", timestamp, "x")
-		# Seven calls with context weights 1..7 splitting 10 tokens: rounding must not lose or invent any.
 		self.db.usage("s1", "small", "p", times[0], times[-1], calls=7, input=10)
 		self.db.usage("s1", "large", "q", times[0], times[-1], calls=7, input=1000)
 		payload = self.payload()
@@ -575,7 +542,6 @@ class UsageHistoryTests(unittest.TestCase):
 			return marker[1], conn.execute("SELECT MAX(id), COUNT(*) FROM messages").fetchone()
 
 	def test_the_messages_marker_reads_the_newest_id_and_the_row_count_through_every_change(self):
-		# The plain aggregate is the definition; the marker must match it as the table empties, grows and loses rows below and at its newest id.
 		self.assertEqual(self.messages_marker(), ((None, 0), (None, 0)))
 		self.db.session("s1")
 		for index in range(5):
@@ -601,7 +567,7 @@ class UsageHistoryTests(unittest.TestCase):
 			conn.set_progress_handler(step, 1)
 			marker = history._change_marker(conn, {"messages"})
 		self.assertEqual(marker[1], (5000, 5000))
-		# A seek and a b-tree count take a few dozen VM steps whatever the size; a combined aggregate takes several per row.
+		# A seek and b-tree count take a few dozen VM steps; a combined aggregate steps through each row.
 		self.assertLess(steps[0], 200)
 
 
@@ -612,7 +578,7 @@ class HermesPricingTests(unittest.TestCase):
 
 	def test_codex_rows_are_priced_at_openai_list_price_per_request(self):
 		from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
-		# Ten 100k-token requests stay below GPT-6's 272K whole-request tier even though the row sums to 1M.
+		# The GPT-6 272K tier applies to individual requests, not to the total stored in a usage row.
 		row = {"input_tokens": 1_000_000, "output_tokens": 100_000, "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0, "request_count": 10}
 		expected = estimate_usage_cost("gpt-6.1-sol", CanonicalUsage(input_tokens=100_000, output_tokens=10_000), provider="openai")
 		self.assertIsNotNone(expected.amount_usd)

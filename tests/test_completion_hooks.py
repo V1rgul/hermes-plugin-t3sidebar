@@ -1,4 +1,3 @@
-"""Native hook dispatch and isolated native store fixtures, with no UI or network."""
 
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
@@ -42,7 +41,6 @@ class CompletionHookTests(unittest.TestCase):
 		self.home = Path(self.temp.name).resolve()
 		self.token = set_hermes_home_override(self.home)
 		self.addCleanup(reset_hermes_home_override, self.token)
-		# No default plugin discovery, production state, credentials or API calls.
 		self.db = native_fixture(self.home / "state.db")
 		self.addCleanup(self.db.close)
 		self.db.create_session("human", "cli")
@@ -51,7 +49,6 @@ class CompletionHookTests(unittest.TestCase):
 		plugin.register(self.context)
 		self.observer = getattr(self.manager._hooks["on_session_end"][0], "__self__")
 		self.addCleanup(self.manager.unload, self.context.manifest)
-		# Exercise the actual native timeout worker and its copied home context.
 		self.timeout_patch = patch("hermes_cli.plugins._resolve_hook_callback_timeout", return_value=5)
 		self.timeout_patch.start()
 		self.addCleanup(self.timeout_patch.stop)
@@ -91,7 +88,7 @@ class CompletionHookTests(unittest.TestCase):
 			connection.commit()
 
 	def owe(self, name="waiting", unit="waiting-unit", state="resumable", home=None, **fields):
-		# The native record of a child whose stop promised an automatic resume: its unit reported silently (delivered), and the scheduler owes the unit's parent one report, the resumed run's result or a give-up failure.
+		# An automatic-resume promise outlives its silently delivered unit: the scheduler still owes the parent a result or failure.
 		from agent.subagents.resumable import AUTO_AT, _upsert
 		record = dict(owners=["human"], auto_promised=True, resume_mode=AUTO_AT, next_attempt_at=time.time() + 3600, unit_id=unit)
 		record.update(fields)
@@ -107,7 +104,6 @@ class CompletionHookTests(unittest.TestCase):
 	def test_native_pre_turn_helper_supplies_matching_turn_receipt(self):
 		from agent.turn_context import _collect_pre_llm_call_context
 		agent = SimpleNamespace(session_id="human", model="test", platform="cli")
-		# Dispatch through this isolated manager, not native auto-discovery.
 		with patch("hermes_cli.lifecycle.invoke_hook", self.manager.invoke_hook):
 			context = _collect_pre_llm_call_context(agent, effective_task_id="task", turn_id="native-turn", original_user_message="ignored", messages=[], conversation_history=[])
 		self.assertEqual(context, "")
@@ -125,7 +121,6 @@ class CompletionHookTests(unittest.TestCase):
 			connection.commit()
 		self.end()
 		self.assertEqual(self.markers(), {})
-		# A new process/observer can replay both hooks; durable receipts still win.
 		other = hooks.CompletionObserver(self.home)
 		self.addCleanup(other.close)
 		other.on_pre_llm_call(**self.payload())
@@ -207,7 +202,7 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertEqual(self.markers(), {})
 
 	def stored_session(self, sid, source):
-		# Hermes no longer creates a row without a source, but older rows may carry one; plant it directly.
+		# Older Hermes stores may have source-less rows that native creates no longer permit.
 		if source:
 			self.db.create_session(sid, source)
 		else:
@@ -298,7 +293,6 @@ class CompletionHookTests(unittest.TestCase):
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
 			connection.execute("UPDATE async_delegations SET state = 'completed'")
 			connection.commit()
-		# Child hooks and child-stop events cannot certify parent aggregation.
 		self.db.create_session("child", "cli", parent_session_id="human", model_config={"_delegate_from": "human"})
 		self.begin("child", "child-result", platform="subagent")
 		self.end("child", "child-result", platform="subagent")
@@ -381,7 +375,6 @@ class CompletionHookTests(unittest.TestCase):
 				self.assertIsNone(future.result(timeout=5))
 		self.end()
 		self.assertEqual(self.markers(), {})
-		# The begin lost its race with the end, so no turn start was recorded at all.
 		self.assertEqual(self.runs(), {})
 
 	def test_turn_start_is_recorded_for_the_root_and_every_outcome_ends_it(self):
@@ -393,7 +386,6 @@ class CompletionHookTests(unittest.TestCase):
 				self.assertTrue(before <= run["started_at"] <= time.time())
 				self.assertIsNone(run["ended_at"])
 				self.end(turn=turn, **outcome)
-				# The start stays for a parent that subagents keep Working after its own turn.
 				ended = self.runs()["human"]
 				self.assertEqual(ended["started_at"], run["started_at"])
 				self.assertTrue(run["started_at"] <= ended["ended_at"] <= time.time())
@@ -412,7 +404,6 @@ class CompletionHookTests(unittest.TestCase):
 	def test_wake_ups_keep_the_user_work_start_until_the_next_user_turn(self):
 		self.begin(turn="user")
 		start = self.runs()["human"]["started_at"]
-		# Subagents still running at the end: their result's turn continues the work time.
 		self.delegate()
 		self.end(turn="user")
 		self.assertTrue(self.runs()["human"]["pending"])
@@ -421,7 +412,6 @@ class CompletionHookTests(unittest.TestCase):
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
 			connection.execute("UPDATE async_delegations SET state = 'completed', delivery_state = 'delivered'")
 			connection.commit()
-		# A background process that will report back, checked for this turn's task and session.
 		with patch.object(hooks, "awaits_processes", return_value=True) as awaits:
 			self.end(turn="subagent-result")
 		awaits.assert_called_once_with({"human", "task"})
@@ -429,7 +419,6 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertEqual(self.runs()["human"]["started_at"], start)
 		self.end(turn="process-notice")
 		self.assertFalse(self.runs()["human"]["pending"])
-		# A /heartbeat firing recorded since that end is this turn's; the next user turn follows the heartbeat turn's end.
 		self.db.set_meta("heartbeat:human", json.dumps({"status": "active", "last_fired_at": time.time()}))
 		self.begin(turn="heartbeat")
 		self.assertEqual(self.runs()["human"]["started_at"], start)
@@ -439,11 +428,9 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertGreater(self.runs()["human"]["started_at"], start)
 
 	def test_a_result_still_undelivered_continues_only_if_it_finished_during_the_turn(self):
-		# Already finished and undelivered at the start: this turn consumes it (or it is stale), nothing is left to wake.
 		self.delegate("stale", state="completed")
 		self.begin(turn="user")
 		start = self.runs()["human"]["started_at"]
-		# A fast child dispatched and finished within the turn still has to deliver its result.
 		self.delegate("fast", state="completed")
 		self.end(turn="user")
 		self.assertTrue(self.runs()["human"]["pending"])
@@ -453,7 +440,7 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertFalse(self.runs()["human"]["pending"])
 
 	def test_in_a_gateway_a_process_is_owed_until_its_watcher_admits_the_completion_turn(self):
-		# The gateway delivers completions through per-process watchers and drops the registry queue's copy only every two seconds: a fast completion turn can end with its own completion still queued.
+		# Gateway watchers deliver immediately, but the registry drains its duplicate queue every two seconds.
 		from terminal_backends.process_registry import ProcessSession, process_registry
 
 		watchers, completions = set(), queue.Queue()
@@ -463,7 +450,6 @@ class CompletionHookTests(unittest.TestCase):
 				patch.object(hooks, "gateway_runner", return_value=SimpleNamespace(_live_process_watchers=watchers))):
 			patcher.start()
 			self.addCleanup(patcher.stop)
-		# Another conversation's process, still owed throughout, never holds this one.
 		process_registry._running["proc_other"] = ProcessSession(id="proc_other", command="serve", owner_task_id="other-task", session_key="other-route", started_at=1, notify_on_complete=True)
 		watchers.update({"proc_build", "proc_other"})
 		self.begin(turn="user")
@@ -471,7 +457,6 @@ class CompletionHookTests(unittest.TestCase):
 		self.end(turn="user")
 		self.assertTrue(self.runs()["human"]["pending"])
 		self.assertEqual(self.markers(), {})
-		# Exited and admitted: the watcher retired, its completion not yet dropped from the queue.
 		process.exited = True
 		process._completion_event.set()
 		completions.put({"type": "completion", "session_id": "proc_build", "owner_task_id": "task"})
@@ -483,12 +468,11 @@ class CompletionHookTests(unittest.TestCase):
 		time.sleep(0.01)
 		self.begin(turn="next-user")
 		self.assertGreater(self.runs()["human"]["started_at"], start)
-		# Outside a gateway, the queued completion is the registry predicate's evidence.
+		# Outside the gateway, the queue is the delivery signal.
 		with patch.object(hooks, "gateway_runner", return_value=None):
 			self.assertTrue(hooks.awaits_processes({"task"}))
 
 	def test_done_waits_for_work_that_reports_back(self):
-		# A notifying background process: the notice's turn, not this one, completes the work.
 		self.begin(turn="user")
 		with patch.object(hooks, "awaits_processes", return_value=True):
 			self.end(turn="user")
@@ -497,7 +481,6 @@ class CompletionHookTests(unittest.TestCase):
 		with patch.object(hooks, "awaits_processes", return_value=False):
 			self.end(turn="process-notice")
 		self.assertEqual(self.markers()["human"]["done_token"], "process-notice")
-		# A child already running when the turn began finishes during it: its result still has to wake the conversation.
 		self.delegate("slow")
 		self.begin(turn="meanwhile")
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
@@ -507,7 +490,6 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertEqual(self.markers()["human"]["done_token"], "process-notice")
 
 	def test_a_promised_automatic_resume_keeps_the_work_open_until_its_report(self):
-		# The child stopped on a provider limit before this turn: its unit finished silently and the scheduler owes its report.
 		self.delegate("waiting-unit", state="completed", delivery="delivered")
 		self.owe()
 		self.begin(turn="user")
@@ -515,7 +497,6 @@ class CompletionHookTests(unittest.TestCase):
 		self.end(turn="user")
 		self.assertEqual(self.markers(), {})
 		self.assertTrue(self.runs()["human"]["pending"])
-		# The scheduler resumed it: the run record clears the promise (native record_start) and a new unit reports its result.
 		self.owe(state="running", auto_promised=False)
 		self.delegate("resumed-unit", state="completed")
 		self.begin(turn="report")
@@ -552,7 +533,7 @@ class CompletionHookTests(unittest.TestCase):
 			def execute(self, sql, *args):
 				rows = self.connection.execute(sql, *args).fetchall()
 				if sql.startswith("SELECT delegation_id, state, dispatched_at") and not started:
-					# The scheduler starts the resumed run right after the end hook read the units: native dispatch records its new unit, then its run record clears the promise.
+					# Native resume dispatch records the new unit before the run record clears the promise.
 					started.append(True)
 					test.delegate("resumed-unit")
 					test.owe(state="running", auto_promised=False)
@@ -572,7 +553,6 @@ class CompletionHookTests(unittest.TestCase):
 			with self.subTest(state=state):
 				self.owe(state="expired" if state == "expired" else "resumable")
 				if state == "claimed":
-					# The scheduler's own claim keeps the promise until the resumed run records itself.
 					claimed, superseded = auto._claim(auto._candidates(time.time())[0], "human")
 					self.assertIsNotNone(claimed, superseded)
 				turn = f"owed-{index}"
@@ -588,11 +568,9 @@ class CompletionHookTests(unittest.TestCase):
 		self.delegate("other-unit", session="other", state="completed", delivery="delivered")
 		def cancelled():
 			self.owe()
-			# The person stopped the parent: the native cancel clears the debt in the same write.
 			self.assertEqual(auto.supersede_for_session(parent_session_id="human", reason="user_stop"), 1)
 		def gave_up():
 			self.owe()
-			# The scheduler gave up: its one failure is a pending ledger row that the next turn consumes.
 			with patch.object(process_registry, "completion_queue", queue.Queue()):
 				self.assertTrue(auto._give_up(auto._candidates(time.time(), owed_only=True)[0], auto.TURNED_OFF))
 		def other_profile():
@@ -623,7 +601,7 @@ class CompletionHookTests(unittest.TestCase):
 		self.begin(turn="unreadable")
 		self.end(turn="unreadable")
 		self.assertEqual(self.markers(), {})
-		# Hermes releases before automatic resume have no such records: nothing can be owed there.
+		# Hermes without automatic resume has no native record of resume debt.
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
 			connection.execute("DROP TABLE resumable_subagents")
 			connection.commit()
@@ -672,7 +650,7 @@ class CompletionHookTests(unittest.TestCase):
 			with ThreadPoolExecutor(max_workers=1) as executor:
 				future = executor.submit(copy_context().run, self.observer.on_pre_llm_call, **self.payload())
 				self.assertTrue(entered.wait(5))
-				# A native timeout can let tools run before the observer returns.
+				# A timed-out hook can outlive native tool admission.
 				self.delegate(state="completed")
 				release.set()
 				self.assertIsNone(future.result(timeout=5))
@@ -680,7 +658,6 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertEqual(self.markers(), {})
 
 	def archive(self, session="human"):
-		# Never notify the real process plugin registry from isolated fixtures.
 		self.assertTrue(self.db.set_session_archived(session, True, notify=False))
 
 	def native_flags(self):
@@ -691,7 +668,6 @@ class CompletionHookTests(unittest.TestCase):
 		self.archive()
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
 			before = "\n".join(connection.iterdump())
-		# Native rich reads, reattachment/start and info are not activity receipts.
 		self.assertTrue(hooks.native_snapshot(self.home, "human").archived)
 		self.assertEqual(self.manager.invoke_hook("on_session_start", **self.payload()), [])
 		self.assertEqual(self.manager.invoke_hook("session:resume", **self.payload()), [])
@@ -710,13 +686,11 @@ class CompletionHookTests(unittest.TestCase):
 		self.db.set_session_hidden("human", True)
 		self.archive()
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
-			# Compare all native tables/columns, allowing only the requested archive flag.
 			before = "\n".join(connection.iterdump())
 			connection.execute("UPDATE sessions SET archived = 0 WHERE id = 'human'")
 			expected = "\n".join(connection.iterdump())
 			connection.rollback()
 		agent = SimpleNamespace(session_id="human", model="test", platform="cli")
-		# A full stored-row read would hydrate prompts; it is not part of this observer.
 		with patch.object(SQLiteSessionRepository, "get", side_effect=AssertionError("history read")):
 			with patch("hermes_cli.lifecycle.invoke_hook", self.manager.invoke_hook):
 				context = _collect_pre_llm_call_context(agent, effective_task_id="task", turn_id="resumed-turn", original_user_message="new real activity", messages=[], conversation_history=[])
@@ -860,7 +834,7 @@ class CompletionHookTests(unittest.TestCase):
 				db.set_session_archived("human", True, notify=False)
 			other = hooks.CompletionObserver(other_home)
 			self.addCleanup(other.close)
-			self.begin()  # foreign callback home cannot admit the default observer
+			self.begin()
 			self.assertEqual(self.native_flags(), {"human": 1})
 			other.on_pre_llm_call(**self.payload())
 			with closing(sqlite3.connect(other_home / "state.db")) as connection:
@@ -890,7 +864,7 @@ class CompletionHookTests(unittest.TestCase):
 					with ThreadPoolExecutor(max_workers=1) as executor:
 						future = executor.submit(copy_context().run, observer.on_pre_llm_call, **self.payload())
 						self.assertTrue(entered.wait(5))
-						observer.on_pre_llm_call(**self.payload())  # pending duplicate
+						observer.on_pre_llm_call(**self.payload())
 						if stop == "end":
 							observer.on_session_end(**self.payload(completed=True, failed=False, interrupted=False))
 						else:

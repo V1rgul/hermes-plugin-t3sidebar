@@ -1,4 +1,3 @@
-"""A late or unloaded end hook cannot publish or write for a turn that is no longer current."""
 
 from contextlib import closing
 from pathlib import Path
@@ -7,7 +6,6 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
-# Only the module object: importing its TestCase class here would run those tests twice under discovery.
 import test_completion_hooks as base
 
 
@@ -57,7 +55,7 @@ class TurnFenceTests(unittest.TestCase):
 		self.begin(turn="first")
 		self.end(turn="first")
 		self.acknowledge("first")
-		# The ledger still names the previous turn: without this turn's own start it is no evidence of a newer one.
+		# Without this turn's start receipt, the ledger cannot prove that the older turn is the latest.
 		with patch.object(self.observer.store, "begin_run", side_effect=OSError("unwritable")):
 			self.begin(turn="second")
 		self.end(turn="second")

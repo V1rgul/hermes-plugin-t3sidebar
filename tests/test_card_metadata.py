@@ -1,4 +1,3 @@
-"""Card enrichment uses native scratch stores only; no prompts/configs leave the API."""
 import asyncio
 from contextlib import closing, contextmanager
 import json
@@ -20,7 +19,6 @@ NativeStore = backend.native_store.NativeStore
 
 @contextmanager
 def store_double(**reads):
-	"""A store double for card enrichment: ``reads`` stand in for its native verbs, and its own connection is an empty database, so the enrichment's direct reads find no tables, as on a store without them."""
 	with closing(sqlite3.connect(":memory:")) as connection:
 		yield SimpleNamespace(connection=connection, **reads)
 
@@ -47,7 +45,6 @@ class CardMetadata(unittest.TestCase):
 			for sid, cwd in [("outer", "/repo/src"), ("inner", "/repo/nested/src"), ("second", "/second/sub"), ("archived", "/repo/nested/old/src"), ("boundary", "/repo2"), ("home", None)]:
 				db.create_session(sid, "cli", cwd=cwd)
 		before = {path: path.read_bytes() for path in [self.db_path, self.root / "projects.db"]}
-		# Enrichment must never invoke native schema-writing connect, even with a catalog.
 		with patch.object(projects_db, "connect", side_effect=AssertionError("native write")):
 			rows = {row["id"]: row for row in self.sessions()}
 		self.assertEqual(rows["outer"]["project"], {"id": outer, "name": "Native outer name", "icon": "tree", "color": "#123456", "cwd": "/repo"})
@@ -68,7 +65,6 @@ class CardMetadata(unittest.TestCase):
 				if sid != "tip":
 					db.end_session(sid, "compression")
 		before = self.db_path.read_bytes()
-		# Segments are read through Hermes's public get_session, each once; the full rows never reach the response.
 		with patch.object(NativeStore, "get_session", autospec=True, side_effect=NativeStore.get_session) as reads:
 			rows = self.sessions("middle")
 		self.assertEqual(sorted(call.args[1] for call in reads.call_args_list), ["middle", "root", "tip"])
@@ -103,12 +99,11 @@ class CardMetadata(unittest.TestCase):
 			for sid, source, parent, config, inp, out in [
 				("root", "cli", None, None, 100, 10),
 				("tip", "cli", "root", None, 200, 20),
-				# Delegates spawned from the earlier segment and from the tip, a nested delegate, and a compressed subagent whose continuation inherits the marker.
+				# A compressed delegate's continuation inherits _delegate_from from its preceding segment.
 				("sub-a", "subagent", "root", {"_delegate_from": "root"}, 10, 1),
 				("nested", "subagent", "sub-a", {"_delegate_from": "sub-a"}, 40, 4),
 				("sub-b", "subagent", "tip", {"_delegate_from": "tip"}, 20, 2),
 				("sub-b2", "subagent", "sub-b", {"_delegate_from": "tip"}, 30, 3),
-				# A branch is its own card: neither conversation absorbs the other's usage.
 				("branch", "cli", "tip", {"_branched_from": "tip"}, 1000, 100),
 				("branch-sub", "subagent", "branch", {"_delegate_from": "branch"}, 500, 50),
 				("other", "cli", None, None, 7, 3),
@@ -120,7 +115,6 @@ class CardMetadata(unittest.TestCase):
 		before = self.db_path.read_bytes()
 		with closing(NativeStore(self.db_path)) as db:
 			queries = []
-			# Card enrichment's direct reads run on the reader's own connection.
 			db.connection.set_trace_callback(queries.append)
 			rows = {row["id"]: row for row in backend.card_rows(db, db.list_sessions_rich(limit=20))}
 		self.assertEqual(set(rows), {"tip", "branch", "other"})
@@ -145,7 +139,7 @@ class CardMetadata(unittest.TestCase):
 		self.assertIsNone(rows["partial"]["input_tokens"])
 		self.assertEqual(rows["partial"]["output_tokens"], 7)
 		self.assertIsNone(rows["partial"]["total_tokens"])
-		# Stores whose sessions table predates the marker column keep the conversation's own counts.
+		# Model an older store without the marker column.
 		with closing(sqlite3.connect(":memory:")) as connection:
 			connection.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT)")
 			rows = backend.card_rows(SimpleNamespace(connection=connection), [{"id": "legacy", "input_tokens": 1, "output_tokens": 2}])
@@ -188,7 +182,6 @@ class CardMetadata(unittest.TestCase):
 				{"id": "tip", "_lineage_ids": ["root", "tip", "root"], "model_config": {"provider": "must-not-use-root"}},
 				{"id": "other", "_lineage_ids": ["other", "absent"]},
 			])
-		# Each distinct segment is read once, a repeated one included.
 		self.assertEqual(sorted(call.args[0] for call in fetch.call_args_list), ["absent", "other", "root", "tip"])
 		self.assertIsNone(rows[0]["provider"])
 		self.assertEqual(rows[0]["model"], "tip-model")
@@ -256,7 +249,7 @@ class CardMetadata(unittest.TestCase):
 		with closing(NativeStore(self.db_path)) as db:
 			queries = []
 			listed = db.list_sessions_rich(limit=20)
-			# Native listing can read usage, so count only card enrichment's query; the aggregate on the projected root must not mask explicit tip config.
+			# Native listing can also read usage; trace only card enrichment.
 			db.connection.set_trace_callback(queries.append)
 			with patch.object(backend, "card_billing_providers", wraps=backend.card_billing_providers) as billing:
 				rows = {row["id"]: row for row in backend.card_rows(db, listed)}

@@ -1,4 +1,3 @@
-"""The first listing page backfills organised and completed sessions from their ids alone, without building the whole sidebar state."""
 
 from contextlib import closing
 from pathlib import Path

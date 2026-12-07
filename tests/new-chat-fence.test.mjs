@@ -1,4 +1,3 @@
-// The default new chat (archive-and-advance with nothing left to open) is fenced like every other native action.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createController, captureScope } from '../desktop/plugin.js';

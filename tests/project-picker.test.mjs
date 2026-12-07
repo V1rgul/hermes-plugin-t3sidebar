@@ -100,7 +100,6 @@ for (const mode of ['filter', 'new']) {
 			await act(async () => heading.querySelector('.sf-project-name').dispatchEvent(event)); await tick();
 			assert.equal(fallbackMenus, 0); assert.equal(event.defaultPrevented, true);
 			assert.equal(document.querySelector('[aria-label="Project actions"] .sf-menu-heading').textContent, 'Multi');
-			// Every folder gets its own Filter and Copy instead of both being disabled for the whole project.
 			const paths = [...document.querySelectorAll('[aria-label="Project actions"] .sf-menu-path')].map(node => node.textContent);
 			assert.ok(paths.length > 1, paths.join());
 			for (const path of paths) assert.equal(button(`Filter for ${path}`).disabled, false);
@@ -197,7 +196,6 @@ for (const mode of ['filter', 'new']) {
 		const verb = mode === 'filter' ? 'Filter by' : 'New session in';
 		assert.equal(button(`${verb} Fresh`).getAttribute('aria-description'), 'New project');
 		assert.equal(button(`${verb} Used`).getAttribute('aria-description'), null);
-		// Alphabetical order is unchanged: the label does not move the project.
 		assert.deepEqual([...document.querySelectorAll('.sf-project-name')].map(node => node.textContent).filter(name => name !== 'All projects'), ['cloned', 'Fresh', 'Multi', 'Old', 'Used']);
 		await input('Fresh'); assert.deepEqual(labelled(), ['Fresh']);
 	});

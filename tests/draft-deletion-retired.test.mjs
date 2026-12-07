@@ -1,4 +1,3 @@
-// A session deleted and verified here keeps its draft retired on this client, whatever began before the deletion and completes after it.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as mock from './sdk.mock.mjs';
@@ -16,7 +15,7 @@ function make() {
   return controller;
 }
 function deferred() { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; }
-// The companion marks a deleted session's draft deleted before it answers the deletion; the fixture's delete route does not.
+// The real companion tombstones the draft before replying to session deletion; the mock needs this adapter.
 async function deleting(path, options) {
   const value = await rest(path, options);
   if (/^\/sessions\/[^/]+\/delete$/.test(path)) {
@@ -24,7 +23,7 @@ async function deleting(path, options) {
   }
   return value;
 }
-// 500 live drafts, the most the stored state keeps, beside a draft of readme that was never synced.
+// Fill the persisted state to its 500-live-draft cap to exercise pruning.
 function storeFullStateWithPendingReadme() {
   const known = {};
   for (let i = 0; i < 500; i++) known[`live-${i}`] = { text: `saved ${i}`, cwd: null, project: null, seen: null, edited_at: 1 };
@@ -94,7 +93,6 @@ test('an edit sent before the deletion but applied by the companion after it is 
   await controller.enterDraft(scope, readme);
   mock.control.mountedDrafts.readme = 'edit sent before deletion';
   await controller.noteDraft(scope, readme);
-  // The request has left this client; the companion handles it only after the deletion, and keeps the edit as its newest row.
   hold = true;
   const sync = controller.syncDrafts(scope);
   await arrived.promise;

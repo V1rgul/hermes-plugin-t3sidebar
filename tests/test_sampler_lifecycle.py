@@ -1,4 +1,3 @@
-"""Real plugin registration and file-loaded HTTP sampler share unload ownership; scratch homes only."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import contextvars
@@ -34,7 +33,6 @@ class SamplerLifecycleTests(unittest.TestCase):
 		self.addCleanup(factory.stop)
 
 	def make_sampler(self, store, **kwargs):
-		# Never let a lifecycle regression call the real provider collector.
 		sampler = self.sampler_type(store, first_delay_s=60, collector=lambda: [], **kwargs)
 		self.addCleanup(sampler.stop)
 		return sampler

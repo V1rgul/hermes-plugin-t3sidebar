@@ -1,4 +1,3 @@
-"""Installed native read contracts against scratch DBs/doubles, never live history."""
 import asyncio
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -24,7 +23,7 @@ NativeStore = backend.native_store.NativeStore
 
 @contextmanager
 def changed_snapshot():
-	"""A listing double's ``read_snapshot``: its id hits lie outside its own short page, which one generation of a real store never answers, so it reports that a write landed during the reads and the listing falls back to exact-ID recovery, the path these doubles exercise."""
+	"""The double places exact hits outside a short page, which in a real store is possible only across generations."""
 	yield lambda: False
 
 
@@ -76,7 +75,6 @@ class NativeContracts(unittest.TestCase):
 		self.assertEqual(calls, [("runtime", "exact-profile")] * 2 + [("sessions", "exact-profile")] * 2)
 
 	def test_runtime_uses_native_waiting_and_read_only_principal(self):
-		# The authority/principal resolver is injected, the active_list implementation is real.
 		fake = ModuleType("hermes_cli.web_server_sessions")
 		from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 		token = set_hermes_home_override(str(self.path))
@@ -155,7 +153,6 @@ class NativeContracts(unittest.TestCase):
 		calls = []
 		class DB:
 			def __init__(self):
-				# An empty database: the card enrichment's own reads find no tables and keep usage unknown, as for a store without them.
 				self.connection = sqlite3.connect(":memory:")
 			def list_sessions_rich(self, **options):
 				calls.append(options)
@@ -174,7 +171,6 @@ class NativeContracts(unittest.TestCase):
 		self.assertEqual(value["sessions"], [{"id": "old", "cwd": "/retained", "archived": False,
 			"project": {"id": "/retained", "name": "retained", "icon": None, "color": None, "cwd": "/retained"},
 			"provider": None, "model": None, "source": None, "input_tokens": None, "output_tokens": None, "total_tokens": None}])
-		# The short page is read again without trusting its exhaustion, then the exact id is paged past its 500 substring collisions.
 		self.assertEqual([(c.get("id_query"), c["offset"]) for c in calls], [(None, 0), (None, 0), ("old", 0), ("old", 500)])
 
 	def test_loaded_root_tip_and_segment_aliases_do_not_repeat_rich_listing(self):
@@ -210,7 +206,6 @@ class NativeContracts(unittest.TestCase):
 		with patch.dict(sys.modules, {fake.__name__: fake}), patch.object(backend, "card_rows", side_effect=lambda db, rows: list(rows)):
 			value = backend.native_sessions("exact-profile", 0, 500, ("tip", "root", "tip"))
 		self.assertEqual(len(value["sessions"]), 1)
-		# Two page reads (the second without trusting exhaustion) and one exact-ID search: the backfilled tip's aliases cover the later ids.
 		self.assertEqual([c.get("id_query") for c in calls], [None, None, "tip"])
 
 	def test_native_internal_sources_excluded_from_pages_and_organized_backfill(self):

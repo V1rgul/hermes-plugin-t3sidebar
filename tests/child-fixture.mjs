@@ -1,8 +1,6 @@
-// Runs a test fixture process that announces its port on its first stdout line, without any unbounded wait on its start or its end.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
-// `ready` resolves with the port, or rejects with the captured stderr as soon as the process fails to start, exits or stays silent past `readyMs`. `stop` sends SIGTERM, then SIGKILL after `stopMs`, and is safe to call more than once and before `ready` settles.
 export function startFixture(command, args, { readyMs = 10000, stopMs = 3000 } = {}) {
   const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '', finished = false;
@@ -22,10 +20,10 @@ export function startFixture(command, args, { readyMs = 10000, stopMs = 3000 } =
       if (Number.isInteger(port) && port > 0) resolve(port); else fail(`fixture printed ${JSON.stringify(line)} instead of a port`);
     });
     child.once('error', error => fail(`fixture failed to start: ${error.message}`));
-    // 'close' follows the end of stderr, so the message carries everything the process wrote.
+    // The child's close event follows stderr closure, so diagnostics include its last output.
     child.once('close', (code, signal) => fail(`fixture exited (${signal || `code ${code}`}) before printing its port`));
   });
-  // A rejection nobody awaits yet, because the caller is still in its own setup, must not crash the runner.
+  // The caller may still be setting up when readiness rejects; keep that rejection from crashing the runner.
   ready.catch(() => {});
   let stopping;
   const stop = () => stopping ||= (async () => {

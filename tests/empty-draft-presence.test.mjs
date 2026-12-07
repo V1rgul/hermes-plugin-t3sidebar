@@ -1,4 +1,3 @@
-// The sidebar forgets an empty session's draft presence once that session is no longer an empty-session candidate.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
@@ -13,7 +12,7 @@ const { createRoot } = await import('react-dom/client');
 let root, controller;
 const tick = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 const row = id => document.querySelector(`[data-session-id="${id}"]`);
-// The presence set is internal state with no rendering of its own, so it is read from the mounted sidebar's hooks: the only Set held directly in its state.
+// The presence Set has no DOM representation; it is the only Set held directly in the sidebar's hook state.
 function presence() {
 	const container = document.querySelector('#app');
 	let fiber = container[Object.keys(container).find(key => key.startsWith('__reactContainer$'))].stateNode.current;

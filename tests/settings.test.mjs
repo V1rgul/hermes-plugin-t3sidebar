@@ -14,10 +14,9 @@ let root;
 const tick = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 const $ = selector => document.querySelector(selector);
 const button = label => [...document.querySelectorAll('button')].find(node => node.textContent === label || node.getAttribute('aria-label') === label);
-// The +1 day and +1 week choices exist on every weekday, merged with Monday on a Sunday (+1 day) or a Monday (+1 week), so they are found by name whatever today is.
+// Monday shares a preset with tomorrow on Sunday and with next week on Monday.
 const dayChoice = pattern => [...document.querySelectorAll('button')].find(node => pattern.test(node.getAttribute('aria-label') || ''));
 const tomorrowAt = time => dayChoice(new RegExp(`^Tomorrow(, Monday)? at ${time}$`)), weekAt = time => dayChoice(new RegExp(`^(In 1 week|Monday, in 1 week) at ${time}$`));
-// Button-group settings: the pressed option's label, and an option by label.
 const pressed = group => $(`[role=group][aria-label="${group}"] button[aria-pressed=true]`)?.textContent ?? null;
 const option = (group, label) => [...document.querySelectorAll(`[role=group][aria-label="${group}"] button`)].find(node => node.textContent === label);
 async function click(node) { assert.ok(node); await act(async () => node.click()); await tick(); }
@@ -52,7 +51,6 @@ test('preset time defaults to 09:00 and a verified settings save updates both op
 	const expected = snoozePresets(Date.now(), '14:35').days[0].wake_at;
 	await click(tomorrowAt('14:35'));
 	assert.equal(mock.control.metadata.sessions.design.wake_at, expected);
-	// The menu stays open on the snoozed card, so another preset reschedules it at once.
 	const week = snoozePresets(Date.now(), '14:35').days.at(-1).wake_at;
 	await click(weekAt('14:35'));
 	assert.equal(mock.control.metadata.sessions.design.wake_at, week);
@@ -216,7 +214,6 @@ test('the Working indicator setting defaults to Normal, persists, switches every
 		return { agent: status.dataset.agent ?? null, glyph: status.querySelector('svg')?.querySelectorAll('path').length ?? 0, count: status.querySelector('.sf-subagents')?.textContent ?? null, label: status.querySelector('.sf-sr').textContent };
 	};
 	const plain = { agent: null, glyph: 8, count: null, label: 'Working' };
-	// Default: the plain dashed circle everywhere, even when the count is unknown, and no details in the hover title.
 	assert.equal(pressed('Working indicator'), 'Normal');
 	assert.deepEqual(badge('root'), plain);
 	assert.deepEqual(badge('design'), plain);
@@ -227,7 +224,6 @@ test('the Working indicator setting defaults to Normal, persists, switches every
 	assert.deepEqual(badge('root'), { agent: 'true', glyph: 1, count: '+2', label: 'Working: Agent working · 2 subagents running' });
 	assert.deepEqual(badge('design'), { agent: null, glyph: 0, count: null, label: 'Working' });
 	assert.equal($('[data-session-id="root"] .sf-open').dataset.sfTip.split('\n').at(-1), 'Agent working · 2 subagents running');
-	// Persisted: a fresh mount reads it back.
 	await act(async () => root.unmount()); mock.queryClient.removeQueries({ queryKey: ['hermes-t3sidebar-preferences'] }); await render();
 	assert.equal(pressed('Working indicator'), 'Detailed');
 	assert.deepEqual(badge('root'), { agent: 'true', glyph: 1, count: '+2', label: 'Working: Agent working · 2 subagents running' });
@@ -242,7 +238,6 @@ test('the Working indicator setting defaults to Normal, persists, switches every
 });
 
 test('the settings page has no Experimental section and asks the backend for no setting', async () => {
-	// Every Codex account's banked-reset list is always read; the former switch for it is gone with its routes.
 	plugin.register(mock.ctx); await render();
 	assert.equal($('section.sf-experimental'), null);
 	assert.doesNotMatch(document.body.textContent, /Experimental|Banked reset expiries/);

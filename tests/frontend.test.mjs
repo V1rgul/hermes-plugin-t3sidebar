@@ -10,14 +10,13 @@ const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></h
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, MouseEvent: dom.window.MouseEvent, KeyboardEvent: dom.window.KeyboardEvent, IS_REACT_ACT_ENVIRONMENT: true });
 const { createRoot } = await import('react-dom/client');
 let root, controller;
-// Yield for queued query notifications; JSDOM has no animation that needs a fixed wall-clock sleep.
 const tick = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); }); };
 const $ = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
 const row = id => { const element = $(`[data-session-id="${id}"]`); return element?.closest('[data-closed=true]') ? null : element; };
 const shelf = name => $(`section[aria-label="${name}"]`);
 const button = label => all('button').find(node => node.getAttribute('aria-label') === label || node.textContent === label);
-// Desktop's popovers close on Escape (Radix); the SDK mock mirrors that instead of rendering a Close control.
+// The SDK mock follows Radix's Escape dismissal rather than exposing a test-only Close control.
 async function dismiss() { await act(async () => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); }); await tick(); }
 async function click(node) { assert.ok(node, 'button exists'); await act(async () => { node.click(); }); await tick(); }
 async function input(node, value) {
@@ -41,10 +40,8 @@ test('only supported import specifiers; opt-in left-pane registration and dispos
   assert.equal(JSON.parse(packageJson).name, plugin.id); assert.equal(JSON.parse(lock).name, plugin.id); assert.equal(JSON.parse(lock).packages[''].name, plugin.id);
   assert.equal(yaml.split('\n')[0], `name: ${plugin.id}`);
   assert.doesNotMatch(source, /document\.|window\.|__reactFiber|restartGateway/);
-  // Desktop's own sound and mute preferences are read, never written.
   assert.deepEqual([...source.matchAll(/localStorage\S*/g)].map(match => match[0]), ['localStorage)'], 'one injectable storage default');
   assert.doesNotMatch(source, /\.(setItem|removeItem)\(/);
-  // Polls drive every other clock; the sole interval is the shared, subscriber-gated Working timer.
   assert.equal(source.match(/setInterval/g)?.length, 1);
   assert.match(source, /const secondTicker = [^]*?setInterval\(/);
   plugin.register(mock.ctx);
@@ -72,7 +69,7 @@ test('working and starting dim shelf; idle pins; snooze wake; native archives by
     s1: { state: 'settled', settled_at: 30 }, s2: { state: 'settled', settled_at: 40 }
   } }, [{ session_key: 'work', status: 'working' }, { session_key: 'start', status: 'starting', turn_started_at: 50 }, { session_key: 'opened', status: 'starting' }], { now: 100 });
   assert.deepEqual(result.working.map(r => r.id), ['start', 'work']); assert.equal(result.pinned[0].id, 'pin');
-  // Opening an old session rebuilds its agent without a turn: it stays Ready, without a Working badge, and is not idle.
+  // Desktop can report starting while it rebuilds an agent without an in-flight turn.
   const opened = result.active.find(r => r.id === 'opened');
   assert.equal(opened?.status, 'starting'); assert.equal(flow.cardStatus(opened, false), null);
   assert.equal(result.active[0].id, 'due'); assert.equal(result.active[0].woke, true); assert.equal(result.snoozed[0].id, 'later');
@@ -88,7 +85,6 @@ test('pins outrank working and starting, including running children, but not sno
       const sections = flow.buildSections(rows, metadata, live, { now: 100 });
       const card = sections[expected][0];
       assert.equal(card?.key, 'root', `${status}/${running_subagents}/${state}/${wake_at}`);
-      // A bare "starting" (agent rebuild on open, no turn) is neither Working nor idle.
       const busy = status === 'working' || running_subagents > 0;
       assert.equal(card.status, busy ? 'working' : status);
       assert.equal(Object.values(sections).flat().length, 1);
@@ -153,7 +149,6 @@ test('subagent lifecycle events refresh snapshots but streamed text does not fan
     assert.equal(mock.queryClient.getQueryState(draftKey).isInvalidated, false);
     mock.queryClient.setQueryData(key, { sessions: [] });
   }
-  // Manual compaction starts without a turn: its status refreshes runtime, other status text does not.
   mock.control.listener({ type: 'status.update', payload: { kind: 'status', text: 'thinking' } });
   await Promise.resolve();
   assert.equal(mock.queryClient.getQueryState(key).isInvalidated, false);
@@ -180,7 +175,6 @@ test('React reconstructs parent Working from child snapshots on remount and keep
   await remount();
   assert.equal(section(), 'Working');
   mock.control.runtimeError = true; await refresh();
-  // Last-known placement and badge survive; the unconfirmed status is still unknown so idle-only actions stay refused.
   assert.equal(section(), 'Working');
   assert.deepEqual(badge(), { agent: 'false', count: '+1', label: 'Working: 1 subagent running' });
   assert.match(row('design').querySelector('.sf-open').getAttribute('aria-label'), /status unknown/);
@@ -382,14 +376,12 @@ test('session menu: title line with Rename and AutoTitler, ID line with Copy, th
   assert.deepEqual([...lines[0].querySelectorAll('button')].map(node => [node.getAttribute('aria-label'), node.querySelector('svg')?.dataset.icon]), [['Rename', 'Pencil'], ['Rename with AutoTitler', 'PencilAi']]);
   assert.equal(lines[1].querySelector('.sf-menu-id').textContent, 'design');
   assert.deepEqual([...lines[1].querySelectorAll('button')].map(node => node.getAttribute('aria-label')), ['Copy session ID']);
-  // Icon-only toolbar: Pin, Delete and Move act on the session; a divider sets Project apart.
   const toolbar = menu.querySelector('[role=toolbar]');
   assert.deepEqual([...toolbar.children].map(node => node.classList.contains('sf-menu-toolbar-divider') ? '|' : node.querySelector('button').getAttribute('aria-label')), ['Pin', 'Delete session', 'Move to project', '|', 'Project']);
   assert.deepEqual([...toolbar.querySelectorAll('button')].map(node => node.querySelector('svg')?.dataset.icon), ['Pin', 'Trash2', 'FolderSymlink', 'FolderCog']);
   for (const node of menu.querySelectorAll('.sf-menu-tool')) {
     assert.equal(node.textContent, '', 'icon-only: the label lives in aria-label and the tooltip');
     const wrap = node.closest('.sf-menu-tool-wrap');
-    // The tip names the action, then, when disabled, why.
     assert.equal((wrap.dataset.sfTip ?? wrap.title).split('\n')[0], node.getAttribute('aria-label'));
     if (node.disabled && node.getAttribute('aria-description')) assert.equal((wrap.dataset.sfTip ?? wrap.title).split('\n')[1], node.getAttribute('aria-description'));
   }
@@ -404,7 +396,6 @@ test('session menu figures: a skeleton while they load, then the token split and
   let release; mock.control.statsGate = new Promise(resolve => { release = resolve; });
   await mount(); await click(button('Actions for Sidebar layout'));
   const menu = $('.sf-session-menu');
-  // A grey hash labels the ID; it is not a button.
   const id = menu.querySelector('.sf-menu-id-mark');
   assert.equal(id.querySelector('svg').dataset.icon, 'Hash'); assert.equal(id.getAttribute('aria-hidden'), 'true'); assert.equal(id.closest('button'), null);
   const loading = menu.querySelector('.sf-stats');
@@ -413,7 +404,6 @@ test('session menu figures: a skeleton while they load, then the token split and
   await act(async () => release()); await tick();
   const stats = menu.querySelector('.sf-stats');
   assert.equal(stats.hasAttribute('aria-busy'), false);
-  // Just before the toolbar's divider, after the ID line.
   assert.equal(stats.nextElementSibling.classList.contains('sf-menu-separator'), true);
   const [tokens, activity] = stats.querySelectorAll('.sf-stats-line');
   assert.equal(tokens.firstElementChild.querySelector('svg').dataset.icon, 'Coins');
@@ -423,10 +413,8 @@ test('session menu figures: a skeleton while they load, then the token split and
   assert.equal(activity.dataset.spread, 'true');
   assert.deepEqual([...activity.children].map(node => [node.querySelector('svg').dataset.icon ?? node.querySelector('svg').dataset.codicon, node.textContent]),
     [['Stopwatch', '43m'], ['Message', '12 messages'], ['Sparkles', '148 model calls'], ['Tool', '211 tool calls'], ['layers', '1 compression']]);
-  // Tooltips explain what a figure is; they never carry figures of their own.
   const tips = [...stats.querySelectorAll('.sf-stat')].map(node => node.dataset.sfTip ?? node.title);
   assert.equal(tips.length, 9); assert.ok(tips.every(tip => tip && !/\d/.test(tip)), tips.join(' | '));
-  // Reopening shows the figures at once and reads them again in the background.
   const reads = () => mock.calls.filter(call => call[1] === '/sessions/design/stats').length, before = reads();
   await dismiss(); await click(button('Actions for Sidebar layout'));
   assert.equal($('.sf-session-menu .sf-stats').hasAttribute('aria-busy'), false); assert.equal(reads(), before + 1);
@@ -439,10 +427,8 @@ test('session menu figures drop what does not apply, use the durable id, and lea
       : { tokens: { main: null, subagents: 0, hermes: 0 }, subagents: { count: 0, simultaneous: 0 }, working_seconds: 5, messages: 0, model_calls: 0, tool_calls: 0, compressions: 0 };
   };
   await mount(); await click(button('Actions for Runtime classification'));
-  // A compressed conversation is read by its durable root, like Copy session ID.
   assert.ok(mock.calls.some(call => call[1] === '/sessions/root/stats'));
   let stats = $('.sf-session-menu .sf-stats');
-  // No subagents and an unknown Hermes count: no subagent item, no Hermes item, and no bar without every part known.
   assert.deepEqual([...stats.querySelectorAll('.sf-stats-line')[0].querySelectorAll('.sf-stat:not(.sf-stat-mark)')].map(node => node.textContent), ['main 1.5M']);
   assert.equal(stats.querySelector('.sf-stats-bar'), null);
   assert.deepEqual([...stats.querySelectorAll('.sf-stats-line')[1].children].map(node => node.textContent), ['1h 2m', '1 message', '1 model call', '0 tool calls']);
@@ -489,7 +475,6 @@ test('a pinned working card keeps its Working status, stays undimmed and follows
   assert.equal(row('root').querySelector('[data-status=working]')?.textContent, 'Working');
   mock.control.metadata.sessions.root = { state: 'snoozed', pinned: true, wake_at: Math.floor(Date.now() / 1000) + 3600 };
   await refresh(); assert.equal(row('root').closest('section').getAttribute('aria-label'), 'Snoozed');
-  // Still running: the Working badge sits between the token count and the countdown.
   const meta = [...row('root').querySelector('.sf-card-meta').children].map(child => child.className);
   assert.deepEqual(meta.slice(-3), ['sf-token', 'sf-time sf-snooze-working', 'sf-time sf-snooze-time']);
   assert.equal(row('root').querySelector('.sf-snooze-working [data-status=working]')?.textContent, 'Working');
@@ -499,7 +484,6 @@ test('a pinned working card keeps its Working status, stays undimmed and follows
   await refresh(); assert.equal(row('root').closest('section').getAttribute('aria-label'), 'Pinned');
   await click(button('Actions for Runtime classification')); await click(button('Unpin'));
   assert.equal(row('root').closest('section').getAttribute('aria-label'), 'Working');
-  // The menu followed the card to Working and is still open.
   await click(button('Pin'));
   assert.equal(row('root').closest('section').getAttribute('aria-label'), 'Pinned');
   await dismiss();
@@ -553,12 +537,11 @@ test('card Snooze opens time choices and confirms organization without opening t
 });
 
 test('a moving card menu glides to its new place instead of jumping, including when its card changes shelf', async t => {
-  // A manual frame clock, the DOM's MutationObserver and popover boxes chosen per element: the first menu sits at y 0, the remounted one at y 300.
   const frames = new Map(); let handle = 0, clock = 0;
   const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame, observer: globalThis.MutationObserver, rect: window.HTMLElement.prototype.getBoundingClientRect };
   Object.assign(globalThis, { requestAnimationFrame: callback => { frames.set(++handle, callback); return handle; }, cancelAnimationFrame: id => frames.delete(id), MutationObserver: window.MutationObserver });
   const boxes = new Map();
-  // As in a browser, the box includes the translate property.
+  // Browser bounding boxes include CSS translate; the stub must do the same.
   window.HTMLElement.prototype.getBoundingClientRect = function () {
     const [x = 0, y = 0] = (this.style.translate || '').split(' ').map(part => Number.parseFloat(part) || 0), top = (boxes.get(this) ?? 0) + y;
     return { left: x, top, right: x + 300, bottom: top + 200, width: 300, height: 200, x, y: top };
@@ -568,7 +551,6 @@ test('a moving card menu glides to its new place instead of jumping, including w
   await mount();
   await click(row('design').querySelector('[aria-label="Snooze session"]'));
   const first = $('[role=dialog]');
-  // Radix places it again lower down (its anchor moved): it starts where it was and eases there.
   boxes.set(first, 120);
   await act(async () => { first.style.left = '1px'; }); await tick();
   assert.equal(first.style.translate, '0px -120px');
@@ -577,7 +559,6 @@ test('a moving card menu glides to its new place instead of jumping, including w
   assert.ok(midway > -120 && midway < 0, first.style.translate);
   await run(40);
   assert.equal(first.style.translate, '', 'the glide ends on the new place');
-  // Snoozing moves the card to Snoozed, which remounts its menu: the new one starts from the old one's place (y 120), without a second enter animation.
   const created = window.document.createElement.bind(window.document);
   window.document.createElement = (...args) => { const node = created(...args); boxes.set(node, 300); return node; };
   t.after(() => { window.document.createElement = created; });
@@ -592,7 +573,6 @@ test('a moving card menu glides to its new place instead of jumping, including w
   assert.equal(second.style.animation, '', 'and keeps the fade out for when it closes');
   await run(40);
   assert.equal(second.style.translate, '');
-  // Reduced motion: the menu goes straight to its new place.
   const media = globalThis.matchMedia; globalThis.matchMedia = () => ({ matches: true });
   t.after(() => { globalThis.matchMedia = media; });
   boxes.set(second, 500);
@@ -603,7 +583,6 @@ test('a moving card menu glides to its new place instead of jumping, including w
 });
 
 test('a menu whose card moves into a folded shelf closes, fading out in place since its anchor is hidden', async t => {
-  // The fade runs in the browser: frames, the DOM's MutationObserver and Web Animations stand in here.
   const frames = new Map(); let handle = 0;
   const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame, observer: globalThis.MutationObserver, animate: window.HTMLElement.prototype.animate };
   const fades = [];
@@ -618,9 +597,7 @@ test('a menu whose card moves into a folded shelf closes, fading out in place si
   assert.equal(mock.control.metadata.sessions.design.state, 'snoozed');
   assert.equal(button('Snoozed (2)').getAttribute('aria-expanded'), 'false');
   assert.equal($('[role=dialog]') === null, true);
-  // Whether the folded shelf mounts the card or not, it holds no open menu.
   assert.equal(row('design')?.dataset.menuOpen ?? 'false', 'false');
-  // What was shown fades out where it was: an inert copy, out of the accessibility tree.
   const ghost = $('.sf-menu-ghost');
   assert.ok(ghost, 'a fading copy of the menu');
   assert.equal(ghost.getAttribute('aria-hidden'), 'true');
@@ -632,7 +609,6 @@ test('a menu whose card moves into a folded shelf closes, fading out in place si
   assert.equal(fade.options.duration, 150);
   await act(async () => { fade.end(); }); await tick();
   assert.equal($('.sf-menu-ghost') === null, true, 'removed once faded');
-  // A card moving into a shown shelf takes its menu along: nothing is left behind.
   await click(button('Snoozed (2)'));
   await click(row('readme').querySelector('[aria-label="Snooze session"]'));
   await click(button('In 1 hour'));
@@ -640,7 +616,7 @@ test('a menu whose card moves into a folded shelf closes, fading out in place si
   assert.ok($('[role=dialog]'));
   assert.equal($('.sf-menu-ghost') === null, true);
   await dismiss();
-  // The test popover closes by unmounting, which leaves a copy too: finish every fade so none outlives the test.
+  // Draining the fades also covers the ghost left by the mock's unmount on dismissal.
   await act(async () => { for (const item of fades) item.end(); }); await tick();
   assert.equal($('.sf-menu-ghost') === null, true);
 });
@@ -656,7 +632,6 @@ test('snooze countdown rounds to one whole unit with no left suffix or past dura
 for (const status of ['working', 'starting', 'running children', 'waiting', 'unknown']) test(`snooze and Unsnooze allow ${status} without native execution changes; Archive remains guarded`, async () => {
   const worker = mock.control.live.find(item => item.id === 'runtime-worker');
   worker.status = status === 'running children' ? 'idle' : status === 'unknown' ? 'working' : status;
-  // A prompt sent while the agent builds: "starting" with its in-flight turn.
   if (status === 'starting') worker.turn_started_at = Date.now() / 1000 - 30;
   if (status === 'running children') worker.running_subagents = 1;
   if (status === 'unknown') mock.control.runtimeError = true;
@@ -678,14 +653,11 @@ for (const status of ['working', 'starting', 'running children', 'waiting', 'unk
     assert.equal(countdown.firstElementChild.getAttribute('aria-hidden'), 'true');
     assert.equal(countdown.lastElementChild.className, 'sf-snooze-duration');
     assert.equal(Boolean(countdown.querySelector('.sf-status')), false, 'the countdown replaces the age, never carries a badge');
-    // Still running on the Snoozed shelf: Working stays visible beside the countdown.
     assert.match(row('root').querySelector('.sf-snooze-working [data-status=working]')?.textContent ?? '', /^Working(\d+[smh].*)?$/);
   } else {
     assert.equal(row('root').closest('section'), shelf('Ready'), 'input/unknown safety remains visible');
     assert.equal(row('root').querySelector('.sf-snooze-time') === null, true);
   }
-  // The menu stayed open on the card, now showing its snooze.
-  // The existing snooze is one line: wake time, time left, then Unsnooze, the menu's first enabled action.
   const information = all('form > .sf-snooze-info');
   assert.equal(information.length, 1);
   assert.equal($('form button:not(:disabled)'), button('Unsnooze'));
@@ -728,7 +700,6 @@ test('snooze rows lead with their icon outside the buttons, the preset time unde
   assert.deepEqual(leads.map(node => node.querySelector('svg')?.dataset.icon), ['Clock', 'Calendar', 'CalendarCog']);
   assert.equal(leads[1].querySelector('small').textContent, '9:00');
   for (const node of leads) assert.equal(node.closest('button'), null, 'row icons sit outside the buttons');
-  // Five or six choices depending on the weekday (Sunday and Monday merge two day choices); none carries an icon.
   const choices = [...dialog.querySelectorAll('.sf-snooze-choice')];
   assert.ok(choices.length >= 5, `the hour and day choices are shown (${choices.length})`);
   assert.equal(choices.filter(node => node.querySelector('svg') !== null).length, 0, 'choices carry no icon of their own');
@@ -738,7 +709,7 @@ test('snooze rows lead with their icon outside the buttons, the preset time unde
 });
 
 test('snooze choices: +1h/+2h/+4h, then +1 day, Monday and +1 week, each over its wake time or date; Monday persists next Monday at 09:00 without a toast or opening a session', async () => {
-  // A Friday afternoon, so the three day choices are distinct whatever the real weekday is.
+  // Use Friday so none of the day presets coincide.
   const realNow = Date.now, now = new Date('2026-11-13T14:32:00').getTime(); Date.now = () => now;
   try {
     await mount();
@@ -746,7 +717,6 @@ test('snooze choices: +1h/+2h/+4h, then +1 day, Monday and +1 week, each over it
     await click(row('design').querySelector('[aria-label="Snooze session"]'));
     const choices = [...$('[role=dialog]').querySelectorAll('.sf-snooze-choice')];
     assert.deepEqual(choices.map(node => node.getAttribute('aria-label')), ['In 1 hour', 'In 2 hours', 'In 4 hours', 'Tomorrow at 9:00', 'Monday at 9:00', 'In 1 week at 9:00']);
-    // Two visible lines per button: the hour buttons show their wake time alone, on the 24-hour clock, the day buttons their date.
     const wakeAt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
     const weekday = new Intl.DateTimeFormat(undefined, { weekday: 'short' }), day = date => `${weekday.format(date)} ${date.getDate()}`;
     assert.deepEqual(choices.map(node => [node.querySelector('.sf-snooze-label').textContent, node.querySelector('.sf-snooze-detail').textContent]), [
@@ -796,7 +766,7 @@ test('only the card that last opened a menu mounts a popover', async () => {
   assert.deepEqual(holders(), ['design']);
   assert.equal(row('design').querySelector('[aria-label="Snooze session"]').dataset.state, 'open');
   await dismiss();
-  // The card keeps its closed popover so focus can return to the trigger; no other card gains one.
+  // Keep the closed popover mounted so Radix can restore focus to its trigger.
   assert.deepEqual(holders(), ['design']);
   assert.equal(row('design').querySelector('[aria-label="Snooze session"]').dataset.state, 'closed');
   await click(button('Actions for Release notes'));
@@ -814,7 +784,6 @@ test('menu triggers and their owning card retain open state until dismissal or s
     await act(async () => $('[role=dialog]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     assert.equal(trigger.getAttribute('aria-expanded'), 'false');
   }
-  // The card mounts the shared menu around its trigger on the first open, so the button is looked up again rather than held.
   const trigger = () => row('design').querySelector('[aria-label="Snooze session"]');
   await click(trigger());
   assert.equal(trigger().getAttribute('aria-expanded'), 'true'); assert.equal(row('design').dataset.menuOpen, 'true');
@@ -828,7 +797,6 @@ test('menu triggers and their owning card retain open state until dismissal or s
   await click(button('Actions for Sidebar layout'));
   assert.equal(row('design').dataset.menuOpen, 'true');
   assert.equal(button('Pin').querySelector('svg').dataset.icon, 'Pin');
-  // Actions keep the menu open, even when the card moves to another shelf, and show their reverse.
   await click(button('Pin'));
   assert.equal(row('design').closest('section'), shelf('Pinned'));
   assert.equal(row('design').dataset.menuOpen, 'true'); assert.ok(button('Unpin'));
@@ -862,7 +830,6 @@ test('React hover snooze preset and custom validation, no redundant context Rest
   assert.equal(button('Unsnooze'), undefined);
   await dismiss();
   await click(row('design').querySelector('[aria-label="Snooze session"]')); await click(button('Unsnooze')); assert.equal(row('design').closest('section'), shelf('Ready'));
-  // The snooze menu followed its card back to Ready and is still open.
   assert.equal(row('design').dataset.menuOpen, 'true'); assert.equal(button('Unsnooze'), undefined);
   await input($('input[type=datetime-local]'), '2020-01-01T12:00');
   assert.equal(button('Snooze until chosen time'), undefined);
@@ -915,7 +882,7 @@ test('React polls overlapping a plugin write retry instead of reporting Supersed
   await tick(); await tick();
   const saving = controller.mutate(flow.captureScope(), 'design', { action: 'pin' });
   await started;
-  // Do not await the refetch: it only settles once retries outlive the held writer.
+  // Awaiting the refetch here would block the held writer that lets its retries settle.
   await act(async () => { void mock.queryClient.invalidateQueries({ queryKey: flow.scopeKey(flow.captureScope()) }); }); await tick(); await tick();
   const errors = /Superseded|Session list failed|saving a change|backend unavailable|Archives unavailable/;
   assert.doesNotMatch(document.body.textContent, errors);
@@ -1072,7 +1039,6 @@ test('async route discovery fences list/new across switches and ABA', async () =
       const pending = method === 'list' ? c.list(original) : c.newChat(original);
       current = aba ? { ...original, epoch: 3 } : { ...original, connectionId: 'b', epoch: 2 };
       finish([{ connectionId: 'a', profile: 'default' }]);
-      // list sends its GET alongside discovery, before the switch; its answer is discarded and no fallback listing or chat follows.
       await assert.rejects(pending, /Source\/profile changed/); assert.deepEqual(effects, method === 'list' ? ['rest'] : []); c.dispose();
     }
   }
@@ -1118,7 +1084,7 @@ test('a local scope (no connection id) owns the focus Desktop attributes to the 
 });
 
 test('a route whose target profile is empty serves the scope\'s own profile: /runtime naming it is accepted, one naming the empty profile refused', async () => {
-  // An empty targetProfile means "no other target", like an absent one; only `||` gives that, `??` would expect the empty profile.
+  // Desktop uses an empty targetProfile for the current profile, so nullish coalescing is not equivalent to a truthiness check.
   const scope = { connectionId: 'source-a', profile: 'own', epoch: 3 };
   for (const [profile, accepted] of [['own', true], ['', false]]) {
     const c = flow.createController({ rest: async () => ({ profile, sessions: [] }) }, mock.queryClient, { capture: () => scope, routes: async () => [{ ...scope, targetProfile: '' }], host: {} });
@@ -1185,7 +1151,6 @@ test('card metadata uses native project, provider and token totals without model
   assert.equal(card.querySelector('.sf-project-name').textContent, 'hermes-t3sidebar');
   assert.equal(card.querySelector('.sf-token').textContent, '2K');
   assert.ok(card.querySelector('[data-provider-mark="openai-codex"]'));
-  // Pinned cards carry no pin of their own: the group shows one.
   assert.deepEqual([...row('pinned').querySelector('.sf-project').children].map(el => el.className), ['sf-project-icon', 'sf-project-name']);
   assert.equal(shelf('Pinned').querySelectorAll(':scope > .sf-pinned-mark').length, 1);
   assert.equal(flow.compactTokens({ input_tokens: 1000, output_tokens: 250 }), '1K');
@@ -1197,7 +1162,6 @@ test('native project icon identifiers render as Codicons while emoji and pin ord
   mock.control.rows[1].project.icon = 'tools';
   mock.control.rows[1].project.color = '#123456';
   mock.control.rows[2].project = { name: 'Home', is_home: true, icon: null };
-  // A pinned card outside Pinned (snoozed) keeps its own pin, after the project icon.
   mock.control.metadata.sessions.snoozed.pinned = true;
   await mount();
   assert.ok(row('design').querySelector('.sf-project-icon [data-codicon="tools"]'));
@@ -1225,7 +1189,6 @@ test('missing project/provider/tokens remain neutral even when model resembles a
 test('provider icons stay absent until a supported concrete provider arrives and clear when it is lost', async () => {
   mock.control.rows[1].provider = null;
   await mount();
-  // Bundled marks cover Hermes provider ids and registry aliases; providers without a published mark (Ramp Router) show none.
   const supported = ['openai-codex', 'anthropic', 'gemini', 'openai-api', 'vertex', 'nous', 'deepseek', 'fw', 'solar', 'openrouter', 'xai-oauth', 'dashscope-cn', 'muse'];
   for (const provider of [null, '', 'auto', 'unknown', 'unsupported-provider', 'constructor', '__proto__', 'hasOwnProperty', 'router', ...supported, null]) {
     mock.control.rows[1].provider = provider;
@@ -1248,7 +1211,7 @@ test('cron excluded from recent, extra, organized, runtime and SDK fallback rows
 
 test('empty Pinned has no cards or heading while Ready and all secondary categories remain', async () => {
   mock.control.metadata.sessions.pinned.pinned = false; await mount();
-  // It stays mounted (zero height in CSS) so its last card can animate out. Compare scalars: a jsdom element in an assertion diff exhausts the heap.
+  // Compare scalars; formatting a jsdom element in a failed assertion can exhaust the heap.
   assert.equal(shelf('Pinned').dataset.populated, 'false');
   assert.equal(shelf('Pinned').querySelectorAll('.sf-row, .sf-section-toggle, .sf-empty').length, 0);
   for (const name of ['Ready', 'Working', 'Snoozed', 'Archived']) assert.ok(shelf(name));
@@ -1331,7 +1294,6 @@ test('legacy completion metadata never classifies native archives or migrates hi
   assert.deepEqual(sections.archived.map(r => r.id), ['native']);
   await mount();
   assert.equal(row('legacy').closest('section')?.getAttribute('aria-label'), 'Ready');
-  // The drafts sync is the only POST a mount makes; it writes no session metadata.
   assert.equal(mock.calls.some(c => c[0] === 'requestProfile' && c[2] === 'session.archive' || c[0] === 'rest' && c[2]?.method === 'POST' && c[1] !== '/drafts/sync'), false);
   assert.doesNotMatch(document.body.textContent, /\bsettle(?:d)?\b/i);
   await click(button('Actions for Sidebar layout')); assert.doesNotMatch($('[role=dialog]').textContent, /\bsettle(?:d)?\b/i);
@@ -1354,7 +1316,7 @@ test('archives created elsewhere appear without plugin metadata and retain rich 
 });
 
 test('native archive edits the durable root through the companion with explicit true/false, after reading the stored flag', async () => {
-  // Desktop's gateway protocol refuses the session.archive RPC for a session this window has not opened; the companion edits through core HTTP.
+  // Desktop refuses session.archive and session.title for sessions the window has not opened, even if a runtime is live.
   controller = flow.createController(mock.ctx); const scope = flow.captureScope();
   const archived = await controller.mutate(scope, 'root', { action: 'archive' });
   assert.deepEqual(archived, { archived: true, before: false });
@@ -1545,7 +1507,7 @@ test('a shown Usage or Limits page unselects the focused card, keeps its Done an
     await show(null);
     assert.deepEqual([current(), footerCurrent()], [['design'], []], 'leaving the page reselects the chat');
     assert.deepEqual(mock.control.metadata.completions, {}, 'the chat shown again acknowledges its result');
-    // A focused session tile beside the page is the chat in front of the user, as in the native sidebar.
+    // Desktop treats a focused session tile beside a plugin page as the foreground chat.
     await show('limits');
     assert.deepEqual([current(), footerCurrent()], [[], ['/t3sidebar-limits']]);
     await act(async () => mock.host.state.focusedSessionId.set('runtime-tile')); await tick();
@@ -1614,7 +1576,6 @@ test('a failed marker acknowledgment notice clears once a later acknowledgment s
   const observer = new window.MutationObserver(() => { for (const note of document.querySelectorAll('.sf-strip li[data-error=true]')) if (notices.at(-1) !== note.textContent) notices.push(note.textContent); });
   observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   try {
-    // The failed write refreshes metadata, which retries the acknowledgment; that success must retire the notice.
     await act(async () => mock.host.state.focusedStoredSessionId.set('readme')); await tick(); await tick();
     assert.ok(notices.some(text => /Done marker could not be acknowledged: fixture write failed/.test(text)));
     assert.deepEqual(mock.control.metadata.completions, {});
@@ -1641,7 +1602,7 @@ test('backend unread shows Done and clears on successful native open; Input and 
   assert.equal(row('readme').dataset.unread, 'true');
   assert.equal(row('approval').querySelector('.sf-status').dataset.status, 'input');
   assert.equal(row('root').querySelector('.sf-status').dataset.status, 'working');
-  // Status glyphs are plugin-owned: the Desktop SDK has no CircleCheck/AlarmClock/CircleDashed exports to fall back on.
+  // The Desktop SDK does not export CircleCheck, AlarmClock, or CircleDashed.
   for (const id of ['readme', 'approval', 'root']) {
     const status = row(id).querySelector('.sf-status'), glyph = status.firstElementChild;
     assert.equal(glyph.tagName.toLowerCase(), 'svg', id);
@@ -1701,7 +1662,6 @@ test('context menu copies durable ID and filters by exact session project withou
   const text = $('[role=dialog]').textContent;
   assert.doesNotMatch(text, /Archive|Snooze ·|Custom snooze/);
   await click(button('Copy session ID')); assert.ok(mock.calls.some(call => call[0] === 'clipboard' && call[1] === 'root'));
-  // Copy answers with a check mark and keeps the menu open.
   assert.ok(button('Copied')); assert.equal(button('Copied').classList.contains('sf-copied'), true); assert.ok($('[role=dialog]'));
   await click(button('Actions for Release notes')); await click(button('Project')); await click(button('Filter for /projects/docs'));
   assert.ok(row('readme')); assert.equal(row('design') === null, true);
@@ -1722,10 +1682,9 @@ test('Rename with AutoTitler stays visible but disabled unless the backend regis
   await mount(); await click(button('Actions for Sidebar layout'));
   const action = button('Rename with AutoTitler');
   assert.equal(action.disabled, true);
-  // The reason stays on hover (the wrapper, since a disabled button takes no pointer events) and in the button's description.
+  // The tooltip belongs on a wrapper because the disabled button takes no pointer events.
   assert.match(action.closest('.sf-tip-wrap').dataset.sfTip || '', /not available/); assert.match(action.getAttribute('aria-description') || '', /not available/);
   await dismiss();
-  // An unknown plugin list (discovery error) must not be read as available.
   mock.control.autotitler = true; mock.control.pluginDiscoveryError = 'fixture discovery failed';
   await act(async () => mock.queryClient.removeQueries({ queryKey: [...flow.scopeKey(flow.captureScope()), 'autotitler'] }));
   await click(button('Actions for Sidebar layout'));
@@ -1762,7 +1721,6 @@ test('Rename with AutoTitler reports skipped, foreign and switched-source result
 });
 
 test('Rename of a live session writes its stored row through the companion, never the session.title RPC', async () => {
-  // Desktop's gateway protocol refuses session.title for a session this window has not opened, live or not.
   await mount(); await click(button('Actions for Runtime classification')); assert.equal(button('Rename').disabled, false);
   await click(button('Rename')); await input($('input[aria-label="Session title"]'), 'Renamed runtime'); await click(button('Save rename'));
   assert.equal(row('root').querySelector('.sf-row-title').textContent, 'Renamed runtime');
@@ -1820,7 +1778,7 @@ test('composer presence is boolean-only, text-trimmed, read-only and exact open-
   mock.control.mountedDrafts.tip = '';
   assert.equal(await controller.hasDraft(scope, item), false, 'mounted empty overrides stash');
   delete mock.control.mountedDrafts.tip;
-  mock.control.drafts.tip = ''; // Attachment-only composer has no textual draft.
+  mock.control.drafts.tip = '';
   assert.equal(await controller.hasDraft(scope, item), false, 'attachments alone are not exposed as text');
   assert.equal(await controller.hasDraft(scope, { id: 'missing' }), false);
   mock.control.draftError = true;
@@ -1920,8 +1878,7 @@ test('React draft focus entering/leaving refetches only affected cards and confi
   assert.equal(row('design').dataset.hasDraft, 'true'); assert.equal(row('readme').dataset.hasDraft, 'true');
   assert.equal(row('design').dataset.current, 'false'); assert.equal(row('readme').dataset.current, 'true');
   const after = counts();
-  // Leaving design: its card's refetch, plus the draft sync's last read of the session just left (before Desktop's prune can erase it).
-  // Entering readme: its card's refetch, the draft sync's entry check, and the first of its local 2 s comparisons.
+  // The extra read on departure captures the draft before Desktop can prune it.
   assert.equal(after.design, before.design + 2); assert.equal(after.readme, before.readme + 3); assert.equal(after.approval, before.approval);
   for (const query of draftQueries()) {
     const observer = query.getObserversCount() ? query.observers[0] : null;
@@ -1963,7 +1920,6 @@ async function remount() {
 test('fold preferences survive remount/reconnect but remain source and profile scoped', async () => {
   await mount();
   for (const label of ['Working', 'Snoozed', 'Archived']) await click(button(`${label} (1)`));
-  // Besides folds, plugin storage holds only the drafts sync state.
   const folds = () => [...mock.storageData].filter(([key]) => key.startsWith('["folds"'));
   assert.equal(folds().length, 1);
   const [key, raw] = folds()[0];
@@ -2102,7 +2058,6 @@ test('pin, snooze and restore are reversed through ordinary actions without any 
   const noUndo = () => { assert.equal(button('Undo'), undefined); assert.equal(button('Dismiss undo'), undefined); assert.equal($('.sf-undo') === null, true); };
   await click(button('Actions for Sidebar layout')); await click(button('Pin'));
   assert.equal(row('design').closest('section'), shelf('Pinned')); noUndo();
-  // The menus stay open on the moved card, so the reverse action is one click away.
   await click(button('Unpin'));
   assert.equal(row('design').closest('section'), shelf('Ready')); noUndo();
   await dismiss();
@@ -2137,7 +2092,6 @@ test('empty Ready has no catch-up message while a no-match project filter retain
   mock.control.rows = mock.control.rows.filter(r => r.id === 'archived'); mock.control.live = [];
   await mount(); assert.doesNotMatch(shelf('Ready').textContent, /All caught up|No sessions/);
   await click(button('Filter sessions'));
-  // A known project disappears from the loaded data after it has been selected.
   await click(button('Filter by Synthetic Sidebar'));
   mock.control.rows = []; await refresh();
   assert.match(document.body.textContent, /No matching sessions/);
@@ -2153,7 +2107,6 @@ test('alarm icons mark snooze controls and snoozed cards; Working shows the back
   assert.equal(working.dataset.status, 'working');
   assert.equal(working.querySelector('.sf-working-duration').textContent, '1h 2m');
   assert.equal(working.querySelector('.sf-working-duration').getAttribute('aria-hidden'), 'true');
-  // Without any start, Working keeps its spinner and (screen-reader) label only.
   delete mock.control.metadata.runs.root; await refresh();
   assert.equal(row('root').querySelector('.sf-status').textContent, 'Working');
   assert.equal(row('root').querySelector('.sf-sr').textContent, 'Working');
@@ -2174,22 +2127,18 @@ test('Working time prefers the native in-flight turn, keeps a subagent parent on
   const run = { started_at: 100, ended_at: 160 }, open = { started_at: 260, ended_at: null };
   assert.equal(flow.workingSince('idle', [{ status: 'working', turn_started_at: 300 }], open), null);
   assert.equal(flow.workingSince('working', [{ status: 'working', turn_started_at: 300 }, { status: 'starting', turn_started_at: 250 }], open), 250);
-  // Authority runtimes have no native start: use the hook's open turn, never the previous finished one.
+  // Authority runtimes can omit the native start, leaving only the turn recorded by the hook.
   assert.equal(flow.workingSince('working', [{ status: 'working', turn_started_at: null }], open), 260);
   assert.equal(flow.workingSince('working', [{ status: 'working' }], run), null);
-  // An idle parent kept Working by subagents counts from its last turn, even after that turn ended.
   assert.equal(flow.workingSince('working', [{ status: 'idle', running_subagents: 2 }], run), 100);
   assert.equal(flow.workingSince('working', [{ status: 'idle', running_subagents: 2 }], undefined), null);
-  // Awaited background processes keep an idle session Working from its last turn, like subagents.
   assert.equal(flow.workingSince('working', [{ status: 'idle', awaiting_processes: true }], run), 100);
 });
 test('Working time keeps the user work start across automatic wake-ups', () => {
   const pending = { started_at: 100, ended_at: 160, pending: true }, continued = { started_at: 100, ended_at: null, pending: false };
-  // Before the hook sees the wake-up turn, and once it has kept the start.
   assert.equal(flow.workingSince('working', [{ status: 'working', turn_started_at: 300 }], pending), 100);
   assert.equal(flow.workingSince('working', [{ status: 'working', turn_started_at: 300 }], continued), 100);
   assert.equal(flow.workingSince('working', [{ status: 'working' }], pending), 100);
-  // A user turn the hook restarted counts from the earlier native start.
   assert.equal(flow.workingSince('working', [{ status: 'working', turn_started_at: 300 }], { started_at: 301, ended_at: null, pending: false }), 300);
   assert.equal(flow.validState({ version: 1, sessions: {}, runs: { a: pending } }).runs.a.pending, true);
   assert.throws(() => flow.validState({ version: 1, sessions: {}, runs: { a: { ...pending, pending: 1 } } }), /Invalid turn start/);
@@ -2202,7 +2151,6 @@ test('awaited background processes count as Working; unknown or false do not', (
     assert.equal(sections[section][0]?.key, 'root', String(awaiting_processes));
     assert.equal(sections[section][0].status, awaiting_processes ? 'working' : 'idle');
   }
-  // Input still wins over background work.
   assert.equal(flow.buildSections(rows, { sessions: {} }, [{ session_key: 'root', status: 'waiting', awaiting_processes: true }], { now: 100 }).active[0].status, 'waiting');
 });
 
@@ -2215,12 +2163,10 @@ test('Working badge: solid ring for the conversation turn, dashed otherwise, a +
   assert.deepEqual(pick(card({ status: 'idle', running_subagents: 1 })), { working: true, main: false, subagents: 1, detail: '1 subagent running' });
   assert.deepEqual(pick(card({ status: 'idle', running_subagents: 0, awaiting_processes: true })), { working: true, main: false, subagents: 0, detail: 'Waiting on a background command' });
   assert.deepEqual(pick(card({ status: 'working', running_subagents: null })), { working: true, main: true, subagents: null, detail: null });
-  // A repeated runtime counts once; separate runtimes of one lineage add up; a runtime with no count is skipped.
   const lineage = [{ id: 'root', _lineage_ids: ['tip'], last_active: 10 }];
   const live = [{ id: 'a', session_key: 'root', status: 'idle', running_subagents: 2 }, { id: 'a', session_key: 'root', status: 'idle', running_subagents: 2 },
     { id: 'b', session_key: 'tip', status: 'working', running_subagents: 1 }, { id: 'c', session_key: 'tip', status: 'idle', running_subagents: null }];
   assert.equal(flow.buildSections(lineage, { sessions: {} }, live, { now: 100 }).working[0].workingSubagents, 3);
-  // Idle cards carry no Working fields.
   assert.deepEqual(pick(flow.buildSections(rows, { sessions: {} }, [{ session_key: 'root', status: 'idle', running_subagents: 0 }], { now: 100 }).active[0]),
     { working: false, main: false, subagents: null, detail: null });
 
@@ -2235,10 +2181,8 @@ test('Working badge: solid ring for the conversation turn, dashed otherwise, a +
   };
   assert.deepEqual(badge('root'), { agent: 'true', glyph: 1, count: '+2', label: 'Working: Agent working · 2 subagents running', title: 'Agent working · 2 subagents running' });
   assert.deepEqual(badge('design'), { agent: 'false', glyph: 8, count: null, label: 'Working: Waiting on a background command', title: 'Waiting on a background command' });
-  // The count is unreadable on a later successful poll: the last known value stays on screen.
   mock.control.live.find(item => item.id === 'runtime-worker').running_subagents = null; await refresh();
   assert.deepEqual(badge('root'), { agent: 'true', glyph: 1, count: '+2', label: 'Working: Agent working · 2 subagents running', title: 'Agent working · 2 subagents running' });
-  // A runtime that never reported a count shows only its elapsed time, without a ring that could mislead.
   mock.control.live = mock.control.live.filter(item => item.id !== 'runtime-design');
   mock.control.live.push({ id: 'runtime-design-rebuilt', session_key: 'design', status: 'idle', running_subagents: null, awaiting_processes: true }); await refresh();
   assert.deepEqual(badge('design'), { agent: null, glyph: 0, count: null, label: 'Working', title: 'working' });
@@ -2265,7 +2209,6 @@ test('compaction draws the pinched ring in detailed mode only, keeps +N and the 
   assert.equal(flow.workingDetail(card({ compacting: true, running_subagents: 2 })), 'Compacting context · 2 subagents running');
   assert.equal(flow.workingDetail(card({ compacting: true, running_subagents: null })), 'Compacting context');
   for (const compacting of [false, null, undefined]) assert.equal(card({ compacting, running_subagents: 0 }).workingCompacting, false, String(compacting));
-  // Idle rows never carry a compaction, whatever the runtime says.
   assert.equal(flow.buildSections(rows, { sessions: {} }, [{ session_key: 'root', status: 'idle', compacting: true }], { now: 100 }).active[0].workingCompacting, false);
 
   const worker = mock.control.live.find(item => item.id === 'runtime-worker');
@@ -2276,7 +2219,6 @@ test('compaction draws the pinched ring in detailed mode only, keeps +N and the 
     return { compacting: status.dataset.compacting ?? null, paths: [...status.querySelectorAll('svg path')].map(path => path.getAttribute('d')).length, count: status.querySelector('.sf-subagents')?.textContent ?? null,
       label: status.querySelector('.sf-sr').textContent, title: row('root').querySelector('.sf-open').dataset.sfTip.split('\n').at(-1) };
   };
-  // Default mode stays T3 Code's single dashed icon.
   assert.deepEqual(badge(), { compacting: null, paths: 8, count: null, label: 'Working', title: 'working' });
   mock.storageData.set('working-details', 'true'); await remount();
   assert.deepEqual(badge(), { compacting: 'true', paths: 6, count: '+2', label: 'Working: Compacting context · 2 subagents running', title: 'Compacting context · 2 subagents running' });

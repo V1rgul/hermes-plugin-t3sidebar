@@ -1,7 +1,3 @@
-"""Composer drafts in the plugin's own store, through the one sync route Desktop calls.
-
-Every test uses a scratch plugin store and an injected clock; Hermes's session store is never opened except where a fixture stands in for it.
-"""
 
 from contextlib import closing, contextmanager
 import json
@@ -35,11 +31,9 @@ class DraftSync(unittest.TestCase):
 		self.addCleanup(self.temp.cleanup)
 		self.path = Path(self.temp.name) / "plugin-data/hermes-t3sidebar/state.sqlite3"
 		self.now = 1800000000.0
-		# Drafts never open Hermes's session store; kept to see that nothing tries.
 		opener = patch.object(backend, "open_session_db", side_effect=RuntimeError("no session store in this fixture"))
 		self.opener = opener.start()
 		self.addCleanup(opener.stop)
-		# The served profile's store location, so the project catalog beside it is the fixture's, never a real home's.
 		self.hermes_home = Path(self.temp.name) / "hermes-home"
 		located = patch.object(backend, "session_db_path", return_value=self.hermes_home / "state.db")
 		located.start()
@@ -50,7 +44,6 @@ class DraftSync(unittest.TestCase):
 		self.addCleanup(self.client.close)
 
 	def sync(self, since=0, changes=(), sent_at=None):
-		# A client whose clock runs a day ahead of the server: only the distance between edited_at and sent_at matters.
 		sent_at = self.now + 86400 if sent_at is None else sent_at
 		body = {"since": since, "sent_at": sent_at, "changes": [{"edited_at": sent_at, **change} for change in changes]}
 		response = self.client.post(f"{PREFIX}/drafts/sync", json=body)
@@ -75,7 +68,6 @@ class DraftSync(unittest.TestCase):
 		(draft,) = first["drafts"]
 		self.assertEqual((draft["text"], draft["cwd"], draft["seq"], draft["edited_at"]), ("Fix the pump\n", "/work/robot", 1, self.now))
 		self.assertEqual(draft["project"]["name"], "robot")
-		# Another client's first sync: its own change comes back with the first client's; later syncs carry only what changed after their cursor.
 		other = self.sync(changes=[{"session_id": "b", "text": "Other"}])
 		self.assertEqual(self.texts(other), {"a": "Fix the pump\n", "b": "Other"})
 		self.assertEqual(self.texts(self.sync(since=first["cursor"])), {"b": "Other"})
@@ -88,18 +80,15 @@ class DraftSync(unittest.TestCase):
 		update = self.sync(since=cursor)
 		self.assertEqual(self.texts(update), {"a": None})
 		self.assertIsNone(update["drafts"][0]["project"])
-		# A fresh client is not told about drafts that no longer exist.
 		self.assertEqual(self.sync()["drafts"], [])
 
 	def test_the_most_recent_edit_wins_by_its_age_capped_to_one_slot(self):
 		self.sync(changes=[{"session_id": "a", "text": "edited 5 s ago", "edited_at": 995.0}], sent_at=1000.0)
-		# Arrives later but was typed 20 s before sending: older, so it loses, and the current text comes back.
 		lost = self.sync(changes=[{"session_id": "a", "text": "edited 20 s ago", "edited_at": 50.0}], sent_at=70.0)
 		self.assertEqual(self.texts(lost), {"a": "edited 5 s ago"})
 		self.now += 3
 		self.sync(changes=[{"session_id": "a", "text": "just now"}])
 		self.assertEqual(self.texts(self.sync()), {"a": "just now"})
-		# An age beyond one slot (a skewed or long-offline clock) counts as the start of the slot.
 		self.now += SLOT + 1
 		self.sync(changes=[{"session_id": "a", "text": "claims a week", "edited_at": 0.0}], sent_at=7 * 86400.0)
 		latest = self.sync()["drafts"][0]
@@ -143,12 +132,9 @@ class DraftSync(unittest.TestCase):
 		self.hermes_home.mkdir()
 		with closing(projects_db.connect(self.hermes_home / "projects.db")) as conn:
 			pid = projects_db.create_project(conn, name="Robot", folders=["/work/robot"])
-		# setUp makes opening the session store fail: the catalog is read beside it all the same.
 		project = self.sync(changes=[{"session_id": "a", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
 		self.assertEqual((project["id"], project["name"], project["cwd"]), (pid, "Robot", "/work/robot"))
-		# Not even an attempt whose failure the route would swallow: only the store's path is needed.
 		self.opener.assert_not_called()
-		# An unreadable catalog still lists the draft, with a project derived from its folder alone.
 		(self.hermes_home / "projects.db").write_bytes(b"not a database")
 		drafts = self.sync(changes=[{"session_id": "b", "text": "y", "cwd": "/work/robot/firmware"}])["drafts"]
 		project = next(draft for draft in drafts if draft["session_id"] == "b")["project"]
@@ -160,7 +146,6 @@ class DraftSync(unittest.TestCase):
 		self.hermes_home.mkdir()
 		with closing(projects_db.connect(self.hermes_home / "projects.db")) as conn:
 			pid = projects_db.create_project(conn, name="Robot", folders=["/work/robot"])
-		# Decided, not accidental: drafts need only the store's location, so a fresh profile's catalog applies before its store exists or is initialized.
 		found = {}
 		for case, sid in (("missing", "a"), ("empty", "b")):
 			if case == "empty":
@@ -195,11 +180,10 @@ class DraftSync(unittest.TestCase):
 
 
 class IntegrationFixture(unittest.TestCase):
-	"""``tests/backend_fixture.py``, the real HTTP companion the Node integration tests start, serves its own scratch native store, project catalog and Limits store, never those of the Hermes home it inherits. It does not scope the process home: ``/environment`` still reports it."""
+	"""The integration fixture isolates stores and the project catalog, not the process home that /environment reports."""
 
 	@contextmanager
 	def fixture(self, temp, ambient):
-		"""Start the fixture with ``ambient`` as the inherited Hermes home; yields ``call(path, body=None)`` -> (status, JSON)."""
 		env = dict(os.environ, HERMES_HOME=str(ambient), HOME=temp, CLAUDE_CONFIG_DIR=str(Path(temp) / "claude"))
 		fixture = Path(__file__).resolve().parent / "backend_fixture.py"
 		process = subprocess.Popen([sys.executable, str(fixture)], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
@@ -223,7 +207,6 @@ class IntegrationFixture(unittest.TestCase):
 						with error:
 							return error.code, json.load(error)
 					except URLError:
-						# The port is bound before the server listens on it.
 						if time.monotonic() > deadline:
 							raise
 						time.sleep(0.05)
@@ -241,7 +224,6 @@ class IntegrationFixture(unittest.TestCase):
 		from hermes_cli import projects_db
 
 		with tempfile.TemporaryDirectory(prefix="t3-ambient-") as temp:
-			# A synthetic home the process inherits, whose catalog registers the very folder of the fixture's sessions.
 			ambient = Path(temp) / "ambient"
 			ambient.mkdir()
 			with closing(projects_db.connect(ambient / "projects.db")) as connection:
@@ -259,7 +241,6 @@ class IntegrationFixture(unittest.TestCase):
 		from test_usage_limits import account, codex, limits, window
 
 		with tempfile.TemporaryDirectory(prefix="t3-ambient-") as temp:
-			# A synthetic inherited home whose plugin data holds a sampled account the fixture must never show.
 			ambient = Path(temp) / "ambient"
 			now = time.time()
 			limits.LimitsStore(ambient / "plugin-data/hermes-t3sidebar/usage-limits.sqlite3").record(

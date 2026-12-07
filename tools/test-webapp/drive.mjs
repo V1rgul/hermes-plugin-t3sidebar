@@ -1,14 +1,12 @@
-// Runs one step in the worktree's test browser (t3webapp.sh browser) over its CDP port, like a call to an interactive browser tool: the browser, its page and its profile outlive every call, and each worktree's browser has its own port, so worktrees are driven in parallel.
-// Usage: t3webapp.sh drive '<async function body>'. The body gets page, context and shot(name), which saves a screenshot and returns its path; a returned value is printed (strings as is, anything else as JSON). `node drive.mjs --chromium` prints the Chromium t3webapp.sh browser starts.
 import { access, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 
-// The browser smoke test's rule: the explicit path, the pinned Playwright Chromium, else the newest one already in the cache, never a download.
+// Match the browser smoke test's executable selection without downloading a browser.
 async function executable() {
 	if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) return process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-	try { await access(chromium.executablePath()); return chromium.executablePath(); } catch (_) { /* inspect the existing cache */ }
+	try { await access(chromium.executablePath()); return chromium.executablePath(); } catch (_) {  }
 	const cache = join(homedir(), '.cache', 'ms-playwright');
 	try {
 		for (const name of (await readdir(cache)).filter(name => name.startsWith('chromium-')).sort().reverse()) {
@@ -49,7 +47,7 @@ try {
 	console.error(error?.stack || String(error));
 	code = 1;
 } finally {
-	// A browser reached over CDP is only disconnected: its default context, pages and process stay.
+	// Closing a Playwright CDP connection disconnects this client without stopping the browser.
 	await browser.close();
 }
 process.exit(code);

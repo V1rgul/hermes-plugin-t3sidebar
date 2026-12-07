@@ -1,4 +1,3 @@
-// A marker acknowledgment that fails late reports only for the thread still shown, and never replaces a foreground action error.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
@@ -14,7 +13,6 @@ const rest = mock.ctx.rest;
 let root, controller;
 const tick = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 const notes = () => [...document.querySelectorAll('.sf-strip li[data-error=true]')].map(node => node.textContent);
-// Holds the Woke acknowledgment's write until fail() rejects it; the retry that follows stays pending, so the outcome is observed once.
 async function mountWithHeldAck() {
 	const wokeAt = Math.floor(Date.now() / 1000) - 60;
 	mock.control.metadata.sessions.design = { state: 'active', pinned: false, settled_at: null, wake_at: null, woke_at: wokeAt, updated_at: wokeAt };

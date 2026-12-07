@@ -8,7 +8,6 @@ import plugin, { USAGE_METRICS } from '../desktop/plugin.js';
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, KeyboardEvent: dom.window.KeyboardEvent, IS_REACT_ACT_ENVIRONMENT: true });
-// A minimal DevTools hook, as the browser benchmark installs: it counts the function components that actually ran in each commit (a bailed-out subtree keeps its child pointer and carries no PerformedWork flag).
 const renders = {};
 const walk = root => {
   const stack = [root];
@@ -33,15 +32,13 @@ afterEach(async () => {
   mock.reset();
 });
 async function key(node, name) { await act(async () => node.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, bubbles: true }))); await tick(); }
-// The static part of a chart: everything but its inspection overlay.
 const staticMarkup = () => $$('.su-chart[data-metric]').map(chart => { const copy = chart.cloneNode(true); copy.querySelectorAll('.su-cross, .su-dot, .su-tip').forEach(node => node.remove()); return copy.outerHTML; }).join('');
 const crosses = () => $$('.su-chart[data-metric]').map(chart => chart.querySelector('.su-cross')?.style.left ?? '').join();
 
 test('inspecting a usage bucket redraws only the four overlays, and a fetch with unchanged data redraws no chart', async t => {
-  // Every figure a chart prints goes through its metric's formatter: the total, legend, y axis and, while inspecting, the tooltip rows.
+  // The legend, axes, and tooltip share the metric formatter, so formatter calls distinguish chart work from overlay work.
   let formatted = 0;
   for (const metric of USAGE_METRICS) { const format = metric.format; metric.format = value => { formatted++; return format(value); }; t.after(() => { metric.format = format; }); }
-  // A fixed payload, so a refetch returns equal data and the query keeps its data object.
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   mock.control.usageHistory = mock.syntheticUsageHistory(7, tz);
   plugin.register(mock.ctx);
@@ -55,20 +52,17 @@ test('inspecting a usage bucket redraws only the four overlays, and a fetch with
   let tipRows = 0;
   const countTips = () => { tipRows += $$('.su-tip-row').length; };
   formatted = 0;
-  // Keyboard inspection on one chart moves the shared bucket of all four.
   const plot = $('.su-chart[data-metric="tokens"] .su-plot');
   for (const name of ['End', 'ArrowLeft', 'ArrowLeft', 'ArrowRight']) { await key(plot, name); countTips(); }
   const keyed = crosses();
   assert.equal(new Set(keyed.split(',')).size, 1, 'the four crosshairs share one bucket');
   assert.equal($$('.su-tip').length, 4);
-  // The pointer over another chart inspects the bucket under it, in all four.
   const other = $$('.su-chart[data-metric] .su-plot')[2];
   other.getBoundingClientRect = () => ({ left: 0, top: 0, right: 600, bottom: 100, width: 600, height: 100, x: 0, y: 0 });
   for (const x of [10, 300, 590]) { await act(async () => other.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, clientX: x }))); countTips(); }
   const pointed = crosses();
   assert.notEqual(pointed, keyed);
   assert.equal(new Set(pointed.split(',')).size, 1);
-  // Keys continue from the bucket the pointer chose.
   await key(other, 'ArrowLeft'); countTips();
   assert.notEqual(crosses(), pointed);
   assert.equal(staticMarkup(), before, 'the charts around the overlays are the same markup');
@@ -78,7 +72,6 @@ test('inspecting a usage bucket redraws only the four overlays, and a fetch with
   assert.equal(count('UsageChart'), 4 * 8, 'each step re-ran the four charts for their overlays only');
   await key(other, 'Escape');
   assert.equal($$('.su-cross').length, 0);
-  // A refetch in flight and its arrival with equal data change only the fetch state.
   reset();
   let release;
   mock.control.usageGate = new Promise(resolve => { release = resolve; });
@@ -89,7 +82,6 @@ test('inspecting a usage bucket redraws only the four overlays, and a fetch with
   assert.equal($('.su-refresh').dataset.spinning, 'false');
   assert.equal(count('UsageChart'), 0, 'an unchanged refresh redraws no chart');
   assert.equal(staticMarkup(), before);
-  // New data still redraws them.
   const changed = mock.syntheticUsageHistory(7, tz);
   changed.totals = { ...changed.totals, user_messages: changed.totals.user_messages + 1 };
   changed.by_provider = changed.by_provider.map((item, index) => index ? item : { ...item, user_messages: item.user_messages.map((value, bucket) => bucket === item.user_messages.length - 1 ? value + 1 : value) });

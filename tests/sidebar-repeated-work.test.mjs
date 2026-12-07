@@ -1,4 +1,3 @@
-// Deterministic work counts for the sidebar's poll, keystroke and render paths (synthetic fixtures; no timing).
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
@@ -24,7 +23,6 @@ async function mount() {
 	await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(HermesT3Sidebar, { ctx: mock.ctx, controller }))));
 	await tick(); await tick();
 }
-// Replaces a prototype method with a counting wrapper for the duration of `work`.
 async function counting(target, name, count, work) {
 	const original = target[name];
 	target[name] = function(...args) { count(this, args); return original.apply(this, args); };
@@ -39,7 +37,7 @@ afterEach(async () => {
 test('a draft-view change does not merge history, runtimes and archives again', async () => {
 	await mount();
 	let reads = 0;
-	// A stored row whose source getter counts every merge pass that visits it; merged copies do not inherit the getter.
+	// A prototype getter counts stored-row visits without being inherited by merged copies.
 	class CountedRow { constructor(fields) { Object.assign(this, fields); } get source() { reads++; return 'desktop'; } }
 	const scope = captureScope();
 	await act(async () => mock.queryClient.setQueryData([...scopeKey(scope), 'sessions'], previous => ({ ...previous,
@@ -57,7 +55,6 @@ test('a draft-view change does not merge history, runtimes and archives again', 
 test('a runtime-only change overlays the merged stored history without merging it again', async () => {
 	await mount();
 	let reads = 0;
-	// As above: the getter counts every pass of the stored merge over this row.
 	class CountedRow { constructor(fields) { Object.assign(this, fields); } get source() { reads++; return 'desktop'; } }
 	const scope = captureScope();
 	await act(async () => mock.queryClient.setQueryData([...scopeKey(scope), 'sessions'], previous => ({ ...previous,
@@ -66,7 +63,6 @@ test('a runtime-only change overlays the merged stored history without merging i
 	assert.equal(row('counted').closest('section').getAttribute('aria-label'), 'Ready');
 	assert.ok(reads > 0, 'the stored merge visits the row when history changes');
 	reads = 0;
-	// Working to Waiting and back, as runtime polls report it: only the live overlay changes.
 	for (const status of ['working', 'waiting']) {
 		await act(async () => mock.queryClient.setQueryData([...scopeKey(scope), 'runtime'], previous => ({ ...previous,
 			sessions: [...previous.sessions.filter(item => item.session_key !== 'counted'), { id: 'runtime-counted', session_key: 'counted', status, last_active: Date.now() / 1000 }] })));
@@ -79,7 +75,6 @@ test('a runtime-only change overlays the merged stored history without merging i
 
 test('search keystrokes do not render the empty-session draft observers again', async () => {
 	mock.control.rows.push({ id: 'fresh', source: 'desktop', message_count: 0, cwd: '/projects/docs', project: { id: 'synthetic:/projects/docs', name: 'docs', cwd: '/projects/docs', is_home: false }, last_active: Date.now() / 1000 - 30 });
-	// A server draft keeps the empty session listed without asking its observer; the search below hides its card.
 	mock.control.serverDrafts = [{ session_id: 'fresh', text: 'synthetic draft', cwd: '/projects/docs', edited_at: Date.now() / 1000, seq: 1, project: null }];
 	await mount(); await tick();
 	assert.equal(row('fresh') !== null, true);
@@ -106,7 +101,7 @@ test('card keydown rejects other keys before scanning the visible cards, and nav
 	const cards = document.querySelectorAll('.sf-row').length;
 	const order = [...document.querySelectorAll('.sf-row')].map(node => node.dataset.sessionId);
 	let visits = 0;
-	// Only the visible-card list spans every unfolded shelf; per-shelf lists are shorter.
+	// The full card count distinguishes the cross-shelf scan from scans within individual shelves.
 	const count = (array, [callback]) => { if (Array.isArray(array) && array.length === cards && typeof callback === 'function' && array[0]?.section) visits += array.length; };
 	const press = key => act(async () => row(order[1]).querySelector('.sf-open').dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })));
 	for (const name of ['map', 'find', 'findIndex', 'filter', 'some']) await counting(Array.prototype, name, count, () => press('a'));

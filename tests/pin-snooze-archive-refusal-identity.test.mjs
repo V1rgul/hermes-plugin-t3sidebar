@@ -1,4 +1,3 @@
-// Only the companion's exact archived-session refusal (HTTP 409, detail native_session_archived) becomes the Unarchive message; any other refusal keeps its own text.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createController, captureScope } from '../desktop/plugin.js';

@@ -1,4 +1,3 @@
-// Acknowledged Done/Woke markers are remembered only while the metadata still carries them, so the set stays bounded and a marker that returns is acknowledged again.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
@@ -32,7 +31,6 @@ test('a Woke or Done marker that returns after its acknowledgment is acknowledge
 	assert.deepEqual(acks('ack_done'), [['/sessions/design', { action: 'ack_done', done_token: 'done-1' }]]);
 	await refreshMetadata();
 	assert.equal(acks('ack_wake').length + acks('ack_done').length, 2, 'an acknowledged marker is not written again');
-	// The same markers come back, as another client restoring them would leave them.
 	mock.control.metadata.sessions.design.woke_at = wokeAt;
 	mock.control.metadata.completions = { design: { done_token: 'done-1', done_at: wokeAt } };
 	await refreshMetadata(); await tick();

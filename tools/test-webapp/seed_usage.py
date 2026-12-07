@@ -1,7 +1,4 @@
-"""Synthetic session history for the Usage page of the test Webapp container (tools/test-webapp), written through Hermes's storage interface.
-
-Runs inside that container only; every title, message and token count is invented. Sessions are spread over the past nine days on the same working rhythm as seed_limits.py, priced on models Hermes's price table knows, and archived so they fill the Archived shelf instead of the live list. Re-running replaces the sessions it recorded as written, and only those: a session made by hand in the container survives, whatever its model. A container seeded before that record existed keeps its earlier seed sessions, since nothing proves they are the seed's; they hold the seed's titles, so the seed lists them and changes nothing until they are deleted by hand.
-"""
+"""Session titles, transcripts and usage counts are synthetic; the models match Hermes's price table."""
 
 from contextlib import closing
 import hashlib
@@ -20,9 +17,8 @@ from persistence_assembly import open_persistence, profile_scope  # noqa: E402
 
 TZ = ZoneInfo("Europe/Paris")
 W = "/opt/data/workspace"
-# One explicit store for finding the previous sessions and for writing the new ones, rather than whatever home Hermes would resolve.
+# Keep direct SQL and native persistence on the same test profile regardless of Hermes's default home.
 DB_PATH = Path("/opt/data/state.db")
-# The ids the last run wrote, the only sessions a re-run deletes.
 OWNED = Path("/opt/data/demo/seed_usage_ids.json")
 ROUTES = [("gpt-5.6-sol", "openai-codex", 0.6), ("claude-opus-5-5", "anthropic", 0.35), ("claude-sonnet-5", "anthropic", 0.05)]
 WORK = {
@@ -36,7 +32,6 @@ WORK = {
 
 
 def busy(t):
-	"""Whether *t* falls in working hours (weekday office hours and evenings, plus the hackathon weekend)."""
 	local = datetime.fromtimestamp(t, TZ)
 	hour = local.hour
 	if local.weekday() >= 5:
@@ -45,21 +40,21 @@ def busy(t):
 
 
 def owned_ids():
-	"""Ids of the sessions the last run wrote. Without the record (a fresh container, or one seeded before the record existed) no session is known to be the seed's, so none is deleted: a model, folder or title the seed uses is no proof, since a session made by hand can share them."""
+	"""Only recorded IDs prove ownership; manual sessions can share any seeded title, model or folder."""
 	if not OWNED.exists():
 		return []
 	return list(json.loads(OWNED.read_text(encoding="utf-8"))["ids"])
 
 
 def taken_titles(conn, old):
-	"""Sessions outside the record that hold a title the seed writes. Hermes keeps titles unique, so the seed would fail on them halfway; they are reported before anything changes. Sessions seeded before the record existed show up here too."""
+	"""Hermes requires unique titles; detect collisions before replacing any sessions."""
 	titles = {shown for items in WORK.values() for title in items for shown in (title, f"Follow-up: {title}", f"Review: {title}")}
 	owned = set(old)
 	return [(sid, title) for sid, title in conn.execute("SELECT id, title FROM sessions WHERE title IS NOT NULL") if title in titles and sid not in owned]
 
 
 class SeedStore:
-	"""The writes the seed makes, on the store of *path*'s profile folder, each followed by what Hermes's own callers run after it: the plugin hooks of a delete or an archive, retired media and transcript files."""
+	"""Native store methods do not run Hermes's caller-side retention cleanup or emit plugin hooks."""
 
 	def __init__(self, path):
 		self.store = open_persistence(profile_scope(home=Path(path).parent), eager=True)
@@ -78,7 +73,7 @@ class SeedStore:
 		self.store.messages.append(sid, NewMessage.from_live({"role": role, "content": content, "timestamp": timestamp}))
 
 	def update_token_counts(self, sid, *, model, billing_provider, api_call_count, source, **tokens):
-		"""Account the session's usage as one delta, waiting until it is written: the seed then backdates the rows it made."""
+		"""Usage writes are asynchronous; flush before direct SQL backdates the rows."""
 		from persistence.conversation.usage import BillingRoute, TokenCounts, UsageDelta
 
 		route = BillingRoute(model=model, billing_provider=billing_provider)
@@ -115,7 +110,6 @@ def main():
 def seed(db):
 	rng = random.Random(20261108)
 	now = time.time()
-	# Each task runs three times (first pass, follow-up and review on other days), which fills the working hours like a real week.
 	titles = [(project, title) for project, items in WORK.items() for title in items] * 3
 	rng.shuffle(titles)
 	old = owned_ids()
@@ -125,19 +119,17 @@ def seed(db):
 		sys.exit("Not seeding: these sessions were not recorded as the seed's but hold titles it writes; delete them, then seed again:\n" + "\n".join(f"  {sid}  {title}" for sid, title in taken))
 	for sid in old:
 		db.delete_session(sid)
-	# Hermes never reuses a deleted id, so every run mints new ones. They are recorded before the first row is written, so an interrupted run still hands every id it may have written to the next one.
+	# Hermes never reuses a retired session ID; record new IDs before writing so an interrupted run can still clean them up.
 	nonce = int(now)
 	ids = ["local-" + hashlib.sha256(f"demo-usage-{nonce}-{index}".encode()).hexdigest() for index in range(len(titles))]
 	record_owned(ids)
 	created = 0
 	seen = []
 	for index, (project, title) in enumerate(titles):
-		# Hermes keeps titles unique; the second pass of a task is its follow-up.
 		passes = seen.count(title)
 		shown = (title, f"Follow-up: {title}", f"Review: {title}")[passes]
 		seen.append(title)
 		sid = ids[index]
-		# Spread starts over nine days, oldest first, nudged into working hours.
 		start = now - 9 * 86400 + index * (8.6 * 86400 / len(titles)) + rng.uniform(0, 3600)
 		while not busy(start):
 			start += 1800
@@ -153,7 +145,7 @@ def seed(db):
 			db.append_message(sid, "assistant", content=("Done. " + title + ". ") * rng.randint(3, 20), timestamp=t)
 			t += rng.uniform(300, 1200)
 		calls = exchanges * rng.randint(25, 60)
-		# Volumes are on the scale of a heavy agent user's week: long sessions re-read large cached contexts on every call.
+		# The high cache-read counts model long agent sessions that reread large contexts on each call.
 		if provider == "openai-codex":
 			usage = dict(input_tokens=rng.randint(2_500_000, 7_000_000), output_tokens=rng.randint(300_000, 950_000), cache_read_tokens=rng.randint(60_000_000, 175_000_000))
 		else:

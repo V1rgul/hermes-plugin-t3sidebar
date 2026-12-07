@@ -1,4 +1,3 @@
-"""A cascade deletion's returned ids are each verified absent through one read of the native store."""
 
 import asyncio
 from contextlib import closing

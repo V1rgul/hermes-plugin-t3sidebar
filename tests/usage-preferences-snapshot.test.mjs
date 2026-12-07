@@ -31,7 +31,6 @@ const published = () => JSON.stringify(mock.queryClient.getQueryData(QUERY));
 
 test('a preference change writes and publishes one value, merged into what is stored now', async () => {
   await openUsage();
-  // Another page changes the stored period after this one loaded its copy.
   mock.ctx.storage.set(KEY, { ...mock.queryClient.getQueryData(QUERY), days: 30 });
   await pick('Model');
   assert.equal(published(), stored(), 'the copy every page reads is the value that was stored');

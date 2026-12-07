@@ -1,4 +1,3 @@
-"""Gate decisions of tests/perf/backend_bench.py, checked on hand-made results so that no fixture is built and nothing is timed."""
 
 import importlib.util
 import io
@@ -84,7 +83,6 @@ class OutputDifference(unittest.TestCase):
 
 
 class RunScenarios(unittest.TestCase):
-	"""run_scenarios on stand-in scenarios: what it records is what the gates above decide on."""
 
 	def run_with(self, listed, impls, only=()):
 		with patch.object(bench, "scenarios", lambda fx: listed), patch.object(bench.sys, "stderr", io.StringIO()):

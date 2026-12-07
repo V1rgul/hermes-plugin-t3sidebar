@@ -1,12 +1,10 @@
 #!/bin/sh
-# Test-only workspace: four invented projects with just enough files for the model to read and edit. Runs inside the test Webapp container (tools/test-webapp) as the hermes user.
 set -eu
 W=/opt/data/workspace
 mkdir -p "$W"
 
 mk() { mkdir -p "$(dirname "$1")"; cat > "$1"; }
 
-# acme-shop: a small TypeScript storefront.
 mk $W/acme-shop/package.json <<'EOF'
 { "name": "acme-shop", "version": "2.3.1", "private": true,
   "scripts": { "dev": "vite", "build": "tsc && vite build", "test": "vitest run" },
@@ -47,7 +45,6 @@ export function canPlaceOrder(address: unknown, giftCardCents: number, totalCent
 }
 EOF
 
-# infra: Terraform and Kubernetes for the shop.
 mk $W/infra/main.tf <<'EOF'
 terraform { required_version = ">= 1.9" }
 module "shop_cluster" {
@@ -80,7 +77,6 @@ mk $W/infra/RUNBOOK.md <<'EOF'
 3. Roll back with `kubectl -n shop rollout undo deploy/acme-shop`.
 EOF
 
-# mobile-app: the companion app.
 mk $W/mobile-app/README.md <<'EOF'
 # Acme mobile
 React Native companion app: order tracking and push notifications.
@@ -93,7 +89,6 @@ export function shouldNotify(status: string, quietHours: [number, number], hour:
 }
 EOF
 
-# docs-site: product documentation.
 mk $W/docs-site/docs/getting-started.md <<'EOF'
 # Getting started
 Create an account, add a payment method, then place your first order.
@@ -109,7 +104,7 @@ for d in acme-shop infra mobile-app docs-site; do
   fi
 done
 
-# Re-running keeps projects that already exist: Hermes refuses a second project on the same folder.
+# Hermes refuses a second project on the same folder.
 project() { hermes project list 2>/dev/null | grep -qF " $1  [" || hermes project create "$1" "$2" --icon "$3" --color "$4" --description "$5" >/dev/null; }
 project "Acme Shop" "$W/acme-shop" repo '#345bfb' "Storefront"
 project "Infra" "$W/infra" cloud '#1cc6a2' "Terraform and Kubernetes"

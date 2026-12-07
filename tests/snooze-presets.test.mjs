@@ -16,7 +16,6 @@ test('calendar snooze presets: +1 day, the next Monday and +1 week at configurab
 				['2026-10-22T17:00:00', '2026-10-26T09:00:00'],
 				['2026-10-23T17:00:00', '2026-10-26T09:00:00'],
 				['2026-10-24T17:00:00', '2026-10-26T09:00:00'],
-				// On a Sunday, Monday is tomorrow; on a Monday, it is next week's.
 				['2026-10-25T23:59:59', '2026-10-26T09:00:00'],
 				['2026-10-26T08:59:59', '2026-11-02T09:00:00'],
 				['2026-03-27T23:45:59', '2026-03-30T09:00:00'],
@@ -29,7 +28,6 @@ test('calendar snooze presets: +1 day, the next Monday and +1 week at configurab
 				assert.equal(presets.labelTime, '9:00');
 				assert.deepEqual(presets.relative.map(preset => [preset.label, preset.name, preset.wake_at]),
 					[['+1h', 'In 1 hour', now / 1000 + 3600], ['+2h', 'In 2 hours', now / 1000 + 7200], ['+4h', 'In 4 hours', now / 1000 + 14400]]);
-				// Monday merges with the choice it equals, +1 day on a Sunday or +1 week on a Monday, into one button spanning two columns.
 				const weekday = new Date(now).getDay(), monday = weekday === 0 ? 0 : 1;
 				assert.deepEqual(presets.days.map(preset => [preset.label, preset.name, preset.span]), weekday === 0
 					? [['+1 day = Monday', 'Tomorrow, Monday', 2], ['+1 week', 'In 1 week', 1]]

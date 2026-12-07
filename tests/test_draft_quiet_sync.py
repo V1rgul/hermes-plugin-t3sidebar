@@ -1,4 +1,3 @@
-"""A draft sync with nothing to send reads one snapshot instead of taking the writer lock, and answers exactly as the writer path would."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -19,7 +18,7 @@ DAY = 86400.0
 
 
 def reference_sync(store, since, changes=(), sent_at=None):
-	"""DraftStore.sync as it was before quiet polls got their read-only path: every sync with an existing store is a writer transaction."""
+	"""Reference uses a writer transaction even for a quiet poll, to check that the lock-free path is equivalent."""
 	if type(since) is not int or since < 0:
 		raise ValueError("since must be a nonnegative integer")
 	changes = list(changes)
@@ -87,7 +86,6 @@ def dump(path):
 
 
 class Traced:
-	"""Records every SQL statement and every opening of a SQLite file while active."""
 
 	def __init__(self):
 		self.statements, self.opens = [], []
@@ -176,7 +174,6 @@ class QuietDraftSync(unittest.TestCase):
 
 
 class QuietDraftSyncDifferential(unittest.TestCase):
-	"""Generated sequences of syncs and deletions give the same responses and stores on the new and the reference implementation."""
 
 	def run_sequence(self, seed):
 		rng = random.Random(seed)

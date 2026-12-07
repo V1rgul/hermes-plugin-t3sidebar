@@ -8,7 +8,6 @@ import { createController, captureScope, scopeKey, ProjectPicker } from '../desk
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, MouseEvent: dom.window.MouseEvent, KeyboardEvent: dom.window.KeyboardEvent, IS_REACT_ACT_ENVIRONMENT: true });
-// A minimal DevTools hook, as the browser benchmark installs: it counts the function components that actually ran in each commit.
 const renders = {};
 const walk = root => {
   const stack = [root];
@@ -31,7 +30,7 @@ const typeInto = async (node, value) => {
   await tick();
 };
 const input = value => typeInto(document.querySelector('[aria-label="Search projects"]'), value);
-// The mock popover trigger marks the element it wraps with data-state, as Radix does: one per mounted popover root.
+// Radix puts data-state on each popover trigger; the mock mirrors it so roots can be counted.
 const popoverRoots = () => document.querySelectorAll('.sf-project-options [data-state]').length;
 const editorOpen = () => !!document.querySelector('[role=dialog][aria-label="Project actions"]');
 afterEach(async () => {
@@ -39,7 +38,6 @@ afterEach(async () => {
   controller?.dispose(); controller = null; mock.reset();
 });
 
-// 120 synthetic projects, every third one with three folders: 200 folder choices and 40 headings.
 function largeCatalog() {
   mock.control.home = '/home/fixture';
   mock.control.projects = Array.from({ length: 120 }, (_, index) => {
@@ -68,13 +66,11 @@ test('a large multi-folder picker mounts no closed popover and typing a broad ma
   assert.equal(choices, 1 + 200 + 40, 'All projects, every folder and every heading');
   assert.equal(popoverRoots(), 0, 'no choice holds a popover before one is opened');
   assert.equal(count('Popover') + count('PopoverContent'), 0);
-  // Every choice still declares its context-menu ownership, so Hermes's capture fallback leaves the gesture to it.
   assert.equal(document.querySelectorAll('.sf-project-options [data-hermes-context-menu-trigger]').length, 240);
   resetRenders();
   await input('p'); await input('pr'); await input('project');
   assert.equal(document.querySelectorAll('.sf-project-choice').length, choices, 'the broad search keeps every choice');
   assert.equal(count('ProjectChoice'), 0, 'kept choices do not render again');
-  // Right-click on a folder of a multi-folder project opens its editor, the picker's only popover.
   const folder = button('Filter by Project 003: ~/p3-b');
   const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
   await act(async () => folder.dispatchEvent(event)); await tick();
@@ -82,26 +78,21 @@ test('a large multi-folder picker mounts no closed popover and typing a broad ma
   assert.equal(editorOpen(), true);
   assert.equal(popoverRoots(), 1);
   assert.equal(document.querySelector('[aria-label="Project actions"] .sf-menu-heading').textContent, 'Project 003');
-  // Searching while it is open keeps the editor of a choice that still matches.
   resetRenders();
   await input('project 00');
   assert.equal(editorOpen(), true, 'a matching search keeps the open editor');
   assert.ok(count('ProjectChoice') <= 2, `only the owner's group may render again (${count('ProjectChoice')})`);
-  // One the search hides drops it, and it does not come back on its own.
   await input('project 01');
   assert.equal(editorOpen(), false);
   await input('');
   assert.equal([editorOpen(), popoverRoots()].join(), 'false,0');
-  // Shift+F10 on a heading edits the whole project; the heading's editor is not its first folder's.
   const heading = button('Project Project 006');
   await act(async () => heading.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }))); await tick();
   assert.equal(editorOpen(), true);
   assert.equal([...document.querySelectorAll('[aria-label="Project actions"] .sf-menu-path')].length, 3, 'the heading lists all three folders');
   assert.equal(button('Filter by Project 006: ~/p6').getAttribute('data-state'), null, 'its first folder holds no popover');
-  // Escape closes it; the editor stays held for its fade, still the only popover root.
   await act(async () => document.querySelector('[role=dialog][aria-label="Project actions"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))); await tick();
   assert.equal([editorOpen(), popoverRoots()].join(), 'false,1');
-  // A plain click still selects the raw folder.
   await act(async () => button('Filter by Project 004').click()); await tick();
   assert.deepEqual(selected, ['/home/fixture/p4']);
   assert.equal(closed.length, 1);
@@ -115,7 +106,7 @@ test('a project heading keeps its editor and rename draft while the search match
   await act(async () => button('Rename project').click()); await tick();
   await typeInto(document.querySelector('[aria-label="Project name"]'), 'Renamed draft');
   const folders = () => [...document.querySelectorAll('[aria-label="Project actions"] .sf-menu-path')].map(node => node.textContent);
-  // Each query leaves a different folder first in the heading's group; the heading is the same native project throughout.
+  // Each search changes the first matching folder without changing the native project identity.
   for (const query of ['p6-b', 'p6-c', 'project 006']) {
     await input(query);
     assert.equal(editorOpen(), true, `the heading keeps its editor on "${query}"`);
@@ -124,7 +115,6 @@ test('a project heading keeps its editor and rename draft while the search match
     assert.equal(popoverRoots(), 1);
   }
   assert.equal(button('Filter by Project 006: ~/p6-c').getAttribute('data-state'), null, 'the matched folder holds no popover of its own');
-  // A search hiding the project drops its editor, which does not come back on its own.
   await input('project 01');
   assert.equal([editorOpen(), popoverRoots()].join(), 'false,0');
   await input('');

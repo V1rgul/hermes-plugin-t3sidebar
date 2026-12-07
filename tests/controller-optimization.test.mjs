@@ -1,4 +1,3 @@
-// Synthetic SDK fixtures with real Query/Mutation observers, never live state.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -31,7 +30,7 @@ function fixture(t, action, { disabledWhileMutating = false, failure } = {}) {
 			if (failure === 'unconfirmed') mock.control.dropWrite = true;
 			await mock.ctx.rest(path, options);
 			if (failure === 'ambiguous') throw new Error('reply lost after commit');
-			return { version: 999, sessions: {} }; // A POST response is never independent verification.
+			return { version: 999, sessions: {} }; // A POST reply is not independent verification.
 		}
 		if (path === '/state') {
 			stateReads++;

@@ -1,4 +1,3 @@
-"""The two manifests a release edits by hand carry the same version."""
 
 import json
 from pathlib import Path

@@ -1,7 +1,3 @@
-"""tools/test-webapp/seed_usage.py on a scratch database: a re-seed replaces only the sessions the seed wrote.
-
-The seed's store adapter is replaced by a small recording stand-in over the same scratch file, so no Hermes store, home or plugin hook is reached.
-"""
 
 from contextlib import closing
 import importlib.util
@@ -21,14 +17,13 @@ SPEC.loader.exec_module(seed)
 
 
 def unsynced(*args, **kwargs):
-	# A seed run commits a few hundred times; without fsync on the throwaway file the test takes a fraction of a second instead of half a minute.
+	# Without disabling fsync on this throwaway file, the seed's hundreds of commits take about 30 seconds.
 	conn = sqlite3.connect(*args, **kwargs)
 	conn.execute("PRAGMA synchronous = OFF")
 	return conn
 
 
 class ScratchSessionDB:
-	"""The store calls the seed makes, applied to the scratch file it was opened on."""
 
 	opened: list[Path] = []
 	deleted: list[str] = []
@@ -71,7 +66,7 @@ class ReseedOwnership(unittest.TestCase):
 		with closing(sqlite3.connect(self.db)) as conn, conn:
 			conn.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, model TEXT, cwd TEXT, title TEXT, title_source TEXT, started_at REAL, last_activity_at REAL, archived INTEGER DEFAULT 0)")
 			conn.execute("CREATE TABLE session_model_usage(session_id TEXT, first_seen REAL, last_seen REAL)")
-			# Hermes keeps session titles unique with this index.
+			# Mirror Hermes's unique session-title index.
 			conn.execute("CREATE UNIQUE INDEX idx_sessions_title_unique ON sessions(title) WHERE title IS NOT NULL")
 		ScratchSessionDB.opened, ScratchSessionDB.deleted = [], []
 		for patcher in (patch.object(seed, "DB_PATH", self.db), patch.object(seed, "OWNED", self.owned), patch.object(seed, "SeedStore", ScratchSessionDB),
@@ -124,7 +119,6 @@ class ReseedOwnership(unittest.TestCase):
 	def test_with_a_record_an_unrecorded_session_on_a_seed_title_stops_the_seed_before_any_change(self):
 		seed.main()
 		recorded = set(json.loads(self.owned.read_text())["ids"])
-		# A seed session deleted by hand, and a new one given its title.
 		with closing(sqlite3.connect(self.db)) as conn, conn:
 			gone = conn.execute("SELECT id FROM sessions WHERE title = 'Review: Upgrade Vite to 7'").fetchone()[0]
 			conn.execute("DELETE FROM sessions WHERE id = ?", (gone,))

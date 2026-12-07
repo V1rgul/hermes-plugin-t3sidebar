@@ -1,5 +1,3 @@
-// Deterministic latency checks against the real controller and React Query.
-// All RPC/REST/session data here are synthetic SDK fixtures, never live history.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as turn } from 'node:timers/promises';
@@ -36,7 +34,7 @@ function fixture(t, action, { verify = true } = {}) {
   const observer = new QueryObserver(client, { queryKey: [...prefix, suffix], initialData, staleTime: Infinity,
     queryFn: async () => { refreshStarted = true; await refresh.wait(); refreshFinished = true; return initialData; } });
   const unsubscribe = observer.subscribe(() => {});
-  // The companion's archive and title edits read the stored value back before answering.
+  // The companion reads stored state back before answering archive and title edits.
   const rest = async (path, options) => {
     const value = await mock.ctx.rest(path, options);
     const isVerification = path === '/state' && !native || /\/(archive|title)$/.test(path) && options?.method === 'POST' || path.endsWith('/snapshot') && ++snapshots === 2;
@@ -196,7 +194,7 @@ test('concurrent scoped reads share only in-flight route discovery, not a settle
 });
 
 test('opening a session and reading projects never wait for route discovery', async t => {
-  // Desktop's route inventory waits for the slowest registry source; a click on the active backend must not.
+  // Desktop route discovery waits for the slowest registry source.
   let calls = 0;
   const f = routedFixture(t, () => { calls++; return new Promise(() => {}); });
   await f.controller.open(f.scope, { id: 'design' });
@@ -207,7 +205,6 @@ test('opening a session and reading projects never wait for route discovery', as
 });
 
 test('pin and snooze never wait for route discovery', async t => {
-  // Their POST and /state readback go to the active backend; the scope fence, not a route, refuses a switch.
   let calls = 0;
   const f = routedFixture(t, () => { calls++; return new Promise(() => {}); });
   for (const payload of [{ action: 'pin' }, { action: 'snooze', wake_at: Math.floor(Date.now() / 1000) + 3600 }]) {
@@ -263,9 +260,7 @@ test('disposal rejects shared route waiters before any native action', async t =
   assert.equal(mock.calls.some(call => ['open', 'new'].includes(call[0])), false);
 });
 
-// list and the head page of archives use their route only to validate the answer's profile, so their GET does not wait for discovery: their read
-// ticket refuses an answer a write overtook. runtime, stats and projectHome have no read ticket, so they read once their route is known, as do
-// expanded pages, which go through React Query, whose shared in-flight fetch and cached error the route fences of one call cannot guard (tests below).
+// Only reads with a ticket can start before route discovery and still reject replies overtaken by a write.
 const ROUTED_READS = {
   list: (c, scope) => c.list(scope),
   archives: (c, scope) => c.archives(scope)
@@ -318,7 +313,6 @@ test('an early GET is never accepted, cached or published before its route confi
     assert.equal(f.client.getQueryCache().getAll().filter(query => query.state.data !== undefined).length, before, 'nothing is cached before the route is known');
     discovery.release(); await operation.done;
     if (name === 'list') {
-      // As before, a refused companion listing falls back to the native one, through the discovered route and its target profile.
       assert.equal(operation.error, undefined);
       assert.equal(operation.value.capped, true);
       const fallback = mock.calls.find(call => call[0] === 'list');
@@ -356,7 +350,6 @@ test('a failed discovery wins over the early GET, whether it succeeded or failed
 });
 
 test('a runtime, stats or Home read whose scope is switched or disposed just after its route is known is refused, and never reaches the query cache', async t => {
-  // The switch lands in the microtasks after discovery; the read's own fences refuse it.
   for (const name of ['runtime', 'stats', 'projectHome']) for (const cut of ['dispose', 'ABA']) await t.test(`${name} ${cut}`, async t => {
     let release;
     const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }) });
@@ -373,12 +366,10 @@ test('a runtime, stats or Home read whose scope is switched or disposed just aft
 });
 
 test('runtime, stats and Home send their GET only once their route is known, so a write made during discovery is in their answer', async t => {
-  // Without a read ticket, an answer sent before the write could not be told from a current one.
   const answer = { runtime: version => ({ profile: 'default', sessions: [{ status: version }] }), stats: version => ({ profile: 'default', id: 'design', messages: version === 'old' ? 1 : 2 }),
     projectHome: version => ({ profile: 'default', home: version }) };
   const outcome = { runtime: value => value.sessions[0].status, stats: value => value.messages === 1 ? 'old' : 'new', projectHome: value => value };
   const path = { runtime: '/runtime', stats: '/sessions/design/stats', projectHome: '/environment' };
-  // The row without a write pins the GET count on its own: with nothing to catch up on, a second GET would only repeat the first.
   const rows = [['succeeds', true], ['fails', true], ['succeeds', false]];
   for (const name of ['runtime', 'stats', 'projectHome']) for (const [discovery, write] of rows) await t.test(write ? `${name}, discovery ${discovery}` : `${name} without a write sends exactly one GET, after discovery`, async t => {
     let settle, version = 'old', gets = 0;
@@ -406,7 +397,6 @@ test('runtime, stats and Home send their GET only once their route is known, so 
 });
 
 test('stats waits for its route and refuses an answer naming the scope\'s own profile when the route targets another profile', async t => {
-  // The answer is otherwise valid (the right id), so only the route's target profile can refuse it.
   const discovery = gate();
   t.after(discovery.release);
   let gets = 0;
@@ -444,7 +434,6 @@ test('expanding again after a failed discovery reads its page afresh, never join
   const held = new Promise(resolve => { releaseHeld = resolve; });
   const f = readFixture(t, {
     routes: () => ++routes === 1 ? new Promise((_, reject) => { failFirst = reject; }) : mock.host.profileRoutes(),
-    // A page request sent while the first inventory is pending would still be in flight when the second expansion starts.
     rest: async () => { gets++; if (routes === 1) await held; return page([{ id: 'retry-ok' }]); }
   });
   t.after(releaseHeld);
@@ -472,7 +461,7 @@ test('a history invalidation while an expansion discovers its route makes that e
 });
 
 test('an expanded page read for a listing a write superseded never reaches the query cache', async t => {
-  // The page's own query function checks the read ticket: the outer check alone would refuse the listing but leave the pre-write page cached.
+  // An outer ticket check would still let React Query cache a superseded page.
   let release;
   const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }) });
   const operation = track(f.controller.expanded(f.scope, 1));
@@ -484,7 +473,7 @@ test('an expanded page read for a listing a write superseded never reaches the q
   assert.equal(pages.some(query => query.state.data !== undefined), false, 'no superseded page cached');
 });
 
-// A delete reports every compression segment and delegated child it removed; each must be verified absent before the action succeeds.
+// The delete response includes every removed compression segment and delegated child.
 function deleteFixture(t, { stillThere = null, failing = [], stalled = null, count = 20 } = {}) {
   const f = fixture(t, 'delete', { verify: false });
   const children = Array.from({ length: count - 1 }, (_, index) => `child-${index}`);
@@ -539,7 +528,6 @@ test('one deleted id still present in the middle of a chunk fails the delete and
 });
 
 test('a failed read-back settles the delete and frees the writer at once, without waiting for a stalled read of the same chunk', async t => {
-  // The first id's read fails; a later sibling's read also fails, and the last of the chunk never answers. Neither may escape unhandled.
   const unhandled = [], listener = reason => unhandled.push(reason);
   process.on('unhandledRejection', listener);
   t.after(() => process.off('unhandledRejection', listener));
@@ -557,7 +545,6 @@ test('a failed read-back settles the delete and frees the writer at once, withou
 });
 
 test('a failed read-back in a later chunk settles the delete at once too, without waiting for a stalled read of that chunk', async t => {
-  // 18 ids: the second chunk holds ids 8 to 15. Id 8 fails and id 15 never answers, so the delete must not wait for it, nor read ids 16 and 17.
   const unhandled = [], listener = reason => unhandled.push(reason);
   process.on('unhandledRejection', listener);
   t.after(() => process.off('unhandledRejection', listener));
@@ -575,7 +562,6 @@ test('a failed read-back in a later chunk settles the delete at once too, withou
 });
 
 test('when verification finds two problems, the first deleted id in order decides the error, as when they were read one by one', async t => {
-  // child-5's read fails at once, before the slower answer that child-3 still exists.
   const f = deleteFixture(t, { stillThere: 'child-3', failing: 'child-5' });
   await assert.rejects(f.controller.delete(f.scope, f.row), /stored history still exists/);
   const g = deleteFixture(t, { stillThere: 'child-5', failing: 'child-3' });

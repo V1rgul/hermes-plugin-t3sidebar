@@ -232,21 +232,18 @@ test('Project menu: name line with Rename, one line per folder with Filter and C
   await tick(); await tick();
   const open = async () => { await click(button('Actions for Sidebar layout')); await click(button('Project')); assert.ok(dialog()); };
   await open();
-  // The glyph column: the project mark on the name line, then each folder's Filter, its path and Copy.
   const head = dialog().querySelector('.sf-project-head');
   assert.deepEqual([...head.children].map(node => node.querySelector('button')?.getAttribute('aria-label') ?? node.className),
     ['sf-project-head-mark', 'sf-menu-heading', 'Rename project', 'Filter for /projects/hermes-t3sidebar', 'sf-menu-path', 'Copy path']);
   assert.equal(head.querySelector('.sf-menu-heading').textContent, 'hermes-t3sidebar');
   assert.equal(head.querySelector('.sf-menu-path').textContent, '/projects/hermes-t3sidebar');
   assert.equal(dialog().querySelectorAll('.sf-project-icons button').length, 64);
-  // The 48 swatches, plus No color as a tall button left of them; Default icon likewise left of the icon grid.
   assert.equal(dialog().querySelectorAll('[aria-label="Project color"] button').length, 49);
   assert.deepEqual([...dialog().querySelectorAll('.sf-project-choices')].map(set => set.firstElementChild.getAttribute('aria-label')), ['No color', 'Default icon']);
   await click(button('Rename project', dialog()));
   const nameInput = dialog().querySelector('[aria-label="Project name"]');
   await act(async () => nameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
   assert.ok(dialog()); assert.equal(dialog().querySelector('[aria-label="Project name"]'), nameInput);
-  // Every action keeps the menu open and shows its result there; a choice already in effect undoes itself.
   await click(button('Project icon: rocket', dialog()));
   assert.ok(dialog());
   assert.ok(document.querySelector('[data-session-id="design"] [data-codicon="rocket"]'));
@@ -263,7 +260,6 @@ test('Project menu: name line with Rename, one line per folder with Filter and C
   await click(button('Copy path', dialog()));
   assert.deepEqual(mock.calls.find(call => call[0] === 'clipboard'), ['clipboard', '/projects/hermes-t3sidebar']);
   assert.ok(button('Copied', dialog()), 'Copy answers with a check mark and keeps the menu open');
-  // Filter becomes Clear filter for as long as that folder filters the list, the menu reopened included.
   await click(button('Filter for /projects/hermes-t3sidebar', dialog()));
   assert.ok(dialog());
   assert.equal(document.querySelector('[data-session-id="readme"]'), null);
@@ -399,7 +395,7 @@ test('filter project context menu owns its gesture before the native window capt
   await mountSidebar();
   await click(button('Filter sessions'));
   let fallbackMenus = 0;
-  // AppContextMenu resolves ownership at window capture, before React handlers.
+  // Desktop claims context-menu gestures in window capture before React handlers run.
   const coordinator = event => {
     const trigger = event.target.closest('[data-hermes-context-menu-trigger], [data-slot="context-menu-trigger"]');
     if (trigger && !trigger.hasAttribute('data-zone-body')) return;

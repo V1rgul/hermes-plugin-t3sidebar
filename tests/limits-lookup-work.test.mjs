@@ -17,7 +17,6 @@ afterEach(async () => {
   mock.reset();
 });
 
-// The pooled chart's hover lookups as they were before the binary search, frozen as the reference.
 function referencePastAt(past, t) { let value = null; for (const point of past) { if (point.t > t) break; value = point.value; } return value; }
 function referenceProjectedAt(points, t) {
   for (let index = 1; index < points.length; index++) {
@@ -26,11 +25,10 @@ function referenceProjectedAt(points, t) {
   }
   return null;
 }
-// Deterministic generator (mulberry32), so a failing case is reproducible from its seed.
 function random(seed) {
   return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let value = Math.imul(seed ^ seed >>> 15, 1 | seed); value = value + Math.imul(value ^ value >>> 7, 61 | value) ^ value; return ((value ^ value >>> 14) >>> 0) / 4294967296; };
 }
-// Ascending times with repeats (a projection repeats a reset's time for its step up), sometimes a run of three.
+// Projections repeat a reset timestamp to draw the vertical refill step.
 function series(rng, length, repeats) {
   const points = [];
   let t = Math.floor(rng() * 100);
@@ -51,18 +49,15 @@ test('the hover lookups give what the forward scans gave, including repeated res
   for (let seed = 1; seed <= 300; seed++) {
     const rng = random(seed);
     const length = Math.floor(rng() * 40);
-    // The past is one point per distinct time; the projection repeats the time of every reset.
     const past = series(rng, length, false), projected = series(rng, length, true);
     for (const t of probes(rng, past)) { assert.equal(Object.is(flow.stepValueAt(past, t), referencePastAt(past, t)), true, `past seed ${seed} t ${t}`); cases++; }
     for (const t of probes(rng, projected)) { assert.equal(Object.is(flow.linearValueAt(projected, t), referenceProjectedAt(projected, t)), true, `projected seed ${seed} t ${t}`); cases++; }
   }
   assert.ok(cases > 20000, 'the generated cases cover many lookups');
-  // At a reset's repeated time the projection reads the level arriving at the reset, not the refilled one; just after it, the refilled level.
   const reset = [{ t: 0, value: 10 }, { t: 5, value: 5 }, { t: 5, value: 20 }, { t: 10, value: 15 }];
   assert.equal(flow.linearValueAt(reset, 5), 5);
   assert.equal(flow.linearValueAt(reset, 7.5), 17.5);
   assert.equal(flow.linearValueAt([{ t: 3, value: 1 }, { t: 3, value: 9 }, { t: 3, value: 4 }], 3), 9);
-  // Outside the projection, before the first reading and with no points at all, there is no value.
   assert.equal(flow.linearValueAt(reset, -1), null);
   assert.equal(flow.linearValueAt(reset, 11), null);
   assert.equal(flow.linearValueAt([{ t: 1, value: 2 }], 1), null);
@@ -83,11 +78,10 @@ test('a hover lookup reads a logarithmic number of points, not the whole series'
     const u = projected[0].t + share * (projected.at(-1).t - projected[0].t);
     reads = 0; flow.linearValueAt(projectedProxy, u); worst = Math.max(worst, reads);
   }
-  // Twelve halvings of 4,096 points, plus the segment's two ends.
+  // The bound leaves slack for endpoint reads and binary-search variants without allowing a linear scan.
   assert.ok(worst <= 2 * 12 + 4, `at most a few dozen point reads per lookup (worst ${worst})`);
 });
 
-// The overview's window catalog reads every history series of every provider; count those reads through the series' window field.
 function countWindowReads(data) {
   const counter = { reads: 0 };
   for (const provider of data.providers) for (const item of provider.history || []) {
@@ -107,27 +101,23 @@ const windowButtons = () => [...document.querySelectorAll('.su-limits-controls [
 const chartWindows = () => [...document.querySelectorAll('.su-pooled')].map(chart => chart.dataset.window);
 
 test('folding accounts and a fetch in flight do not read the limits history again, while a refresh with a new window does', async () => {
-  // A fixed payload, so the query's data object stays the same across refetches.
   const payload = mock.syntheticUsageLimits(168);
   mock.control.usageLimits = payload;
   await renderLimits();
   const counter = countWindowReads(limitsData());
   assert.ok(document.querySelectorAll('.su-pooled').length >= 2, 'the fixture charts several providers');
   assert.deepEqual(windowButtons(), ['5-hour', 'Weekly']);
-  // Folding accounts re-renders the page, not its data.
   await act(async () => document.querySelector('.su-disclosure').click());
   await tick();
   assert.equal(document.querySelector('.su-disclosure').getAttribute('aria-expanded'), 'true');
   await act(async () => document.querySelector('.su-disclosure').click());
   await tick();
   assert.equal(counter.reads, 0, 'a fold reads no history');
-  // A refetch held in flight changes only the fetch state the toolbar shows.
   let release;
   mock.control.usageGate = new Promise(resolve => { release = resolve; });
   const refetch = mock.queryClient.refetchQueries({ predicate: query => Array.isArray(query.state.data?.providers) });
   await tick(); await tick();
   assert.equal(counter.reads, 0, 'a fetch in flight reads no history');
-  // The refresh brings a window only Codex's history still holds (no account reports it), so the catalog is rebuilt from the new data.
   const codex = payload.providers.find(item => item.provider === 'openai-codex');
   const old = codex.history[0];
   mock.control.usageLimits = { ...payload, providers: payload.providers.map(item => item === codex ? { ...item, history: [...item.history, { ...old, window: 'w7200' }] } : item) };
@@ -138,6 +128,5 @@ test('folding accounts and a fetch in flight do not read the limits history agai
   assert.deepEqual(windowButtons(), ['5-hour', 'Weekly', 'w7200'], 'the historical-only window joins the shared selector under its key');
   await act(async () => [...document.querySelectorAll('.su-limits-controls [role="group"][aria-label="Window"] button')].find(button => button.textContent === 'w7200').click());
   await tick(); await tick();
-  // Codex charts it; Anthropic, which has no such window, falls back to its weekly one.
   assert.deepEqual(chartWindows(), ['w7200', 'weekly']);
 });

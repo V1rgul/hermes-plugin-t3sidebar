@@ -25,7 +25,6 @@ test('a vertical swipe over a Usage or Limits chart still scrolls the page', asy
     await tick(); await tick();
     assert.ok(document.querySelector('.su-plot'), `${id} draws a chart`);
     const css = document.querySelector('.su > style').textContent;
-    // The charts only read the pointer position, so the browser keeps vertical panning; horizontal moves stay with the inspection.
     const rules = [...css.matchAll(/(^|\})\s*([^{}]*\.su-plot[^{}]*)\{([^}]*)\}/g)].filter(match => /touch-action/.test(match[3])).map(match => `${match[2].trim()}{${match[3].match(/touch-action:[^;]+/)[0]}}`);
     assert.deepEqual(rules, ['.su-plot{touch-action:pan-y}'], id);
   }

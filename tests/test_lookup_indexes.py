@@ -1,4 +1,3 @@
-"""Lookups that every sync or turn end repeats go through an index, and a store written before the index existed gets it on its next write."""
 
 from contextlib import closing
 from pathlib import Path
@@ -25,7 +24,6 @@ def indexes(path):
 
 
 def traced(call, *args):
-	"""The statements a call executes, with their parameters bound, so their query plans can be read afterwards."""
 	statements = []
 	connect = sqlite3.connect
 	def tracing(*connect_args, **kwargs):

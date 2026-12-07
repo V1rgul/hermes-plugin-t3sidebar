@@ -10,7 +10,7 @@ const server = await serveHarness();
 let browser;
 async function executable() {
   if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) return process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-  try { await access(chromium.executablePath()); return chromium.executablePath(); } catch (_) { /* inspect existing cache without downloading */ }
+  try { await access(chromium.executablePath()); return chromium.executablePath(); } catch (_) {  }
   const cache = join(homedir(), '.cache', 'ms-playwright');
   try { for (const name of (await readdir(cache)).filter(name => name.startsWith('chromium-')).sort().reverse()) {
     for (const subdir of ['chrome-linux64', 'chrome-linux']) { const path = join(cache, name, subdir, 'chrome'); try { await access(path); return path; } catch (_) {} }
@@ -20,7 +20,6 @@ async function executable() {
 const errors = [];
 const checks = [];
 const check = (label, condition) => { assert.ok(condition, label); checks.push(label); console.log(`PASS ${label}`); };
-// Every truncating text fades instead of ending in an ellipsis, and its fade applies only while the text is actually cut.
 const FADE_SITES = ['.sf-row-title', '.sf-project-name', '.sf-strip-summary', '.sf-menu-title', '.sf-menu-heading', '.sf-menu-id', '.sf-menu-path', '.sf-menu-draft-text', '.sf-project-path', '.sf-limit-name', '.su-tip-row>span:nth-child(2)', '.su-disclosure-names', '.su-measure-text', '.su-window-label'];
 const fadeSites = target => target.evaluate(sites => sites.map(selector => {
   const els = [...document.querySelectorAll(selector)], isCut = el => el.scrollWidth > el.clientWidth;
@@ -186,7 +185,6 @@ try {
     const probe = document.createElement('span'); probe.style.color = `var(${token})`; el.append(probe);
     const color = getComputedStyle(probe).color; probe.remove(); return color;
   }, token);
-  // A title that fits has no scroll range, so its scroll-driven --sf-cut stays 0 and cancels the right fade.
   const fitting = (await page.locator('.sf-row-title').evaluateAll(els => els.map(el => { const style = getComputedStyle(el); return { start: style.getPropertyValue('--sf-fade-start'), cut: style.getPropertyValue('--sf-cut'), max: el.scrollWidth - el.clientWidth }; }))).filter(f => f.max === 0);
   check('session titles that fit have no fade', fitting.length > 0 && fitting.every(f => f.start === '0px' && f.cut === '0'));
   await checkFades('sidebar cards', page, ['.sf-row-title', '.sf-project-name']);
@@ -209,7 +207,7 @@ try {
   const workingSeconds = () => page.locator('[data-session-id="root"] .sf-working-duration').evaluate(el => /^(\d+)s$/.exec(el.textContent)?.[1]).then(Number);
   await setRunAge(5);
   await page.waitForFunction(() => /^\d+s$/.test(document.querySelector('[data-session-id="root"] .sf-working-duration')?.textContent));
-  // Ticks are not phase-aligned with the turn start, so allow one second of display lag.
+  // Elapsed-time ticks are not aligned with the turn start, so allow up to one second of lag.
   const firstSecond = await workingSeconds(); await page.waitForTimeout(3200);
   check('Working elapsed time ticks every second without a new poll', await workingSeconds() - firstSecond >= 2);
   await setRunAge(125);
@@ -269,7 +267,6 @@ try {
         && style.borderTopColor === 'rgba(0, 0, 0, 0)' && (!next || Math.abs(next.getBoundingClientRect().top - el.getBoundingClientRect().bottom) < .5);
     }));
     check(`${id} hover actions sit equally far from the card's top and right edges`, await card.evaluate(el => {
-      // The visible card background starts inside the transparent top border.
       const card = el.getBoundingClientRect(), hover = el.querySelector('.sf-hover').getBoundingClientRect(), border = parseFloat(getComputedStyle(el).borderTopWidth);
       return Math.abs((hover.top - card.top - border) - (card.right - hover.right)) < .5;
     }));
@@ -283,7 +280,7 @@ try {
       return [...strip.querySelectorAll('.sf-icon')].every(button => getComputedStyle(button).color === primary) && getComputedStyle(archive).strokeWidth === '2px';
     }));
     check(`${id} hover actions appear without an opacity fade`, await card.locator('.sf-hover').evaluate(el => getComputedStyle(el).visibility === 'visible' && getComputedStyle(el).opacity === '1' && !/opacity/.test(getComputedStyle(el).transitionProperty)));
-    // Desktop's SDK Button is `transition-all duration-100` (a Tailwind utility class), which also transitions inherited visibility.
+    // Desktop SDK buttons transition all properties, including inherited visibility.
     const desktopButton = await page.addStyleTag({ content: ':where(.sf-row button){transition:all 100ms}' });
     await card.hover(); await page.mouse.move(1100, 850);
     const linger = await card.evaluate(async el => {
@@ -319,7 +316,6 @@ try {
   await snooze.click();
   await page.getByRole('dialog', { name: 'Snooze session', exact: true }).waitFor();
   const snoozeDialog = page.getByRole('dialog', { name: 'Snooze session', exact: true });
-  // Every row leads with its icon in one column outside the buttons; the custom field starts where the buttons do.
   const customTimeAligned = () => snoozeDialog.locator('form').evaluate(form => {
     const leads = [...form.querySelectorAll('.sf-snooze-lead svg')].map(el => el.getBoundingClientRect()), centre = r => r.left + r.width / 2;
     const custom = form.querySelector('.sf-snooze-custom'), input = custom.querySelector('input').getBoundingClientRect();
@@ -343,7 +339,6 @@ try {
     return style.fontSize === '13px' && style.fontWeight === '500' && style.color === primary && line.getBoundingClientRect().height >= 24 && !line.closest('form');
   }));
   check('snooze preset buttons carry no tooltip', await snoozeDialog.locator('.sf-snooze-choice').evaluateAll(nodes => nodes.length >= 5 && nodes.every(node => !node.title && !node.closest('[data-sf-tip]'))));
-  // Every preset shows two lines at rest: the choice in primary text, then its wake time or date smaller, regular and tertiary; hovering changes neither.
   const twoLines = () => snoozeDialog.locator('.sf-snooze-choice').evaluateAll(nodes => {
     const probe = document.createElement('span'); nodes[0].append(probe);
     probe.style.color = 'var(--ui-text-primary)'; const primary = getComputedStyle(probe).color;
@@ -359,7 +354,7 @@ try {
   await hour.hover();
   check('hovering an hour button keeps both of its lines in place', await twoLines());
   await page.mouse.move(0, 0);
-  // The custom field reads as one of the buttons: their fill, Desktop Button's 2.5px corners (the harness button differs), no border, and Desktop's select chevron at its right over the native picker button, which stays the click target.
+  // Check the SDK Button's 2.5px radius directly because the harness button has a different radius.
   check('custom field has the buttons\' fill and corners without a border, and Desktop\'s chevron-down over its picker button', await snoozeDialog.locator('form').evaluate(form => {
     const input = form.querySelector('.sf-snooze-field input'), button = form.querySelector('.sf-snooze-day'), i = getComputedStyle(input), b = getComputedStyle(button);
     const chevron = form.querySelector('.sf-snooze-chevron'), glyph = chevron.querySelector('.codicon-chevron-down, [data-codicon=chevron-down]') ?? chevron.firstElementChild, c = chevron.getBoundingClientRect(), r = input.getBoundingClientRect();
@@ -399,7 +394,7 @@ try {
   await page.getByRole('button', { name: 'In 1 hour', exact: true }).click();
   await page.locator('section[aria-label="Snoozed"] [data-session-id="design"]').waitFor();
   check('hover Snooze saves the selected time without any Undo toast', await noUndo());
-  // The menu follows its card to Snoozed, still open, and now offers Unsnooze. Its placement is checked in the real Webapp: the mock places a new popover before its anchor ref exists.
+  // Check placement in the real Webapp: the harness can mount the moved popover before its anchor ref exists.
   await snoozeDialog.getByRole('button', { name: 'Unsnooze', exact: true }).waitFor();
   check('Snooze menu stays open on the card moved to Snoozed', await design.getAttribute('data-menu-open') === 'true' && await snooze.getAttribute('aria-expanded') === 'true');
   await page.keyboard.press('Escape');
@@ -415,7 +410,7 @@ try {
   const disabledDelete = page.getByRole('button', { name: 'Delete session', exact: true });
   check('working session Delete remains disabled, icon-only, and its tooltip says why', await disabledDelete.isDisabled() && await disabledDelete.locator('svg').count() === 1 && await disabledDelete.textContent() === '' && await disabledDelete.evaluate(el => el.closest('.sf-menu-tool-wrap').dataset.sfTip === 'Delete session\nAvailable once the session is idle.'));
   check('disabled Delete icon and text retain the red theme color and dimming', await deleteIsRed(disabledDelete) && await disabledDelete.evaluate(el => Number(getComputedStyle(el).opacity) < 1));
-  // The shared tip's anchor sits in the sidebar at the hovered button's place, here the menu beside it. In Desktop the sidebar's container scrolls, so an anchor overflowing the sidebar raised a scrollbar and shrank the whole sidebar, moving its footer up.
+  // Desktop's sidebar scrolls, so an overflowing tooltip anchor can trigger a scrollbar and shift the footer.
   {
     const pin = page.getByRole('button', { name: 'Pin', exact: true }), box = await pin.boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 3 });
@@ -525,7 +520,6 @@ try {
   await page.getByRole('button', { name: 'In 1 hour', exact: true }).click();
   await page.locator('section[aria-label="Snoozed"] [data-session-id="design"]').waitFor();
   check('snoozing a pinned session wins without clearing its pin', await design.locator('.sf-pin').count() === 1);
-  // The menu stayed open on the moved card: Unsnooze is right there.
   await snoozeDialog.getByRole('button', { name: 'Unsnooze', exact: true }).click();
   await page.locator('section[aria-label="Pinned"] [data-session-id="design"]').waitFor();
   check('restoring a pinned snooze returns to Pinned, marked by the group pin instead of its own', !await design.locator('.sf-pin').count() && await page.locator('section[aria-label="Pinned"] > .sf-pinned-mark').count() === 1);
@@ -534,7 +528,6 @@ try {
   await page.locator('section[aria-label="Ready"] [data-session-id="design"]').waitFor();
   check('Unpin returns the session to Ready without any Undo toast', await noUndo());
   await design.hover(); await snooze.click();
-  // Monday is the next Monday; on a Sunday it merges with +1 day, on a Monday with +1 week.
   const { expectedMonday, mondayName, dayChoices } = await page.evaluate(() => {
     const monday = new Date(), weekday = monday.getDay();
     monday.setDate(monday.getDate() + ((8 - weekday) % 7 || 7)); monday.setHours(9, 0, 0, 0);
@@ -575,14 +568,13 @@ try {
   check('open row context menu retains row highlight, actions and hidden metadata off hover', await design.getAttribute('data-menu-open') === 'true' && await design.evaluate(el => getComputedStyle(el).backgroundColor) === rowHoverBackground && await snooze.isVisible() && await archive.isVisible() && await design.locator('.sf-provider,.sf-token,.sf-time').evaluateAll(els => els.every(el => getComputedStyle(el).visibility === 'hidden')));
   check('context menu omits archive and snooze actions', !await context.getByRole('button', { name: /^(?:Unarchive|Archive|Snooze)/ }).count());
   check('context menu offers Rename, Copy session ID and Project last instead of the old filter action', await context.getByRole('button', { name: 'Rename', exact: true }).count() === 1 && await context.getByRole('button', { name: 'Copy session ID', exact: true }).count() === 1 && !await context.getByRole('button', { name: /^Filter by / }).count() && await context.locator('[role=toolbar] button').last().getAttribute('aria-label') === 'Project');
-  // Desktop's PopoverContent carries Tailwind w-72 (288px): without an inline max-content width, the 520px menu spills past the popover's background.
+  // Desktop's default `w-72` popover is narrower than the menu, so its background needs the width override.
   check('session menu popover sizes itself to the menu, overriding Desktop w-72', await context.evaluate(el => el.style.width === 'max-content' && el.getBoundingClientRect().width >= el.querySelector('.sf-session-menu').getBoundingClientRect().width));
   check('session menu is 520px wide: title with Rename and AutoTitler at its end, ID with Copy, then Pin, Delete, Move | Project sharing the width', await context.locator('.sf-session-menu').evaluate(menu => {
     const lines = [...menu.querySelectorAll(':scope > .sf-menu-line')], r = menu.getBoundingClientRect();
     const tools = [...menu.querySelectorAll('[role=toolbar] .sf-menu-tool')], boxes = tools.map(el => el.getBoundingClientRect());
     const divider = menu.querySelector('.sf-menu-toolbar-divider').getBoundingClientRect(), ends = lines.map(line => line.lastElementChild.getBoundingClientRect());
     const icons = [...menu.querySelectorAll('.sf-menu-tool svg')].map(el => el.getBoundingClientRect()), head = [...lines[0].querySelectorAll('button')].map(el => el.getAttribute('aria-label'));
-    // Each line holds its text and buttons side by side on one row.
     const oneRow = line => { const boxes = [...line.children].map(el => el.getBoundingClientRect()), middle = box => box.top + box.height / 2; return boxes.every(box => Math.abs(middle(box) - middle(boxes[0])) < 1.5) && boxes.every((box, i) => !i || box.left >= boxes[i - 1].right - .5); };
     return Math.round(r.width) === 520 && lines.length === 2 && lines.every(oneRow) && JSON.stringify(head) === JSON.stringify(['Rename', 'Rename with AutoTitler']) && Math.abs(ends[0].right - ends[1].right) < .5
       && JSON.stringify(tools.map(el => el.getAttribute('aria-label'))) === JSON.stringify(['Pin', 'Delete session', 'Move to project', 'Project'])
@@ -590,7 +582,7 @@ try {
       && icons.every(icon => icon.width === 14 && icon.height === 14) && tools.every(el => el.textContent === '');
   }));
   const menuDelete = context.getByRole('button', { name: 'Delete session', exact: true });
-  // Desktop's Tailwind reset makes every svg a block; the harness has no such reset, so add it to see what Desktop draws. A block arrow broke the subagent detail onto three lines.
+  // Desktop's Tailwind reset makes SVGs block-level; the harness must apply it explicitly.
   await context.locator('.sf-stats:not([aria-busy])').waitFor();
   const preflight = await page.addStyleTag({ content: 'img,svg,video,canvas{display:block;vertical-align:middle}' });
   check('session figures keep every item on one line under Desktop\'s svg reset, inside the menu', await context.locator('.sf-session-menu').evaluate(menu => {
@@ -649,7 +641,6 @@ try {
   check('a reopened Project menu still shows Clear filter for the filtering folder', await projectMenu.getByRole('button', { name: 'Clear filter', exact: true }).count() === 1);
   await projectMenu.screenshot({ path: join(screenshotDir, 'project-clear-filter.png') });
   await page.keyboard.press('Escape'); await page.keyboard.press('Escape');
-  // An unfocused query and an active project filter share one fill, the picker's selected-row background, so a narrowed list shows at a glance.
   const activeSearch = page.locator('.sf-search');
   await activeSearch.locator('input').fill('a'); await activeSearch.locator('input').blur(); await page.mouse.move(1100, 850); await page.waitForTimeout(150);
   const activeFills = await page.evaluate(() => { const search = document.querySelector('.sf-search'), filter = document.querySelector('.sf-header .sf-icon[data-filtered=true]'), bg = el => el && getComputedStyle(el).backgroundColor; return { search: bg(search), filter: bg(filter), ring: getComputedStyle(search).boxShadow, active: search.dataset.active }; });
@@ -671,7 +662,6 @@ try {
   check('the selected project row uses the same fill as the active filter button', await filters.locator('.sf-project-choice[aria-pressed=true]').evaluate(el => getComputedStyle(el).backgroundColor) === activeFills.filter);
   await filters.getByRole('button', { name: 'All projects', exact: true }).click();
   check('All projects clears active icon and closes filter picker', !await filters.count() && await page.getByRole('button', { name: 'Filter sessions', exact: true }).getAttribute('data-filtered') === 'false');
-  // Project actions keep the menu open, so it is opened only when it is not already.
   const openProject = async () => { if (await projectMenu.count()) return; await design.click({ button: 'right' }); await context.getByRole('button', { name: 'Project', exact: true }).click(); await projectMenu.waitFor(); };
   await openProject();
   await projectMenu.getByRole('button', { name: 'Rename project', exact: true }).click();
@@ -726,7 +716,7 @@ try {
     };
     window.addEventListener('contextmenu', window.fixtureContextCoordinator, true);
   });
-  // Native Button overwrites data-slot; the SDK's independent marker must survive.
+  // Native Button overwrites `data-slot`, so project actions need the independent SDK marker.
   await filters.getByRole('button', { name: 'Filter by docs', exact: true }).evaluate(el => el.setAttribute('data-slot', 'button'));
   await filters.getByRole('button', { name: 'Filter by docs', exact: true }).click({ button: 'right' });
   await projectMenu.waitFor();
@@ -819,7 +809,6 @@ try {
   check('dropped native write stays Ready, reports failed readback, and creates no Undo', await page.locator('section[aria-label="Ready"] [data-session-id="design"]').count() === 1 && await noUndo());
   await page.evaluate(() => { window.hermesT3SidebarHarness.control.dropArchiveWrite = false; });
   await page.getByRole('button', { name: 'Simulate runtime failure' }).click();
-  // An earlier action error keeps the strip's summary; the runtime failure joins its details.
   await page.locator('.sf-strip li', { hasText: 'Runtime status unavailable' }).waitFor({ state: 'attached' });
   check('runtime failure explicitly unknown, native archives remain Archived', await page.locator('section[aria-label="Archived"] [data-session-id="archived"]').count() === 1);
   await page.locator('[data-session-id="archived"]').hover();
@@ -920,7 +909,7 @@ try {
   check('new runtime-only empty session stays hidden with no draft prompt', !await runtimeDraft.count());
   await page.evaluate(() => { window.hermesT3SidebarHarness.control.mountedDrafts['synthetic-runtime-draft'] = 'PRIVATE unsent robot prompt'; });
   await runtimeDraft.waitFor();
-  // The card can appear first from the draft the sync recorded on entering; the focused card's own marker follows its composer's next 2 s poll.
+  // Entry sync can expose the card before focused-composer polling supplies its draft marker.
   await page.waitForFunction(() => document.querySelector('[data-session-id="synthetic-runtime-draft"]')?.dataset.hasDraft === 'true');
   check('typing in a hidden empty session reveals its card through ordinary focused composer polling', await runtimeDraft.getAttribute('data-has-draft') === 'true' && await runtimeDraft.locator('.sf-row-title').textContent() === 'New session');
   check('zero-message draft card has its exact project name, native icon/color and provider', await runtimeDraft.locator('.sf-project-name').textContent() === 'Draft robot' && await runtimeDraft.locator('[data-codicon="tools"]').count() === 1 && await runtimeDraft.locator('[data-provider-mark="anthropic"]').count() === 1 && await runtimeDraft.locator('.sf-project-icon').evaluate(el => getComputedStyle(el).color === 'rgb(255, 96, 0)'));
@@ -963,11 +952,9 @@ try {
   check('confirmed new empty session shows New session without unavailable project or Untitled text', await empty.locator('.sf-row-title').textContent() === 'New session' && !/Project unavailable|Untitled session/i.test(await empty.innerText()) && await empty.locator('.sf-open').getAttribute('aria-label') === 'New session');
   await page.evaluate(async () => {
     const fixture = window.hermesT3SidebarHarness;
-    // Opt in to the detailed Working indicator for the subagent checks, as the settings switch would.
     localStorage.setItem('hermes.plugin.hermes-t3sidebar.working-details', 'true');
     fixture.queryClient.setQueryData(['hermes-t3sidebar-preferences', 'working-details'], true);
     fixture.control.live.find(row => row.session_key === 'design').running_subagents = 2;
-    // Its own turn ended after dispatching; the backend keeps that turn's start.
     fixture.control.metadata.runs = { design: { started_at: Date.now() / 1000 - 300, ended_at: Date.now() / 1000 - 240 } };
     await fixture.queryClient.invalidateQueries({ queryKey: ['hermes-t3sidebar'] });
   });
@@ -980,7 +967,6 @@ try {
       && time.left - count.right >= 3 && Math.abs(centre(count) - centre(time)) <= 1
       && getComputedStyle(el.querySelector('.sf-subagents')).fontWeight === '400' && getComputedStyle(el.querySelector('.sf-working-duration')).fontWeight === '600';
   }));
-  // The same card compacting: the pinched ring replaces the dashed one, +2 and the time stay put.
   await page.evaluate(async () => {
     const fixture = window.hermesT3SidebarHarness;
     fixture.control.live.find(row => row.session_key === 'design').compacting = true;
@@ -1028,7 +1014,6 @@ try {
     const fixture = window.hermesT3SidebarHarness;
     return !fixture.control.rows.some(row => row.id === 'synthetic-new-empty') && fixture.calls.some(call => call[0] === 'rest' && call[1] === '/sessions/synthetic-new-empty/snapshot');
   }));
-  // The server response, not a browser completion event, owns this marker.
   await page.evaluate(async () => {
     const fixture = window.hermesT3SidebarHarness;
     fixture.control.rows.find(row => row.id === 'readme').unread = false;
@@ -1050,7 +1035,6 @@ try {
     const fixture = window.hermesT3SidebarHarness;
     return !fixture.control.metadata.completions.readme && fixture.calls.some(call => call[0] === 'rest' && call[1] === '/sessions/readme' && call[2]?.body?.action === 'ack_done' && call[2].body.done_token === 'synthetic-server-turn');
   }) && await noUndo());
-  // Exercise the real Archived pagination control without expanding active history.
   await page.evaluate(() => window.hermesT3SidebarHarness.loadArchivePaginationFixtures());
   await page.locator('[data-session-id="synthetic-page-active-0"]').waitFor();
   await page.getByRole('button', { name: 'Archived (100)', exact: true }).waitFor();
@@ -1089,7 +1073,6 @@ try {
   await oldArchive.hover(); await oldArchive.getByRole('button', { name: 'Archive session', exact: true }).click();
   await page.locator('section[aria-label="Archived"] [data-session-id="synthetic-page-archive-600"]').waitFor();
   check('601st archive Unarchive and rearchive re-read both shelves without banners', await noUndo());
-  // Reset into large labeled synthetic data, never a live history.
   await page.evaluate(() => window.hermesT3SidebarHarness.loadDenseFixtures());
   await page.locator('[data-session-id="synthetic-active-000"]').waitFor();
   await page.waitForFunction(() => document.querySelector('[data-session-id="synthetic-working-000"]')?.dataset.working === 'true');
@@ -1177,7 +1160,6 @@ try {
         toolbar: [...el.querySelector('.sf-header').children].map(rect), sections: [...el.querySelectorAll('.sf-section')].map(s => ({ name: s.dataset.section, rect: rect(s), header: s.querySelector('.sf-section-toggle') ? rect(s.querySelector('.sf-section-toggle')) : null, body: rect(s.querySelector('.sf-section-body')), scrollHeight: s.querySelector('.sf-section-body').scrollHeight, count: s.querySelectorAll('.sf-row').length })) };
     });
     check(`${height}px: logical Ready rows use a bounded viewport while small priority shelves retain all 20 rows`, layout.sections.find(s => s.name === 'active').count > 0 && layout.sections.find(s => s.name === 'active').count < 30 && layout.sections.filter(s => s.name !== 'active').every(s => s.count === 20));
-    // At 400px the shelves' one-card floors (Ready's card and three headings with a card each) exceed the pane: the shelves scroll as a whole rather than cutting cards to their metadata line, and Ready's 40% gives way. At 650px they fit and the shares are unchanged.
     const crowded = height === 400;
     check(`${height}px: Pinned before headerless Ready, secondary headings fixed${crowded ? '' : ' and visible'}`, layout.sections.map(s => s.name).join(',') === 'pinned,active,working,snoozed,archived' && layout.sections.slice(0, 2).every(s => !s.header) && layout.sections.slice(2).every(s => s.header.height === 30 && s.header.top >= layout.list.top && (crowded || s.header.bottom <= layout.root.bottom) && s.body.top >= s.header.bottom));
     if (crowded) {
@@ -1199,15 +1181,14 @@ try {
     await page.getByRole('searchbox').fill(''); await page.waitForTimeout(100);
     check(`${height}px: dense Snoozed gets the same two-card minimum before Archived`, await page.locator('[data-section="snoozed"]').evaluate(el => {
       const grid = el.parentElement.getBoundingClientRect().height;
-      // Chromium quantizes flex tracks to 1/64px; preserve the CSS minimum without a subpixel false failure.
+      // Chromium quantizes flex sizes to 1/64px; round the expected minimum down to that precision.
       return el.getBoundingClientRect().height >= Math.floor(Math.min(30 + 2 * 54, grid * .2 - 1) * 64) / 64;
     }));
     check(`${height}px: toolbar single line and Search left of Filter and New session`, layout.toolbar.length === 3 && layout.toolbar.every(r => Math.abs((r.top + r.bottom) / 2 - (layout.toolbar[0].top + layout.toolbar[0].bottom) / 2) < 2) && layout.toolbar.every((r, i, arr) => !i || arr[i-1].right <= r.left));
-    // Scroll each body in turn: every other category's scrollTop AND geometry stay fixed.
     for (const section of ['pinned', 'active', 'working', 'snoozed', 'archived']) {
       await page.locator('.sf-section-body').evaluateAll(els => els.forEach(el => { el.scrollTop = 0; }));
       const body = page.locator(`[data-section="${section}"] .sf-section-body`);
-      // In a crowded pane the shelves scroll as a whole: bring this body into view first, so only the wheel is measured.
+      // Playwright hover can scroll the outer pane, contaminating inner-scroll measurements.
       await body.scrollIntoViewIfNeeded();
       const before = await page.locator('.sf-section-body').evaluateAll(els => els.map(el => ({ top: el.getBoundingClientRect().top, scroll: el.scrollTop })));
       await body.hover(); await page.mouse.wheel(0, 280);
@@ -1227,11 +1208,10 @@ try {
       const section = el.closest('[data-section]').dataset.section;
       return section === 'archived' ? el.scrollTop > 0 : section === 'active' ? el.scrollTop === readyScroll : el.scrollTop === 0;
     }), readyScroll));
-    // The shelves scroll as a whole in the crowded pane too: reset them, or hover() scrolls the card into view and moves the title it compares.
     await page.locator('.sf-section-body, .sf-shelves').evaluateAll(els => els.forEach(el => { el.scrollTop = 0; }));
     const card = page.locator('[data-session-id="synthetic-active-000"]');
     const metadata = await card.locator('.sf-card-meta').boundingBox(), title = await card.locator('.sf-row-title').boundingBox();
-    // Registered lengths compute to px: the 1.5em fade of the 14px title reads 21px. The right fade drawn is --sf-cut × --sf-fade-end.
+    // Registered CSS lengths compute to pixels, so the 1.5em fade is 21px at a 14px font size.
     const fadeState = el => { const style = getComputedStyle(el); return { cut: style.getPropertyValue('--sf-cut'), start: style.getPropertyValue('--sf-fade-start'), end: style.getPropertyValue('--sf-fade-end'), left: el.scrollLeft, max: el.scrollWidth - el.clientWidth, overflow: style.textOverflow, mask: style.maskImage, transition: style.transitionProperty }; };
     const cardTitle = card.locator('.sf-row-title');
     const rest = await cardTitle.evaluate(fadeState);
@@ -1241,7 +1221,6 @@ try {
       return getComputedStyle(el).rowGap === '1px' && meta.height === 19 && title.height === 19 && title.top - meta.bottom === 1 && Math.abs((meta.top + title.bottom) / 2 - (bounds.top + bounds.bottom) / 2) < 1;
     }));
     await card.hover(); const action = await card.locator('.sf-hover').boundingBox(), titleHovered = await card.locator('.sf-row-title').boundingBox();
-    // The actions take the metadata line's box, like T3 Code's first-line actions, so they never reach the title line.
     check(`${height}px: hover actions cover exactly the metadata line, clear of the title, title unaffected`, Math.abs(action.y - metadata.y) < .5 && action.height === metadata.height && action.y + action.height <= titleHovered.y && JSON.stringify(titleHovered) === JSON.stringify(title));
     if (height === 400) {
       await page.waitForTimeout(700);
@@ -1249,7 +1228,6 @@ try {
       await page.mouse.move(1100, 850);
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await card.hover();
-      // The dwell keeps the title still at first; then it scrolls with both edges faded until its end shows, where only the left fade remains.
       const dwell = await cardTitle.evaluate(fadeState);
       await page.waitForFunction(() => { const el = document.querySelector('[data-session-id="synthetic-active-000"] .sf-row-title'); return el.scrollLeft > 8 && el.scrollLeft < el.scrollWidth - el.clientWidth - 80; });
       const moving = await cardTitle.evaluate(fadeState);
@@ -1282,7 +1260,6 @@ try {
     await page.waitForFunction(count => (document.querySelector('[data-section="pinned"]')?.querySelectorAll('.sf-row').length || 0) === count, count);
     if (count === 1) check('Pinned uses natural flex sizing rather than a calculated grid track', await page.locator('[data-section="pinned"]').evaluate(el => getComputedStyle(el.parentElement).display === 'flex' && getComputedStyle(el).flexGrow === '0' && !el.parentElement.style.gridTemplateRows));
     if (!count) check('empty Pinned reserves no space and Ready starts at the top', await page.locator('[data-section="pinned"]').evaluate(el => el.getBoundingClientRect().height === 0 && !el.querySelector('.sf-row')) && await page.locator('.sf-scroll').evaluate(list => Math.abs(list.getBoundingClientRect().top - list.querySelector('[data-section="active"]').getBoundingClientRect().top) <= 1));
-    // The 6px above the cards hold the group pin straddling the outline; below, the group touches Ready (its -1px margin cancels the shelf gap), so the outline sits 2px above Ready's first card background, like any two adjacent cards.
     else check(`Pinned with ${count} cards shrinks to content without blank space and touches Ready`, await page.locator('[data-section="pinned"]').evaluate((el, count) => Math.abs(el.getBoundingClientRect().height - 6 - count * 54) <= 1 && Math.abs(el.nextElementSibling.getBoundingClientRect().top - el.getBoundingClientRect().bottom) <= .5, count));
   }
 
@@ -1290,7 +1267,7 @@ try {
     await page.locator('.harness-sidebar').evaluate(el => { el.style.height = '1000px'; });
     await page.evaluate(async count => {
       const fixture = window.hermesT3SidebarHarness; fixture.loadDenseFixtures();
-      // Keep Pinned at an ordinary size: this case exercises Working's content sizing, not the oversized-group cap.
+      // An oversized Pinned group would dominate the available height and hide other shelves' intrinsic sizing.
       fixture.control.rows = fixture.control.rows.filter(row => !row.id.startsWith('synthetic-pinned-') || Number(row.id.slice(-3)) < 2);
       fixture.control.rows = fixture.control.rows.filter(row => !row.id.startsWith('synthetic-working-') || Number(row.id.slice(-3)) < count);
       const ids = new Set(fixture.control.rows.map(row => row.id));
@@ -1303,7 +1280,6 @@ try {
     check(`Working ${count}: CSS flex sizes it from its content, with no inline size`, await page.locator('[data-section="working"]').evaluate(el => getComputedStyle(el.parentElement).display === 'flex' && !el.style.height && !el.style.maxHeight && !el.parentElement.style.gridTemplateRows));
     if (!count) check('empty Working retains only its 30px header and no scroll-body footprint', await page.locator('[data-section="working"]').evaluate(el => el.querySelector('.sf-section-toggle').getBoundingClientRect().height === 30 && el.querySelector('.sf-section-body').getBoundingClientRect().height === 0));
     if (count === 2) {
-      // A CSS row-size change must flow through intrinsic layout without new data.
       await page.locator('.harness-sidebar').evaluate(el => { el.style.height = '1800px'; });
       const css = await page.addStyleTag({ content: '[data-section="working"] .sf-row{height:70px}' });
       check('Working follows actual CSS content height without recalculating JavaScript row geometry', await page.locator('[data-section="working"]').evaluate(el => Math.abs(el.getBoundingClientRect().height - 170) <= 1));
@@ -1312,7 +1288,6 @@ try {
   }
   await page.evaluate(() => window.hermesT3SidebarHarness.loadDenseFixtures());
   await page.waitForFunction(() => document.querySelector('[data-section="working"]')?.querySelectorAll('.sf-row').length === 20);
-  // Errors consume real pane height: category headers must survive that reduction.
   for (const banner of ['none', 'error']) {
     if (banner === 'error') {
       await page.evaluate(() => { window.hermesT3SidebarHarness.control.archiveError = true; });
@@ -1323,12 +1298,11 @@ try {
       await page.evaluate(() => { window.hermesT3SidebarHarness.control.archiveError = false; });
     }
 
-    // The Usage/Limits footer is a fixed row below the list. Pad each pane by its height so these cases keep testing the same list heights they did before the footer existed (the 300px case is the shortest list the flex minima fit with an error note).
+    // A 300px list probes the shelf minimums at the fit boundary with an error note.
     const footerHeight = await page.locator('.sf-footer').evaluate(el => el.getBoundingClientRect().height);
     for (const base of [300, 350, 400]) {
       const height = base + footerHeight;
       await page.locator('.harness-sidebar').evaluate((el, height) => { el.style.height = `${height}px`; }, height);
-      // Each populated shelf keeps a whole card; when those floors exceed the pane, the shelves scroll as a whole and every heading and body can be reached instead of being clipped.
       const geometry = await page.locator('.sf-scroll').evaluate(list => {
         const bounds = list.getBoundingClientRect(), shelves = list.querySelector('.sf-shelves');
         const inside = el => { const r = el.getBoundingClientRect(); return r.top >= bounds.top && r.bottom <= bounds.bottom + 1; };
@@ -1359,7 +1333,7 @@ try {
   await page.reload();
   await page.getByRole('button', { name: 'Plugin settings', exact: true }).click();
   const presetSetting = page.locator('[aria-label="Snooze preset time"]');
-  // The +1 day and +1 week choices exist on every weekday, merged with Monday on a Sunday (+1 day) or a Monday (+1 week), so their names are matched whatever today is.
+  // The Monday preset merges with Tomorrow on Sunday and with In 1 week on Monday.
   const TOMORROW_AT_1435 = /^Tomorrow(, Monday)? at 14:35$/, WEEK_AT_1435 = /^(In 1 week|Monday, in 1 week) at 14:35$/;
   check('plugin settings default the shared day preset time to 09:00', await presetSetting.inputValue() === '09:00');
   await presetSetting.fill('14:35');
@@ -1480,7 +1454,7 @@ try {
     ];
     await fixture.queryClient.invalidateQueries({ queryKey: ['hermes-t3sidebar'] });
   });
-  // Desktop's input need not inherit the harness's global border-box reset.
+  // Desktop inputs may lack the harness's global `border-box` reset.
   const contentBox = await page.addStyleTag({ content: 'input{box-sizing:content-box}' });
   for (const [trigger, dialogName] of [['Filter sessions', 'Session filters'], ['New session', 'New session project']]) {
     for (const [width, height] of [[1200, 900], [360, 320]]) {
@@ -1511,7 +1485,6 @@ try {
   }
   await contentBox.evaluate(el => el.remove());
   {
-    // Cards enter and leave by clipping their slot while the card keeps its full height; content-sized shelves follow.
     const motion = await browser.newPage({ viewport: { width: 900, height: 760 } });
     motion.on('pageerror', error => errors.push(error));
     await motion.emulateMedia({ reducedMotion: 'no-preference' });
@@ -1537,7 +1510,6 @@ try {
     check('cards returning from search grow from a clipped slot and Working grows with them', returning.entering.length > 0 && returning.rows && returning.working > 31 && returning.working < rest.working - 1);
     await motion.waitForTimeout(400);
     check('returned cards settle at their full stride', (await sample()).entering.length === 0 && Math.abs((await sample()).working - rest.working) < 1);
-    // Moving categories: Ready -> Working leaves a ghost in Ready and grows a slot in Working.
     await motion.evaluate(async () => {
       const fixture = window.hermesT3SidebarHarness;
       const live = fixture.control.live.find(row => row.session_key === 'design');
@@ -1553,13 +1525,11 @@ try {
     await motion.close();
   }
   {
-    // Metadata motion on cards that stay in place: the open card's pencil, a ticking Working timer and a Pinned card's status.
     const meta = await browser.newPage({ viewport: { width: 900, height: 760 } });
     meta.on('pageerror', error => errors.push(error));
     await meta.emulateMedia({ reducedMotion: 'no-preference' });
     await meta.goto(`http://127.0.0.1:${server.address().port}`);
     await meta.waitForSelector('[data-session-id="root"][data-working=true]');
-    // Runs `act`, then samples `probe` on every frame for `ms`; both are function sources evaluated in the page.
     const frames = (act, probe, ms) => meta.evaluate(async ({ act, probe, ms }) => {
       const read = new Function(`return (${probe})()`), samples = [], start = performance.now();
       await new Function(`return (${act})()`)();
@@ -1572,7 +1542,7 @@ try {
     await meta.waitForTimeout(300);
     const pencil = `() => { const row = document.querySelector('[data-session-id="${open}"]'), marks = row.querySelectorAll('.sf-draft-mark'), mark = marks[marks.length - 1];
       return { time: row.querySelector('.sf-time').getBoundingClientRect().left, marks: marks.length, labelled: row.querySelectorAll('.sf-draft-mark[aria-label]').length, opacity: mark ? Number(getComputedStyle(mark).opacity) : null, width: mark ? mark.getBoundingClientRect().width : null }; }`;
-    // The focused composer is read every 2 s, so each sample run covers one read and the motion after it.
+    // The focused composer is read every 2 seconds, so the sample must cover a poll and the ensuing animation.
     const typing = await frames(`() => { window.hermesT3SidebarHarness.control.mountedDrafts['${open}'] = 'typing'; }`, pencil, 2700);
     const shown = typing.filter(sample => sample.marks), [rest, typed] = [typing[0], typing.at(-1)];
     check('typing on the open card first slides the time aside, with the pencil invisible, then fades the pencil in', shown.some(sample => sample.width > 1 && sample.width < 12 && sample.opacity === 0 && sample.time < rest.time - 1 && sample.time > typed.time + 1)
@@ -1581,7 +1551,6 @@ try {
     const leaving = clearing.filter(sample => sample.marks && !sample.labelled);
     check('emptying the composer fades the pencil out first, then closes its room, and removes the unlabelled copy', leaving.some(sample => sample.width > 12.5 && sample.opacity > 0.1 && sample.opacity < 0.9)
       && leaving.some(sample => sample.opacity === 0 && sample.width > 1 && sample.width < 12) && !clearing.at(-1).marks && Math.abs(clearing.at(-1).time - rest.time) < 0.5);
-    // 59s to 1m: a same-width tick, then a narrower value.
     await meta.evaluate(() => { const fixture = window.hermesT3SidebarHarness; fixture.control.live.find(item => item.id === 'runtime-worker').turn_started_at = Date.now() / 1000 - 58.3; return fixture.queryClient.invalidateQueries(); });
     await meta.waitForFunction(() => document.querySelector('[data-session-id="root"] .sf-working-duration')?.textContent === '58s');
     const ticks = await frames('() => {}', `() => { const label = document.querySelector('[data-session-id="root"] .sf-working-duration'), fx = label.querySelector('.sf-roll-fx'), fall = fx?.querySelector('.sf-roll-in');
@@ -1590,7 +1559,6 @@ try {
     check('a same-width tick drops its new digit straight down over the transparent label, without resizing it', tick.length > 3 && tick.every(sample => sample.hidden && Math.abs(sample.width - settled[0].width) < 0.1 && sample.fallLeft === tick[0].fallLeft) && tick.at(-1).fallTop > tick[0].fallTop);
     check('a narrower value slides its slot while the new characters only fall, and the overlay leaves once done', minute.length > 3 && minute.some(sample => sample.width < minute[0].width - 0.5 && sample.width > settled.at(-1).width + 0.5)
       && minute.every(sample => sample.fallLeft === minute[0].fallLeft) && !ticks.at(-1).fx && !ticks.at(-1).hidden && ticks.at(-1).text === '1m');
-    // The fixture's pinned idle session starts a turn and finishes it: Pinned keeps it, so its time slot swaps in place.
     await meta.evaluate(() => { const fixture = window.hermesT3SidebarHarness; fixture.control.live.push({ id: 'runtime-pinned', session_key: 'pinned', status: 'working', turn_started_at: Date.now() / 1000 - 30 }); return fixture.queryClient.invalidateQueries(); });
     await meta.waitForSelector('[data-section=pinned] [data-session-id="pinned"] [data-status=working]');
     await meta.waitForTimeout(400);
@@ -1600,22 +1568,20 @@ try {
     const swapped = swap.filter(sample => sample.age);
     check('a Pinned card changing status fades the old badge out, slides its slot, then fades the new one in', swapped.some(sample => sample.ghost > 0.1 && sample.ghost < 0.9 && sample.fresh === 0 && Math.abs(sample.width - swap[0].width) < 0.1)
       && swapped.some(sample => sample.ghost === null && sample.fresh === 0 && sample.width < swap[0].width - 1 && sample.width > swap.at(-1).width + 1) && swap.at(-1).fresh === 1 && swap.at(-1).ghost === null);
-    // A send empties the composer before the server answers: the pencil stays until the card shows its new status. Desktop raises awaitingResponse after emptying the composer.
+    // Desktop empties the composer before setting `awaitingResponse`.
     const draftShown = async () => {
       await meta.evaluate(id => { window.hermesT3SidebarHarness.control.mountedDrafts[id] = 'a prompt'; window.hermesT3SidebarHarness.host.state.awaitingResponse.set(false); }, open);
-      // Attached rather than visible: the pointer still rests on the card, whose hover actions hide its metadata's right side.
+      // The pointer is still over the card, so hover actions can hide the draft marker.
       await meta.waitForSelector(`[data-session-id="${open}"] .sf-draft-mark[aria-label]`, { state: 'attached', timeout: 4000 });
       await meta.waitForTimeout(500);
     };
     const send = `() => { const fixture = window.hermesT3SidebarHarness; fixture.control.mountedDrafts['${open}'] = ''; fixture.host.state.awaitingResponse.set(true); }`;
     await draftShown();
-    // Without a new status (a turn queued behind another), the pencil leaves once the periodic composer read would have dropped it.
     const unanswered = await frames(send, pencil, 2900);
     const sentAt = unanswered.findIndex(sample => !sample.labelled), heldFor = unanswered.slice(sentAt).filter(sample => sample.marks && sample.opacity === 1).length;
     check('a sent pencil without a new status stays whole for most of two seconds, then leaves', sentAt >= 0 && heldFor > 60 && unanswered.slice(sentAt).some(sample => sample.marks && sample.opacity > 0.1 && sample.opacity < 0.9) && !unanswered.at(-1).marks);
     const restore = await meta.evaluate(id => { const live = window.hermesT3SidebarHarness.control.live.find(item => item.session_key === id); return live && { status: live.status, turn_started_at: live.turn_started_at }; }, open);
     await draftShown();
-    // A new status shortly after the send moves the card (this pinned fixture from Ready to Pinned; an unpinned one goes to Working): it folds out of Ready with its pencil and grows into its new category with its new status, neither playing metadata motion.
     const moved = await frames(`() => { (${send})(); setTimeout(() => { const fixture = window.hermesT3SidebarHarness, live = fixture.control.live.find(item => item.session_key === '${open}');
         if (live) Object.assign(live, { status: 'working', turn_started_at: Date.now() / 1000 }); else fixture.control.live.push({ id: 'runtime-${open}', session_key: '${open}', status: 'working', turn_started_at: Date.now() / 1000 });
         fixture.host.state.awaitingResponse.set(false);
@@ -1634,8 +1600,7 @@ try {
       if (restore) Object.assign(fixture.control.live[index], restore); else fixture.control.live.splice(index, 1);
       fixture.host.state.awaitingResponse.set(false); return fixture.queryClient.invalidateQueries(); }, [open, restore]);
     await meta.waitForSelector(`[data-section=active] [data-session-id="${open}"]`);
-    // A card leaving while its Working timer rolls folds out showing the new value, not the roll's frozen overlay.
-    // The earlier 59s -> 1m case now ticks only once a minute. Start a fresh seconds-range fixture and let its reset settle before catching a real interval tick.
+    // Reset to the seconds range and let it settle; after one minute the timer only ticks once a minute.
     await meta.evaluate(() => { const fixture = window.hermesT3SidebarHarness; fixture.control.live.find(item => item.id === 'runtime-worker').turn_started_at = Date.now() / 1000 - 5; return fixture.queryClient.invalidateQueries(); });
     await meta.waitForFunction(() => {
       const label = document.querySelector('[data-session-id="root"] .sf-working-duration');
@@ -1657,17 +1622,16 @@ try {
     });
     check('a card leaving mid-roll folds out with its new value and no roll overlay', caught && caught.shown === caught.text && !caught.overlays);
     await meta.getByRole('searchbox').fill('');
-    // Reduced motion changes everything at once; a roll already in flight finishes first.
+    // A roll already in flight can finish after reduced motion is enabled.
     await meta.emulateMedia({ reducedMotion: 'reduce' });
     await meta.waitForTimeout(400);
-    // Only script-started animations count: the project name's cut fade is a scroll-driven CSS animation that is always present.
+    // Exclude the persistent scroll-driven CSS fade when counting script-started animations.
     const still = await frames(`() => { window.hermesT3SidebarHarness.control.mountedDrafts['${open}'] = 'again'; }`, `() => ({ animations: document.getAnimations().filter(animation => !(animation instanceof CSSAnimation || animation instanceof CSSTransition) && animation.effect?.target?.closest?.('.sf-card-meta')).length, fx: !!document.querySelector('.sf-roll-fx, .sf-meta-ghost'), pencil: !!document.querySelector('[data-session-id="${open}"] .sf-draft-mark') })`, 2700);
     console.log(`META REDUCED: ${JSON.stringify({ pencil: still.at(-1).pencil, animated: still.filter(sample => sample.animations).length, overlays: still.filter(sample => sample.fx).length, samples: still.length })}`);
     check('reduced motion shows the pencil and ticks the timer without any metadata animation', still.at(-1).pencil && still.every(sample => !sample.animations && !sample.fx));
     await meta.close();
   }
   {
-    // Re-revealing an already-focused small-list card must not queue focus for the next outside click.
     const focus = await browser.newPage({ viewport: { width: 900, height: 400 } });
     focus.on('pageerror', error => errors.push(error));
     await focus.emulateMedia({ reducedMotion: 'reduce' });
@@ -1702,7 +1666,6 @@ try {
     await focus.close();
   }
   {
-    // Presentation: skeleton first load, the card focus ring, one-card shelf floors, the no-match state, the status strip, the draft pencil and the shared card tooltip.
     const polish = await browser.newPage({ viewport: { width: 1200, height: 900 }, deviceScaleFactor: 1 });
     polish.on('pageerror', error => errors.push(error.message));
     await polish.goto(`http://127.0.0.1:${server.address().port}/?hold=sessions`);
@@ -1720,7 +1683,6 @@ try {
     check('first load shows skeleton cards with the real card stride at the top of the list, shimmering only without reduced motion', skeleton.heights.length === 3 && skeleton.heights.every(height => Math.abs(height - stride) < 0.5)
       && Math.abs(skeleton.top - skeleton.listTop) < 0.5 && skeleton.shimmer === 'sf-shimmer' && stillShimmer === 'none' && skeleton.notes === 0 && !await polish.locator('.sf-skeleton').count());
 
-    // Keyboard focus rings the card itself; a mouse click does not.
     const ring = id => polish.evaluate(key => { const row = document.querySelector(`[data-session-id="${key}"]`); return { shadow: getComputedStyle(row).boxShadow, outline: getComputedStyle(row.querySelector('.sf-open')).outlineStyle }; }, id);
     const ids = await polish.evaluate(() => [...document.querySelectorAll('[data-section=active] .sf-row')].map(row => row.dataset.sessionId));
     await polish.locator(`[data-session-id="${ids[0]}"] .sf-open`).click();
@@ -1734,7 +1696,6 @@ try {
     console.log(`FOCUS RING: ${JSON.stringify({ clicked, keyed, hovered, current })}`);
     const ringed = value => /0px 0px 0px 2px/.test(value.shadow) && value.outline === 'none';
     check('keyboard focus rings the whole card (also hovered and selected), without the inner rectangle, and a click shows no ring', !/0px 0px 0px 2px/.test(clicked.shadow) && ringed(keyed) && ringed(hovered) && ringed(current));
-    // A focus tip opens at once, outside the card on its right.
     await polish.keyboard.press('ArrowDown');
     await polish.locator('.mock-tip').waitFor();
     const focusTip = await polish.evaluate(key => ({ first: document.querySelector('.mock-tip span > span')?.textContent, left: document.querySelector('.mock-tip').getBoundingClientRect().left, right: document.querySelector(`[data-session-id="${key}"]`).getBoundingClientRect().right, titles: document.querySelectorAll('.sf .sf-row [title]').length }), ids[1]);
@@ -1742,7 +1703,6 @@ try {
     await polish.getByRole('searchbox').click();
     check('leaving the card closes its tooltip', !await polish.locator('.mock-tip').count());
 
-    // The viewed card's pencil follows its composer through the existing two-second read; the tint stays off the viewed card.
     const viewed = await polish.evaluate(() => document.querySelector('.sf-row[data-current=true]').dataset.sessionId);
     await polish.evaluate(key => { window.hermesT3SidebarHarness.control.mountedDrafts[key] = 'typing'; }, viewed);
     await polish.locator('.sf-row[data-current=true] .sf-draft-mark[aria-label="Unsent draft"]').waitFor({ timeout: 4000 });
@@ -1752,7 +1712,6 @@ try {
     await polish.locator('.sf-row[data-current=true] .sf-draft-mark').waitFor({ state: 'detached', timeout: 4000 });
     check('emptying the viewed composer drops its pencil', true);
 
-    // A short pane keeps a whole card in every populated shelf and scrolls the shelves rather than clipping the lowest.
     await polish.setViewportSize({ width: 1200, height: 460 });
     await polish.waitForTimeout(100);
     const floors = await polish.evaluate(() => {
@@ -1771,7 +1730,6 @@ try {
     await polish.locator('.harness-sidebar').screenshot({ path: join(screenshotDir, 'short-460-floors.png') });
     await polish.setViewportSize({ width: 1200, height: 900 });
 
-    // No match: the message sits under the search field and empty shelf headings recede.
     const labelColor = name => polish.evaluate(section => getComputedStyle(document.querySelector(`[data-section=${section}] .sf-section-label`)).color, name);
     const accent = await labelColor('archived');
     await polish.getByRole('searchbox').fill('no-such-synthetic-session-5150');
@@ -1782,7 +1740,6 @@ try {
     check('zero-count shelf headings use a quiet neutral label instead of the accent', muted !== accent);
     await polish.getByRole('searchbox').fill('');
 
-    // Two problems: one single-line strip, details on request; the cards' "?" waits for the strip.
     await polish.getByRole('button', { name: 'Simulate missing backend' }).click();
     await polish.getByRole('button', { name: 'Simulate runtime failure' }).click();
     await polish.locator('.sf-strip-more').waitFor();
@@ -1812,9 +1769,7 @@ try {
       const part = selector => { const node = row.querySelector(selector), box = node.getBoundingClientRect(); return { visible: getComputedStyle(node).display !== 'none' && box.height > 0, middle: box.top + box.height / 2 }; };
       return {
         height: rect.height, space: el.nextElementSibling.getBoundingClientRect().top - rect.bottom, readyGap: ready.top + margin - (rect.bottom - parseFloat(outline.bottom)), margin, row: row.getBoundingClientRect().height, rows: el.querySelectorAll('.sf-row').length,
-        // The outline spans exactly the cards' box, the same as a Ready card, and sits under them.
         outline: outline.content !== 'none' && outline.borderTopWidth === '1px' && outline.zIndex === '-1' && getComputedStyle(el).isolation === 'isolate' && rect.left === ready.left && rect.width === ready.width,
-        // Its top and bottom lines are the first and last cards' outermost background rows, so a hovered or selected card covers them (and the gap behind the pin).
         underBackgrounds: rect.top + parseFloat(outline.top) === row.getBoundingClientRect().top + margin && rect.bottom - parseFloat(outline.bottom) === last.bottom - margin,
         markOnBorder: !!mark && Math.abs(mark.top + mark.height / 2 - (rect.top + 7.5)) <= 1,
         ownPins: el.querySelectorAll('.sf-pin').length, stride: parseFloat(getComputedStyle(el.querySelector('.sf-section-body')).getPropertyValue('--sf-card-content')),
@@ -1853,12 +1808,10 @@ try {
     check('search hiding all pinned cards removes the outline, pin and reserved space', await lines.locator('.sf-scroll').evaluate(el => {
       const pinned = el.querySelector('[data-section=pinned]'), ready = el.querySelector('[data-section=active]');
       return pinned.getBoundingClientRect().height === 0 && getComputedStyle(pinned, '::before').content === 'none' && !pinned.querySelector('.sf-pinned-mark') && getComputedStyle(pinned).marginBottom === '-1px'
-        // The no-match message, when shown, leads the list; nothing is reserved between it and Ready.
         && Math.abs(ready.getBoundingClientRect().top - (el.querySelector('.sf-no-match') ? el.querySelector('.sf-no-match').getBoundingClientRect().bottom + 1 : el.getBoundingClientRect().top)) < 0.5;
     }));
     await lines.getByRole('searchbox', { name: 'Search sessions', exact: true }).fill('');
     await lines.locator('[data-session-id="pinned"]').waitFor();
-    // A windowed Pinned list (over 80 cards) positions its cards from the stride it read; switching the line count must re-read it without a remount.
     await lines.evaluate(async () => {
       const fixture = window.hermesT3SidebarHarness; fixture.loadDenseFixtures();
       for (let i = 0; i < 90; i++) fixture.control.metadata.sessions[`synthetic-active-${String(i).padStart(3, '0')}`] = { state: 'active', pinned: true, wake_at: null, settled_at: null, updated_at: Date.now() / 1000 };
@@ -1880,7 +1833,6 @@ try {
           ([...el.querySelectorAll('.sf-section-toggle')].every(header => header.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom + 1) || el.querySelector('.sf-shelves').scrollHeight > el.querySelector('.sf-shelves').clientHeight + 1);
       }));
     }
-    // A few pinned cards in an ordinary window full of Ready sessions: every pinned card stays in sight and Ready scrolls instead.
     await lines.setViewportSize({ width: 1200, height: 810 });
     await lines.locator('.harness-sidebar').evaluate(el => { el.style.height = ''; });
     for (const count of [1, 2, 3, 4]) {
@@ -1902,11 +1854,8 @@ try {
     await lines.close();
   }
   {
-    // Card geometry is themeable: a different content/padding/margin must drive heights, gaps, windowing and shelf minimums alike.
-    // 936px = the former 900px plus the 36px Usage/Limits footer, so the shelves get the list height this case was written for.
     const geometry = await browser.newPage({ viewport: { width: 1200, height: 936 }, deviceScaleFactor: 1 });
     geometry.on('pageerror', error => errors.push(error));
-    // Shelf tracks animate when the fixture changes card counts; measure final layout, like the main page.
     await geometry.emulateMedia({ reducedMotion: 'reduce' });
     await geometry.addInitScript(() => document.addEventListener('DOMContentLoaded', () => {
       const style = document.createElement('style'); style.textContent = ':root{--sf-card-content:44px;--sf-card-padding:7px;--sf-card-margin:2px}'; document.head.append(style);
@@ -1915,7 +1864,6 @@ try {
     await geometry.waitForSelector('.sf-row');
     await geometry.evaluate(async () => {
       const fixture = window.hermesT3SidebarHarness; fixture.loadDenseFixtures();
-      // An oversized Pinned group would dominate the available height instead of testing the themed shelf minimum.
       fixture.control.rows = fixture.control.rows.filter(row => !row.id.startsWith('synthetic-pinned-') || Number(row.id.slice(-3)) < 2);
       fixture.switchScope('themed-card-geometry');
       await fixture.queryClient.invalidateQueries({ queryKey: ['hermes-t3sidebar'] });
@@ -1930,26 +1878,23 @@ try {
         step: top('synthetic-active-001') - top('synthetic-active-000'), working: document.querySelector('[data-section="working"]').getBoundingClientRect().height, shelves };
     });
     check('custom card content, padding and margin drive the row height, gap and windowed stride', layout.height === 62 && layout.margin === '2px' && layout.padding === '7px' && layout.step === 62 && layout.spacer === 100 * 62);
-    // The stylesheet's 20% minimum gives up 1px for the shelf gap (calc(20% - 1px)).
+    // The 1px deduction leaves room for the shelf gap.
     check('custom card geometry drives the two-card shelf minimum', Math.abs(layout.working - Math.max(layout.shelves * .18, Math.min(30 + 2 * 62, layout.shelves * .2 - 1))) <= 1);
     await geometry.close();
   }
   {
-    // Usage footer and page: the real plugin tree under the mocked SDK (not live Electron), with synthetic usage payloads.
     const usageDir = process.env.USAGE_SCREENSHOT_DIR || '/home/hermes/.hermes/cache/scratch/usage-viz';
     await mkdir(usageDir, { recursive: true });
     const usage = await browser.newPage({ viewport: { width: 1300, height: 1000 }, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
     usage.on('pageerror', error => errors.push(error.message));
     await usage.emulateMedia({ reducedMotion: 'reduce' });
-    // A fixed weekday afternoon makes the clock-relative limits fixture (office-hours drain, idle nights and weekends) deterministic, so the projection reliably empties before the next reset and the screenshots are comparable between runs.
+    // Pin the clock during weekday office hours so the synthetic pool reliably empties before its next reset.
     await usage.clock.install({ time: new Date('2026-10-28T15:00:00+01:00') });
-    // Day labels name the month only on the first label and where it changes; the rest are bare day numbers.
     const monthsOnChange = labels => { let month = null; return labels.length > 0 && labels.every((label, index) => {
       const named = label.match(/^([A-Z][a-z]{2}) \d{1,2}$/);
       if (!named) return index > 0 && /^\d{1,2}$/.test(label);
       const changed = named[1] !== month; month = named[1]; return index === 0 || changed;
     }); };
-    // Local midnights (Europe/Paris page zone) at quarter-hour resolution, counted independently of the plugin's helper.
     const pageMidnights = (start, end) => usage.evaluate(([from, to]) => {
       const format = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: 'numeric', hourCycle: 'h23' });
       let count = 0;
@@ -1964,7 +1909,6 @@ try {
     }, metricSelector);
     await usage.goto(`http://127.0.0.1:${server.address().port}`);
     await usage.waitForSelector('.sf-row');
-    // Footer: the single Limits button on the left and T3's icon-only Usage button on the right, each named by aria-label and a tooltip.
     const footer = await usage.evaluate(() => {
       const aside = document.querySelector('.sf'), footer = aside.querySelector('.sf-footer'), list = aside.querySelector('.sf-scroll'), buttons = [...(footer?.querySelectorAll('.sf-utility') || [])];
       if (!footer || buttons.length === 0) return null;
@@ -1995,7 +1939,6 @@ try {
         && footerTip.count === 1 && footerTip.text === 'Token usage' && footerTip.above && footerTip.centered && footerTip.inside);
       await usage.mouse.move(5, 5);
     }
-    // The Limits button holds one item per provider with limits: the synthetic Codex pool (Business 20 + Pro 100 100 units) throws 17% of its capacity away at tomorrow's reset before running short later in the week (yellow clock-x from 15%: the next event decides), and Anthropic's Max 20x (200 units) throws 17% of its capacity away at its reset (yellow clock-x).
     await usage.waitForSelector('.sf-footer .sf-limit');
     const footerStatus = () => usage.evaluate(() => {
       const r = el => el.getBoundingClientRect(), footer = document.querySelector('.sf-footer'), button = footer.querySelector('.sf-limits'), usageButton = footer.querySelector('.sf-utility');
@@ -2010,9 +1953,8 @@ try {
     const ADVICE = /cut optional|background work|room for|optional work/i;
     const codexLine = /^OpenAI Codex: \d+(\.\d)? \/ 120 units · \d+(\.\d)? units will expire unused by \w{3}, then runs out \w{3} \d{1,2}:\d{2} (AM|PM), ((\d+d \d+h|\d+h \d+m) before the next reset|still empty at the end of the 7 days) · missing ~\d+ units$/;
     const anthropicLine = /^Anthropic: \d+(\.\d)? \/ 200 units · \d+(\.\d)? units will expire unused by \w{3}$/;
-    // A neutral colour has its channels close together; theme orange and red do not.
     const neutral = color => Math.max(...color) - Math.min(...color) < 24;
-    // The harness theme's --ui-yellow, #c08532.
+    // Harness theme's `--ui-yellow` in RGB.
     const yellow = color => [192, 133, 50].every((value, index) => Math.abs(color[index] - value) <= 2);
     {
       const status = await footerStatus();
@@ -2033,7 +1975,7 @@ try {
         && status.label === `Limits. ${tip.lines.join('. ')}.` && !ADVICE.test(status.label) && tip.above && tip.inside);
       check('Limits button hover shows the ghost background', await limitsButton.evaluate(el => getComputedStyle(el).backgroundColor) !== idle);
       await usage.mouse.move(5, 5);
-      // Past the 100ms opacity transition.
+      // Let the opacity transition settle.
       await usage.waitForTimeout(200);
       const toolbarIcons = await usage.evaluate(() => [...document.querySelectorAll('.sf-header svg, .sf-footer svg')].map(svg => {
         const box = svg.getBoundingClientRect(), path = svg.querySelector('path'), mark = !!svg.dataset.providerMark, verdict = svg.closest('[data-verdict-icon]');
@@ -2046,7 +1988,6 @@ try {
         && toolbarIcons.filter(item => !item.mark).every(item => Math.abs(item.line - 1.33) <= 0.02) && toolbarIcons.filter(item => !item.mark && !item.verdict).every(item => item.size === 16));
     }
     {
-      // Close-up of the footer with the Limits tooltip showing: the same harness at 3x, cropped to the sidebar's bottom edge.
       const closeUp = await browser.newPage({ viewport: { width: 1300, height: 1000 }, deviceScaleFactor: 3, timezoneId: 'Europe/Paris' });
       closeUp.on('pageerror', error => errors.push(error.message));
       await closeUp.emulateMedia({ reducedMotion: 'reduce' });
@@ -2057,7 +1998,6 @@ try {
       await closeUp.waitForSelector('.mock-tip');
       const pane = await closeUp.locator('.harness-sidebar').boundingBox(), tip = await closeUp.locator('.mock-tip').boundingBox();
       await closeUp.screenshot({ path: join(usageDir, 'v6-footer.png'), clip: { x: pane.x, y: tip.y - 12, width: Math.max(pane.width, tip.x + tip.width + 12 - pane.x), height: pane.y + pane.height - tip.y + 12 } });
-      // The same footer in a 260px pane: both providers stay on the one row without overflowing it.
       await closeUp.mouse.move(600, 300);
       const footerAt = async width => {
         await closeUp.evaluate(px => { document.querySelector('.harness-sidebar').style.width = `${px}px`; }, width);
@@ -2071,10 +2011,9 @@ try {
       const narrow = await footerAt(260);
       console.log(`USAGE FOOTER 260: ${JSON.stringify(narrow)}`);
       check('Footer fits a 260px pane: one 36px row, both provider items shown, no overflow', narrow.pane === 260 && narrow.height === 36 && narrow.overflow <= 0 && narrow.buttonInside && narrow.shown === 2);
-      // With more providers than a 260px row can hold, items that do not fit wrap onto the clipped second line and vanish whole instead of overflowing the row.
       await closeUp.evaluate(() => {
         const mock = window.hermesT3SidebarHarness, data = mock.syntheticUsageLimits(168, 'mixed'), [codex, claude] = data.providers;
-        // Copies under provider ids whose plan tables apply, so each one has a known capacity and a footer item.
+        // Use provider IDs with matching plan tables so each synthetic copy gets a capacity and a footer item.
         mock.control.usageLimits = { ...data, providers: [...data.providers, { ...codex, provider: 'codex', label: 'Codex' }, { ...claude, provider: 'claude-subscription-directsdk-experimental', label: 'Claude Code' },
           { ...codex, provider: 'xai-oauth', label: 'xAI Grok', accounts: codex.accounts.map(account => ({ ...account, plan: 'Premium' })) }] };
         return mock.queryClient.invalidateQueries();
@@ -2093,7 +2032,6 @@ try {
       await closeUp.close();
     }
     {
-      // Without limits data the same button shows the gauge alone, so the Limits page stays reachable.
       const failing = await browser.newPage({ viewport: { width: 1300, height: 1000 }, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
       failing.on('pageerror', error => errors.push(error.message));
       await failing.emulateMedia({ reducedMotion: 'reduce' });
@@ -2114,7 +2052,7 @@ try {
       check('The gauge still opens the Limits page, which reports the failure', await failing.evaluate(() => document.querySelector('.harness-route')?.dataset.route === '/t3sidebar-limits' && /^Limits unavailable: /.test(document.querySelector('.su-state[role=alert]').textContent)));
       await failing.close();
     }
-    // The footer status has already read /usage/limits; only requests after the click belong to the Usage page.
+    // The footer already requests `/usage/limits`; count only requests initiated by opening Usage.
     const beforeUsage = await usage.evaluate(() => window.hermesT3SidebarHarness.calls.length);
     await usageButton.click();
     check('Usage footer button navigates to /t3sidebar-usage', await usage.evaluate(() => window.hermesT3SidebarHarness.calls.some(call => call[0] === 'navigate' && call[1] === '/t3sidebar-usage')));
@@ -2142,7 +2080,6 @@ try {
       const buckets = await usage.evaluate(() => window.hermesT3SidebarHarness.syntheticUsageHistory(7, 'Europe/Paris').buckets);
       const midnights = (await Promise.all(buckets.map(t => pageMidnights(t, t)))).reduce((sum, count) => sum + count, 0);
       const points = await usage.evaluate(() => document.querySelector('.su-chart[data-metric="tokens"] svg g[data-series] .su-line')?.getAttribute('d').split(' C').length);
-      // Curves never dip below the zero line or rise above the plot: every line's box stays inside the 1000x100 viewBox.
       const inside = await usage.evaluate(() => [...document.querySelectorAll('.su-chart[data-metric] svg .su-line')].every(path => { const box = path.getBBox(); return box.y >= -0.01 && box.y + box.height <= 100.01; }));
       console.log(`USAGE 7D AXIS: ${JSON.stringify({ ...axis7, midnights, points, buckets: buckets.length })}`);
       check('Usage 7d charts count per hour: the unit under each title is the bucket size', axis7.units.join() === 'tokens / h,$ / h,messages / h,agents, mean per h');
@@ -2150,7 +2087,6 @@ try {
       check('Usage 7d day gridlines match the local midnights and labels name the month only once', axis7.dayLines === midnights && midnights === 7 && axis7.labels.length === 7 && monthsOnChange(axis7.labels) && !axis7.overlap);
     }
     {
-      // Titles and totals at 16px with extra room above each following chart; the per-day unit opens the line under the title with the legend right-aligned on it; no 0 tick label; every chart has its own period control in its y-axis column beside its x axis, and the header has no period selector.
       const heads = await usage.evaluate(() => {
         const r = el => el.getBoundingClientRect(), charts = [...document.querySelectorAll('.su-chart[data-metric]')], mid = box => (box.top + box.bottom) / 2;
         return { sizes: charts.map(chart => `${getComputedStyle(chart.querySelector('h3')).fontSize}|${getComputedStyle(chart.querySelector('.su-total')).fontSize}`), gaps: charts.slice(1).map((chart, index) => Math.round(r(chart.querySelector('h3')).top - r(charts[index].querySelector('.su-xaxis')).bottom)),
@@ -2184,7 +2120,6 @@ try {
     await usage.mouse.move(plotBox.x + plotBox.width * 0.2, plotBox.y + plotBox.height / 2);
     await usage.locator('.harness-page').screenshot({ path: join(usageDir, 'usage-independent.png') });
     await usage.mouse.move(5, 5);
-    // 24h: 10-minute buckets, with the date only on the first label and at midnight.
     const period = direction => usage.locator(`.su-axis-range[data-side=past] [data-direction=${direction}]`).first().click();
     await period('right');
     await usage.waitForFunction(() => document.querySelector('.su-chart[data-metric="tokens"] svg g[data-series] .su-line')?.getAttribute('d').split(' C').length === 144);
@@ -2195,7 +2130,6 @@ try {
       const hourLabels = axis.labels.slice(1).every(label => /^\d{1,2} (AM|PM)$/.test(label) || /^[A-Z][a-z]{2} \d{1,2}$/.test(label));
       const dated = axis.labels.filter(label => /[A-Z][a-z]{2}/.test(label));
       console.log(`USAGE 24H AXIS: ${JSON.stringify({ ...axis, midnights })}`);
-      // The first label may be the midnight itself (a day starting just before midnight); either way only the first label and the midnight carry a date.
       const midnightLabel = axis.labels.findIndex(label => /^[A-Z][a-z]{2} \d{1,2}$/.test(label));
       check('Usage 24h view draws one gridline per local midnight and dates only the first label and midnight', axis.dayLines === midnights && midnights === 1 && /^[A-Z][a-z]{2} \d{1,2}(, \d{1,2} (AM|PM))?$/.test(axis.labels[0]) && hourLabels && midnightLabel >= 0 && dated.length === new Set([0, midnightLabel]).size && !axis.overlap);
       const box = await usage.locator('.su-chart[data-metric="user_messages"] .su-plot').boundingBox();
@@ -2218,15 +2152,14 @@ try {
       await usage.locator('.harness-page').screenshot({ path: join(usageDir, 'v2-usage-30d.png') });
     }
     await period('right');
-    // Let the 7-day history land (its request starts a tick after the click) so it is not counted against the Limits page.
+    // The history request starts a tick after selection; let it finish before counting Limits requests.
     await usage.waitForFunction(() => document.querySelectorAll('.su-chart[data-metric="user_messages"] .su-day-grid').length === 7 && !document.querySelector('.su-header [role=status]'));
     const usageRequests = await usage.evaluate(() => window.hermesT3SidebarHarness.calls.filter(call => call[0] === 'rest').length);
     await limitsButton.click();
     await usage.waitForSelector('.su-pooled .su-line.su-projected');
     const CODEX = '.su-provider-limits[data-provider="openai-codex"]', ANTHROPIC = '.su-provider-limits[data-provider="anthropic"]';
-    // Let both charts' layout effects and ResizeObservers place their labels.
     const settle = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    // Mark labels are placed by measuring every label's right side, then every left side, in two layouts. Placing them again one label at a time, the way it was done before, must leave every label exactly where it is, in real layout.
+    // The one-label-at-a-time reference checks that batching layout reads does not change label placement.
     const markPlacementMatchesOneAtATime = (page, selector) => page.evaluate(selector => {
       const layer = document.querySelector(`${selector} .su-marks`);
       if (!layer) return { labels: 0, same: true };
@@ -2254,13 +2187,12 @@ try {
         title: document.querySelector('.harness-route .harness-tabs')?.firstChild?.textContent, view: document.querySelector('.su')?.dataset.view, usageCharts: document.querySelectorAll('.su-chart[data-metric]').length,
         legend: document.querySelectorAll('.su-pooled .su-legend').length, segmented: [...document.querySelectorAll('.su [aria-pressed]')].map(button => button.textContent).filter(Boolean) }), usageRequests);
       console.log(`USAGE LIMITS ROUTE: ${JSON.stringify(state)}`);
-      // The footer status already holds the same limits query (same key), so the page may reuse it without a new request.
+      // Limits can reuse the footer's cached query without making a request.
       check('Limits button opens /t3sidebar-limits, which shows only limits and fetches only /usage/limits', state.navigated && state.title === 'Limits' && state.view === 'limits' && state.usageCharts === 0
         && state.paths.every(path => path === '/usage/limits'));
       check('Limits charts have no Remaining/Projected legend and no day choices among the pressed controls (ranges sit beside each x axis)', state.legend === 0 && state.segmented.filter(label => /^\d+d$/.test(label)).length === 0);
     }
     {
-      // Overview: the shared controls bar first, then one section per provider with data, each with its logo heading, chart and folded accounts.
       const overview = await usage.evaluate(() => {
         const r = el => el.getBoundingClientRect(), bar = document.querySelector('.su-limits-controls'), sections = [...document.querySelectorAll('.su-provider-limits')], mid = box => (box.top + box.bottom) / 2;
         const parts = [bar.querySelector('[aria-label=Window]'), bar.querySelector('[aria-label=Refresh]')];
@@ -2268,7 +2200,6 @@ try {
           marks: sections.map(node => !!node.querySelector('.su-provider-head svg[data-provider-mark]')), charts: sections.map(node => node.querySelectorAll('.su-pooled').length),
           barFirst: bar.parentElement.classList.contains('su-top') && bar.parentElement.parentElement.classList.contains('su') && !bar.closest('.su-scroll') && r(bar).bottom <= r(sections[0]).top, parts: parts.map(Boolean), ordered: parts.every((node, index) => index === 0 || r(node).left >= r(parts[index - 1]).right),
           oneRow: parts.every(node => Math.abs(mid(r(node)) - mid(r(parts[0]))) <= 2), once: ['[aria-label=Window]', '[aria-label=Refresh]'].map(selector => document.querySelectorAll(`.su ${selector}`).length), barRanges: bar.querySelectorAll('.su-axis-range, .su-horizon').length,
-          // The lookback slider left the bar: it only exists in the popover behind the pencil after each chart's "Average over" label.
           slidersShown: document.querySelectorAll('.su-lookback').length,
           edits: sections.map(node => { const label = node.querySelector('.su-measure[data-kind="average"] .su-measure-label'), text = label?.querySelector('.su-measure-text'), edit = label?.querySelector('.su-lookback-edit');
             const span = r(node.querySelector('.su-measure[data-kind="average"] .su-measure-span')), arrows = [...node.querySelectorAll('.su-measure[data-kind="average"] .su-arrow')].map(r), box = r(edit), glyph = r(edit.querySelector('svg')), style = getComputedStyle(edit);
@@ -2287,7 +2218,7 @@ try {
       check('One shared controls bar heads the page: Window, Refresh, in one row and only once, without the lookback slider or a range control', overview.barFirst && overview.parts.every(Boolean) && overview.ordered && overview.oneRow
         && overview.once.join() === '1,1' && overview.barRanges === 0 && overview.slidersShown === 0);
       check('Each chart\'s "Average over" label ends with a pencil icon button on the same line, after a gap', overview.edits.length === 2 && overview.edits.every(edit => edit.inLabel && edit.afterText && edit.name === 'Edit averaging period'));
-      // Inter's capitals sit 1px above the middle of the text's line box, so the button centres 1px higher to line up with them.
+      // Inter's capitals sit 1px above the line box centre.
       check('The pencil button is centred on the label\'s capitals, 1px above its line box centre', overview.edits.every(edit => edit.capCentred));
       check('The pencil button\'s right edge is on the averaging arrow\'s right end, above its arrowheads', overview.edits.every(edit => Math.abs(edit.rightGap) <= 1 && edit.clearOfArrows));
       check('The pencil reads as a button: a 16px filled box with a hairline ring and a centred 12px glyph', overview.edits.every(edit => edit.size === '16x16' && edit.glyph === '12x12' && edit.centered && edit.filled));
@@ -2305,7 +2236,6 @@ try {
       console.log(`USAGE LIMITS ${name}: ${JSON.stringify(state)}`);
       check(`Limits ${name} chart draws the past pool up to Now and a dashed projection to the horizon, without page overflow`, state.nowInside && state.pastEndsAtNow && state.projectedStartsAtNow && state.projectedReachesEnd && state.dashed && state.overflowX <= 0);
     }
-    // Measurement row under a plot: the averaging period left of Now and the time to empty right of it, on one row. Each chart measures its own labels.
     const measureIn = section => usage.evaluate(selector => {
       const chart = document.querySelector(selector), r = el => el.getBoundingClientRect(), plotNode = chart.querySelector('.su-pooled .su-plot'), plot = r(plotNode), nowX = r(chart.querySelector('.su-now')).left;
       const start = Number(plotNode.dataset.start), end = Number(plotNode.dataset.end), xAt = t => plot.left + (t - start) / (end - start) * plot.width;
@@ -2314,26 +2244,21 @@ try {
         if (!node) return null;
         const span = node.querySelector('.su-measure-span'), box = r(span), text = node.querySelector('.su-measure-text'), label = r(node.querySelector('.su-measure-label'));
         const arrows = Object.fromEntries([...span.querySelectorAll('.su-arrow')].map(el => [el.dataset.end, r(el)])), ticks = Object.fromEntries([...span.querySelectorAll('.su-measure-tick')].map(el => [el.dataset.end, r(el)]));
-        // A span narrower than its arrowheads draws them outside, their tips still on the span ends.
         const tight = span.dataset.tight === 'true', tip = (end, arrow) => end === 'start' ? (tight ? arrow.right : arrow.left) : (tight ? arrow.left : arrow.right);
         return { left: box.left, right: box.right, top: box.top, tight, arrows: Object.keys(arrows).sort().join(), ticks: Object.keys(ticks).sort().join(),
           arrowsAtEnds: tight === box.width < 16 && Object.entries(arrows).every(([end, arrow]) => arrow.width >= 5 && arrow.height >= 7 && Math.abs(tip(end, arrow) - (end === 'start' ? box.left : box.right)) <= 0.5),
           ticksAtEnds: Object.entries(ticks).every(([end, tick]) => Math.abs((end === 'start' ? tick.left : tick.right) - (end === 'start' ? box.left : box.right)) <= 1),
           text: text.textContent, label: { left: label.left, right: label.right, top: label.top, bottom: label.bottom }, full: text.scrollWidth <= text.clientWidth + 0.5, aboveLine: label.bottom <= box.top + 1 };
       };
-      // The averaging span is the lookback, or only the covered time when the history holds less; the chart reports which in data-seconds.
       const dot = chart.querySelector('.su-empty-dot'), mark = dot ? r(dot) : null, lookback = Number(chart.querySelector('.su-measure[data-kind="average"]')?.dataset.seconds);
       const nowT = start + (nowX - plot.left) / plot.width * (end - start);
-      // The notes row under a chart exists only when there is a note; without it nothing sits below the measurements.
       const footNode = chart.querySelector('.su-chart-foot'), foot = footNode ? r(footNode) : { top: Infinity }, row = r(chart.querySelector('.su-measures'));
       return { plotLeft: plot.left, plotRight: plot.right, plotBottom: plot.bottom, nowX, lookbackX: xAt(nowT - lookback), emptyX: mark ? mark.left + mark.width / 2 : null, emptyOnFloor: mark ? Math.abs(mark.top + mark.height / 2 - plot.bottom) <= 1 : null,
-        // The backward trendline from the units left at Now; its box spans the same times as the averaging arrow.
         trend: (() => { const node = chart.querySelector('.su-trend'); if (!node) return null; const box = r(node), style = getComputedStyle(node);
           return { left: box.left, right: box.right, atTop: Math.abs(box.top - plot.top) <= 1, dashed: style.strokeDasharray !== 'none' && style.strokeDasharray !== getComputedStyle(chart.querySelector('.su-line.su-projected')).strokeDasharray, inside: box.top >= plot.top - 1 && box.bottom <= plot.bottom + 1 }; })(),
         average: part('average'), empty: part('empty'), rowTop: row.top, rowBottom: row.bottom, footTop: foot.top };
     }, section);
     const measure = () => measureIn(CODEX);
-    // The averaging span reaches from max(plot edge, Now − lookback) to Now; the left arrowhead and tick exist only when its start is on the plot.
     const averageOk = geometry => {
       const average = geometry?.average;
       if (!average) return false;
@@ -2341,7 +2266,6 @@ try {
       return Math.abs(average.right - geometry.nowX) <= 1 && Math.abs(average.left - (clipped ? geometry.plotLeft : geometry.lookbackX)) <= 1 && average.arrowsAtEnds && average.ticksAtEnds
         && average.arrows === (clipped ? 'end' : 'end,start') && average.ticks === (clipped ? 'end' : 'end,start') && average.top > geometry.plotBottom;
     };
-    // Both labels sit inside the plot on their own side of Now, fully shown, apart from each other and above the chart's notes row.
     const labelsOk = (geometry, { full = true } = {}) => {
       const { average, empty } = geometry;
       const separate = !average || !empty || average.label.right + 4 <= empty.label.left;
@@ -2349,12 +2273,10 @@ try {
         && (!average || average.label.right <= geometry.nowX) && (!empty || empty.label.left >= geometry.nowX) && geometry.footTop >= geometry.rowBottom - 0.5;
     };
     const rates = () => usage.evaluate(() => [...document.querySelectorAll('.su-measure[data-kind="average"] .su-measure-text')].map(node => node.textContent.split(' · ')[1]));
-    // The lookback slider lives in a popover opened by the pencil after the Codex chart's "Average over" label.
     const openLookback = async () => {
       await usage.locator(`${CODEX} .su-measure[data-kind="average"] .su-lookback-edit`).click();
       await usage.waitForSelector('.su-lookback input[type=range]');
     };
-    // Where the open popover sits against the Codex averaging arrow it edits.
     const lookbackPlacement = () => usage.evaluate(selector => {
       const r = el => el.getBoundingClientRect(), lookback = document.querySelector('.su-lookback'), dialog = lookback.closest('[role=dialog]'), measure = document.querySelector(`${selector} .su-measure[data-kind="average"]`);
       const span = r(measure.querySelector('.su-measure-span')), marks = [...measure.querySelectorAll('.su-arrow, .su-measure-tick')].map(r), label = r(measure.querySelector('.su-measure-label')), box = r(dialog), range = r(lookback.querySelector('input[type=range]'));
@@ -2384,7 +2306,7 @@ try {
       check('The Anthropic chart measures its own averaging span and labels independently (it never empties)', averageOk(other) && other.empty === null && labelsOk(other) && /^Average over 12h · ~\d+(\.\d)? units \/ h$/.test(other.average.text));
       check('Limits draws one gridline per local midnight and names each month once on every chart', axis.dayLines === midnights && otherAxis.dayLines === midnights && midnights >= 9 && monthsOnChange(axis.labels) && !axis.overlap && monthsOnChange(otherAxis.labels) && !otherAxis.overlap);
     }
-    // Waste measurements: vertical dimension lines at projected resets that discard quota, at the reset's x and spanning from the pool's level just before the step-up down by the expiring units. Colors are read back through a canvas: color-mix in oklab computes to an oklab() string, not rgb().
+    // Normalize computed colors through the canvas because `color-mix(in oklab, …)` need not serialize as `rgb()`.
     const wasteGeometry = (page, section) => page.evaluate(selector => {
       const chart = document.querySelector(selector), r = el => el.getBoundingClientRect(), plotNode = chart.querySelector('.su-pooled .su-plot'), plot = r(plotNode);
       const start = Number(plotNode.dataset.start), end = Number(plotNode.dataset.end), cap = Number(plotNode.dataset.cap), paint = value => { const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1; const context = canvas.getContext('2d'); context.fillStyle = value; context.fillRect(0, 0, 1, 1); return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)]; }, rgb = el => paint(getComputedStyle(el).color);
@@ -2427,7 +2349,6 @@ try {
       check('No advice anywhere on the Limits page or in the footer', await usage.evaluate(source => { const advice = new RegExp(source, 'i'); return !advice.test(document.body.innerText) && [...document.querySelectorAll('[aria-label],[title],[data-sf-tip]')].every(node => !advice.test(node.getAttribute('aria-label') || '') && !advice.test(node.getAttribute('title') || '') && !advice.test(node.getAttribute('data-sf-tip') || '')); }, ADVICE.source));
     }
     {
-      // Reset markers: Business and Pro 100 reset together tomorrow, so their markers stack on one vertical line in pool priority order, each dot at the cumulative level its account brings the pool to.
       const resets = await usage.evaluate(selector => {
         const chart = document.querySelector(selector), r = el => el.getBoundingClientRect(), plotNode = chart.querySelector('.su-pooled .su-plot'), plot = r(plotNode);
         const start = Number(plotNode.dataset.start), end = Number(plotNode.dataset.end), cap = Number(plotNode.dataset.cap), box = b => ({ left: b.left, right: b.right, top: b.top, bottom: b.bottom });
@@ -2445,7 +2366,6 @@ try {
       check('Both Codex accounts resetting together stack two markers on one vertical line in priority order, each dot within 1px of its cumulative level', !!stacked && stacked.marks.map(mark => mark.account).join() === 'acct-team,acct-prolite'
         && Math.abs(stacked.marks[1].base - stacked.marks[0].top) < 1e-6 && Math.abs(stacked.marks[1].top - 120) < 1e-6 && stacked.marks.every(mark => mark.dx <= 1 && mark.dy <= 1) && stacked.marks[0].dot.top - stacked.marks[1].dot.bottom > 8);
       check('Stacked reset labels read ⟳W +N and stay shown, apart from each other and from every dot; the waste arrow shares the reset x', !!stacked && stacked.marks.every(mark => /^⟳\d+(\.\d)? \+\d+(\.\d)?$/.test(mark.text) && !mark.hidden) && resets.labelsApart && resets.labelsClearOfDots && resets.wasteT === stacked.t);
-      // Hovering the upper dot shows its tooltip; the crosshair and its inline tooltip step aside.
       await usage.locator(`${CODEX} .su-reset[data-kind=projected] .su-reset-mark[data-account="acct-prolite"] .su-reset-dot`).hover();
       await usage.waitForSelector('.mock-tip');
       const tip = await usage.evaluate(selector => ({ count: document.querySelectorAll('.mock-tip').length, lines: [...document.querySelectorAll('.mock-tip span > span')].map(node => node.textContent),
@@ -2459,7 +2379,6 @@ try {
         await usage.screenshot({ path: join(usageDir, 'v6-limits-stacked-tip.png'), clip: { x: section.x - 12, y: top, width: section.width + 24, height: bottom - top } });
       }
       await usage.mouse.move(5, 5);
-      // Banked-credit flags: the two Codex credits expiring ten minutes apart in about five hours get one flag each, poles on their own expiry; the second is lifted onto the next row instead of overlapping the first.
       const flag = await usage.evaluate(selector => {
         const chart = document.querySelector(selector), r = el => el.getBoundingClientRect(), plotNode = chart.querySelector('.su-pooled .su-plot'), plot = r(plotNode), nodes = [...chart.querySelectorAll('.su-flag')];
         const start = Number(plotNode.dataset.start), end = Number(plotNode.dataset.end);
@@ -2480,7 +2399,6 @@ try {
       check('Each banked credit gets its own flag above the Codex plot, pole on its expiry within 1px, the close second one lifted onto the next row without overlap, no count badge, one tooltip line each', flag.flags.length === 2 && flag.flags.every(item => item.pole <= 1)
         && flag.flags.map(item => item.row).join() === '0,1' && flag.apart && flag.above && flag.counts === 0 && flag.other === 0
         && flagTips.every(lines => lines.length === 1) && /^codex-team · banked reset expires \w{3} \d{1,2}:\d{2} (AM|PM)$/.test(flagTips[0][0]) && /^codex-pro · banked reset expires \w{3} \d{1,2}:\d{2} (AM|PM)$/.test(flagTips[1][0]));
-      // Reset discs add no segment overlay: the unchanged SVG projection supplies the dashed steps.
       const resetsStyle = await usage.evaluate(selector => {
         const chart = document.querySelector(selector), curve = chart.querySelector('.su-line.su-projected');
         return { segments: chart.querySelectorAll('.su-reset-seg').length, marks: chart.querySelectorAll('.su-reset-mark').length, dash: getComputedStyle(curve).strokeDasharray,
@@ -2490,7 +2408,7 @@ try {
         && resetsStyle.points.some((point, index, points) => index > 0 && point[0] === points[index - 1][0] && point[1] < points[index - 1][1]));
       await usage.mouse.move(5, 5);
     }
-    // Pixels along the slider's middle row: the track left of the thumb stays unfilled and the part to its right carries the fill color (the thumb's own color), since the filled part is the averaged period reaching back from now.
+    // The filled span runs back from Now, which is at the right end of the slider.
     const sliderFill = async () => {
       const slider = usage.locator('.su-lookback input[type=range]'), box = await slider.boundingBox();
       const png = (await slider.screenshot()).toString('base64');
@@ -2534,7 +2452,6 @@ try {
     await usage.mouse.move(5, 5);
     await usage.locator('.harness-page').screenshot({ path: join(usageDir, 'v6-limits-top.png') });
     {
-      // The overview scrolled so the second provider's section starts at the top of the page.
       await usage.evaluate(selector => { const page = document.querySelector('.su-scroll'), section = document.querySelector(selector); page.scrollTop += section.getBoundingClientRect().top - page.getBoundingClientRect().top - 12; }, ANTHROPIC);
       await settle(usage);
       const scrolled = await usage.evaluate(selector => { const node = document.querySelector('.su-scroll'), page = node.getBoundingClientRect(), section = document.querySelector(selector), chart = section.querySelector('.su-pooled').getBoundingClientRect();
@@ -2542,7 +2459,6 @@ try {
         return { scrollTop: node.scrollTop, bottom: node.scrollHeight - node.clientHeight - node.scrollTop, top: section.getBoundingClientRect().top - page.top, chartShown: chart.top >= page.top && chart.bottom <= page.bottom,
           rootScroll: root.scrollTop, barTop: bar.top - root.getBoundingClientRect().top, paneBelowBar: page.top >= bar.bottom - 0.5 }; }, ANTHROPIC);
       console.log(`USAGE LIMITS SCROLLED: ${JSON.stringify(scrolled)}`);
-      // The page may end before the section reaches the top; then it is scrolled all the way down.
       check('The overview scrolls to the Anthropic section and shows its whole chart', scrolled.scrollTop > 0 && (Math.abs(scrolled.top - 12) <= 1 || scrolled.bottom <= 1) && scrolled.chartShown);
       check('The controls bar stays at the top outside the scrolling pane, which starts below it', scrolled.rootScroll === 0 && Math.abs(scrolled.barTop - 14) <= 1 && scrolled.paneBelowBar);
       await usage.locator('.harness-page').screenshot({ path: join(usageDir, 'v6-limits-second.png') });
@@ -2550,7 +2466,6 @@ try {
     }
     {
       const before = { rates: await rates(), paths: await usage.evaluate(() => [...document.querySelectorAll('.su-line.su-projected')].map(path => path.getAttribute('d'))), empty: (await measure()).empty?.right };
-      // Reversed slider: position 5 from the left is 1d (30d, 15d, 7d, 3d, 2d, 1d, …, 1h). A day still includes today's burst, so the Codex pool still runs dry, just later.
       await openLookback();
       await usage.locator('.su-lookback input[type=range]').fill('5');
       await usage.waitForFunction(() => document.querySelector('.su-lookback input[type=range]')?.getAttribute('aria-valuetext') === '1d');
@@ -2566,25 +2481,21 @@ try {
       check('Limits lookback persists in the usage preferences as hours, not the slider position', await usage.evaluate(() => JSON.parse(localStorage.getItem('hermes.plugin.hermes-t3sidebar.usage-preferences')).lookback) === 24);
       const fill1d = await sliderFill();
       check('Limits lookback fill still starts at the moved thumb and runs to the right end', fill1d.rightFilled === true && fill1d.leftFilled === false);
-      // 15 days reach back past the 7 days of past on the chart: every averaging line is cut at the plot edge, without a left arrowhead.
       await usage.locator('.su-lookback input[type=range]').fill('1');
       await usage.waitForFunction(() => document.querySelector('.su-lookback input[type=range]')?.getAttribute('aria-valuetext') === '15d');
       await settle(usage);
       check('Limits lookback beyond the history requests more and says how much data it used', await usage.evaluate(() => window.hermesT3SidebarHarness.calls.some(call => call[0] === 'rest' && call[1] === '/usage/limits?hours=360')));
       const clipped = await measure(), otherClipped = await measureIn(ANTHROPIC);
       console.log(`USAGE LIMITS 15D: ${JSON.stringify({ clipped, otherClipped })}`);
-      // A trendline rising back over seven days can reach the pool's capacity first; it is cut there, at the top of the plot.
       check('The 15d trendline starts at the plot edge like its clipped arrow, or where it reaches the top of the plot', [clipped, otherClipped].every(item => item.trend && (Math.abs(item.trend.left - item.plotLeft) <= 1 || item.trend.atTop) && Math.abs(item.trend.right - item.nowX) <= 1));
       check('Limits 15d averaging lines are clipped at the plot edge with no left arrowhead or tick, on both charts', [clipped, otherClipped].every(geometry => geometry.lookbackX < geometry.plotLeft && averageOk(geometry) && geometry.average.arrows === 'end'
         && /^Average over \d+d · ~\d+(\.\d)? units \/ h$/.test(geometry.average.text) && labelsOk(geometry)));
-      // fill() leaves the slider focused; its focus ring is not part of the resting design.
       await usage.locator('.su-lookback input[type=range]').blur();
       await usage.locator('.su-lookback input[type=range]').fill('6');
       await usage.waitForFunction(() => document.querySelector('.su-lookback input[type=range]')?.getAttribute('aria-valuetext') === '12h');
       await closeLookback();
     }
     {
-      // Axis ranges: an unfold control (← ┆ →) at each end of every chart's x axis; the weekly defaults are a week either side of Now, and each choice applies page-wide.
       const step = (side, direction, selector = CODEX) => usage.locator(`${selector} .su-axis-range[data-side=${side}] [data-direction=${direction}]`);
       const rangeState = () => usage.evaluate(() => {
         const r = el => el.getBoundingClientRect(), mid = box => (box.top + box.bottom) / 2, charts = [...document.querySelectorAll('.su-pooled')];
@@ -2606,7 +2517,6 @@ try {
       const hovered = await usage.evaluate(selector => { const button = document.querySelector(`${selector} .su-axis-range[data-side=future] [data-direction=right]`), other = document.querySelector(`${selector} .su-axis-range[data-side=future] [data-direction=left]`); return [getComputedStyle(button).color, getComputedStyle(other).color, getComputedStyle(button).backgroundColor]; }, CODEX);
       await usage.locator(`${CODEX} .su-limits-grid`).screenshot({ path: join(usageDir, 'v6-limits-axis-range-hover.png') });
       check('Hovering a range arrow lifts its colour and tints its background, leaving its neighbour at rest', hovered[0] !== hovered[1] && hovered[2] !== 'rgba(0, 0, 0, 0)');
-      // Keyboard: focusing the future → arrow and pressing Space projects 30 days ahead on every chart; ← on the other chart's past side then shows 30 days back, which needs 720 hours of history.
       await step('future', 'right').focus();
       await usage.keyboard.press('Space');
       await usage.waitForFunction(() => [...document.querySelectorAll('.su-pooled')].every(chart => chart.dataset.future === '720'));
@@ -2627,7 +2537,6 @@ try {
         && averageOk(geometry) && geometry.lookbackX > geometry.plotLeft && labelsOk(geometry) && averageOk(other) && labelsOk(other));
       check('Limits 60-day 12h averaging span is too short for inner arrowheads, so they point in from outside', geometry.average.tight && geometry.average.right - geometry.average.left < 16 && other.average.tight);
       await usage.locator('.harness-page').screenshot({ path: join(usageDir, 'v6-limits-30d.png') });
-      // Thirty days ahead show the banked credits expiring in nine days as their own flags, and the past last week's stacked resets as quieter past markers.
       const thirty = await usage.evaluate(selector => { const chart = document.querySelector(selector); return { flags: [...chart.querySelectorAll('.su-flag')].map(node => node.querySelector('.su-flag-count')?.textContent ?? '1').join(), past: [...chart.querySelectorAll('.su-reset[data-kind=past]')].map(node => node.querySelectorAll('.su-reset-mark').length).join(), pastLabels: chart.querySelectorAll('.su-reset[data-kind=past] .su-reset-text').length }; }, CODEX);
       console.log(`USAGE AXIS RANGES MARKS: ${JSON.stringify(thirty)}`);
       check('The 30-day Codex projection flags each banked expiry time (×2 only where two credits expire at the same instant) and the past marks last week\'s stacked resets quietly, without labels', thirty.flags === '1,1,×2' && thirty.past.split(',').includes('2') && thirty.pastLabels === 0);
@@ -2639,13 +2548,11 @@ try {
       await usage.mouse.move(5, 5);
     }
     {
-      // Range glide, on its own page without reduced motion: during the glide the Now line, reset dots and axis labels stay on the SVG's time mapping, and it settles to the same geometry as an instant change.
       const glide = await browser.newPage({ viewport: { width: 1300, height: 1000 }, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
       glide.on('pageerror', error => errors.push(error.message));
       await glide.clock.install({ time: new Date('2026-10-28T15:00:00+01:00') });
       await glide.goto(`http://127.0.0.1:${server.address().port}/?route=/t3sidebar-limits`);
       await glide.waitForSelector(`${CODEX} .su-axis-range[data-side=future]`);
-      // Each frame, compare where the SVG draws Now (its share of the new range through the current viewBox) with where the Now line is.
       await glide.evaluate(selector => {
         const grid = document.querySelector(`${selector} .su-limits-grid`), samples = window.__glide = [];
         const loop = () => {
@@ -2674,7 +2581,6 @@ try {
       await glide.close();
     }
     {
-      // Usage period glide, on its own page without reduced motion: all four charts share one window per frame, the x-axis labels stay on the SVG's time mapping, a longer period widens from the old span and a shorter one zooms in on the old drawing before it is redrawn.
       const glide = await browser.newPage({ viewport: { width: 1300, height: 1000 }, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
       glide.on('pageerror', error => errors.push(error.message));
       await glide.clock.install({ time: new Date('2026-10-28T15:00:00+01:00') });
@@ -2715,7 +2621,6 @@ try {
       await glide.close();
     }
     {
-      // Account details: folded by default, unfolded per provider, remembered across a reload.
       await usage.locator(`${CODEX} .su-disclosure`).click();
       await usage.waitForSelector(`${CODEX} .su-account`);
       const accounts = await usage.evaluate(selector => {
@@ -2732,7 +2637,6 @@ try {
       const thickness = await usage.evaluate(selector => [...document.querySelectorAll(`${selector} .su-window`)].map(row => { const track = row.querySelector('.su-bar-track').getBoundingClientRect(), bar = row.querySelector('.su-bar').getBoundingClientRect(), pace = row.querySelector('.su-pace')?.getBoundingClientRect();
         return { window: row.dataset.window, height: track.height, centred: Math.abs(track.top + track.height / 2 - (bar.top + bar.height / 2)) <= 0.5, pace: pace ? Math.round(pace.height) === track.height + 8 && Math.abs(pace.top + pace.height / 2 - (track.top + track.height / 2)) <= 0.5 : true }; }), CODEX);
       console.log(`USAGE LIMITS BAR THICKNESS: ${JSON.stringify(thickness)}`);
-      // The Business seat has 5-hour and weekly rows; the Pro 100 account has no five-hour window.
       check('Weekly limit bars are 10px and 5-hour bars 3px, each centred in its row with a pace tick overhanging 4px on both sides', thickness.map(row => row.window).join() === 'five_hour,weekly,weekly' && thickness.every(row => row.height === (row.window.startsWith('five_hour') ? 3 : 10) && row.centred && row.pace));
       const banked = await usage.evaluate(() => {
         const rgb = el => { const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1; const paint = canvas.getContext('2d'); paint.fillStyle = getComputedStyle(el).color; paint.fillRect(0, 0, 1, 1); return [...paint.getImageData(0, 0, 1, 1).data.slice(0, 3)]; };
@@ -2741,12 +2645,12 @@ try {
       });
       console.log(`USAGE LIMITS BANKED: ${JSON.stringify(banked)}`);
       const [teamSoon, teamLater] = banked['acct-team'], [proSoon, proLater] = banked['acct-prolite'];
-      // The page clock runs on from the fixed start while the test works, so the countdowns may have lost a minute.
+      // The installed page clock keeps advancing, so a countdown can lose a minute during the test.
       check('Each Codex account lists its banked resets under its bars, soonest first: the one expiring within a day in orange, its countdown without parentheses in the bars\' reset grey, with no per-credit usability note', banked['acct-team'].length === 2 && banked['acct-prolite'].length === 2 && [...banked['acct-team'], ...banked['acct-prolite']].every(line => line.countdown)
         && [teamSoon, teamLater, proSoon, proLater].every(line => line.below) && /^Banked reset · expires \w{3} \d{1,2}:\d{2} (AM|PM) in (4h 5\dm|5h 0m)$/.test(teamSoon.text) && / in (8d 23h|9d 0h)$/.test(teamLater.text)
         && / in 5h \d+m$/.test(proSoon.text) && / in (9d 0h|8d 23h)$/.test(proLater.text) && teamSoon.soon === 'true' && teamLater.soon === 'false'
         && teamSoon.color[0] > teamSoon.color[2] + 60 && teamLater.color.join() !== teamSoon.color.join());
-      // Codex picks the credit, so each account has one redeem button: right of its credit list, exactly as tall as the list and flush with the bars' right edge.
+      // Codex chooses the credit, so redemption is per account, not per credit.
       const redeemBoxes = await usage.evaluate(() => {
         const rgb = el => { const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1; const paint = canvas.getContext('2d'); paint.fillStyle = getComputedStyle(el).color; paint.fillRect(0, 0, 1, 1); return [...paint.getImageData(0, 0, 1, 1).data.slice(0, 3)]; };
         return Object.fromEntries(['acct-team', 'acct-prolite'].map(id => { const account = document.querySelector(`.su-account[data-account="${id}"]`), buttons = account.querySelectorAll('.su-redeem-use'), list = account.querySelector('.su-banked').getBoundingClientRect(), box = buttons[0].getBoundingClientRect(), bars = account.querySelector('.su-windows').getBoundingClientRect(), color = rgb(buttons[0]);
@@ -2766,7 +2670,6 @@ try {
       await usage.locator('[role=dialog] button', { hasText: 'Cancel' }).click();
       await usage.waitForSelector('[role=dialog]', { state: 'detached' });
       check('Cancel closes the confirmation without posting', !(await usage.evaluate(() => window.hermesT3SidebarHarness.calls.some(call => call[0] === 'rest' && call[1] === '/usage/limits/redeem'))));
-      // Every bar at 80% or more: the same button, dashed and padlocked, naming that all bars are above the threshold.
       await usage.evaluate(async () => { const harness = window.hermesT3SidebarHarness, data = harness.syntheticUsageLimits(168, 'mixed');
         for (const account of data.providers.find(item => item.provider === 'openai-codex').accounts) for (const win of account.windows) if (win.scope !== 'model') win.remaining_percent = Math.max(win.remaining_percent ?? 0, 85);
         harness.control.usageLimits = data; await harness.queryClient.refetchQueries(); });
@@ -2774,7 +2677,7 @@ try {
       const locked = await usage.evaluate(() => [...document.querySelectorAll('.su-redeem-use')].map(node => ({ state: node.dataset.state, disabled: node.getAttribute('aria-disabled'), border: getComputedStyle(node).borderTopStyle, icon: node.querySelector('svg')?.dataset.icon, note: node.querySelector('small')?.textContent })));
       console.log(`USAGE LIMITS REDEEM LOCKED: ${JSON.stringify(locked)}`);
       check('With every bar at 80% or more the button stays but reads as unavailable by shape: dashed, padlocked ticket, all ≥80% left', locked.length === 2 && locked.every(item => item.state === 'locked' && item.disabled === 'true' && item.border === 'dashed' && item.icon === 'TicketLocked' && item.note === 'all ≥80% left'));
-      // Playwright itself treats aria-disabled as not clickable; force the click to prove the button does nothing.
+      // Force the click so Playwright's `aria-disabled` check cannot mask a working handler.
       await usage.locator('.su-account[data-account="acct-prolite"] .su-redeem-use').click({ force: true });
       check('A locked reset opens no confirmation', await usage.locator('[role=dialog]').count() === 0);
       await usage.evaluate(selector => { const page = document.querySelector('.su-scroll'), toggle = document.querySelector(`${selector} .su-disclosure`); page.scrollTop += toggle.getBoundingClientRect().top - page.getBoundingClientRect().top - 260; }, CODEX);
@@ -2795,7 +2698,6 @@ try {
       await usage.evaluate(() => { document.querySelector('.su-scroll').scrollTop = 0; });
     }
     {
-      // A logged-out provider is a compact muted row after the charts, without a chart or account details.
       const loggedOut = await browser.newPage({ viewport: { width: 1300, height: 1000 }, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
       loggedOut.on('pageerror', error => errors.push(error.message));
       await loggedOut.emulateMedia({ reducedMotion: 'reduce' });
@@ -2816,26 +2718,24 @@ try {
       await loggedOut.close();
     }
     {
-      // The light scenario: the same accounts with a gentle Codex workload, so Pro 100's reset throws quota away and nothing runs out.
       const light = await browser.newPage({ viewport: { width: 1300, height: 1000 }, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
       light.on('pageerror', error => errors.push(error.message));
       await light.emulateMedia({ reducedMotion: 'reduce' });
       await light.clock.install({ time: new Date('2026-10-28T15:00:00+01:00') });
-      // A provider saved by the retired Limits tabs must not matter.
+      // Legacy Limits tabs stored a `provider` field in usage preferences.
       await light.goto(`http://127.0.0.1:${server.address().port}/?limits=light`);
       await light.evaluate(() => localStorage.setItem('hermes.plugin.hermes-t3sidebar.usage-preferences', JSON.stringify({ provider: 'anthropic' })));
       await light.reload();
       await light.waitForSelector('.sf-footer .sf-limit');
       const footer = await light.evaluate(() => { const items = [...document.querySelectorAll('.sf-limit')]; return { items: items.map(item => `${item.dataset.provider}:${item.dataset.status}:${item.querySelector('[data-verdict-icon] svg')?.getAttribute('data-icon')}:${item.dataset.severity}`), label: document.querySelector('.sf-limits').getAttribute('aria-label') }; });
       check('Footer items show the clock-x for every pool whose quota will expire unused, coloured by severity (Codex 30-50% of its capacity: orange; Anthropic 15-30%: yellow)', footer.items.join() === 'openai-codex:waste:ClockX:medium,anthropic:waste:ClockX:caution' && /OpenAI Codex: \d+ \/ 120 units · \d+ units will expire unused by \w{3}\./.test(footer.label));
-      // The orange glyph sits at 0.75 opacity at rest and rises to full opacity with the neutral items on hover, past the 100ms transition.
       const glyphOpacity = () => light.evaluate(() => getComputedStyle(document.querySelector('.sf-limit[data-severity=medium] .su-verdict-icon')).opacity);
       const restingGlyph = await glyphOpacity();
       await light.locator('.sf-footer .sf-limits').hover();
       await light.waitForTimeout(200);
       check('Limits button hover lifts the coloured verdict glyph from 0.75 to full opacity with the neutral items', restingGlyph === '0.75' && await glyphOpacity() === '1');
       await light.locator('.sf-footer .sf-limits').click();
-      // The mark itself is 0px wide (its line and arrows overflow it), so wait for it in the DOM rather than for visibility.
+      // The mark is zero-width and its children overflow, so waiting for visibility would time out.
       await light.waitForSelector(`${CODEX} .su-pooled .su-waste`, { state: 'attached' });
       const opened = await light.evaluate(() => ({ route: document.querySelector('.harness-route')?.dataset.route, sections: [...document.querySelectorAll('.su-provider-limits')].map(node => node.dataset.provider).join() }));
       check('Clicking the Limits button opens the overview of every provider, ignoring a stored provider choice', opened.route === '/t3sidebar-limits' && opened.sections === 'openai-codex,anthropic');
@@ -2849,12 +2749,10 @@ try {
       await light.locator('.harness-page').screenshot({ path: join(usageDir, 'v6-limits-7d-waste.png') });
       await light.close();
     }
-    // A narrow workspace keeps both pages usable without horizontal scrolling.
     await usage.setViewportSize({ width: 900, height: 1000 });
     await usage.waitForSelector('.su-pooled .su-measures');
-    // Labels are re-clamped by a ResizeObserver; a fixed number of frames raced its delivery, so wait until every label's width budget matches its row's current width.
+    // A fixed frame count can race ResizeObserver delivery after a resize.
     await usage.waitForFunction(() => [...document.querySelectorAll('.su-measures')].every(row => {
-      // The end-aligned averaging label sits flush against Now, so it gives up no gap.
       const width = row.getBoundingClientRect().width, gap = label => label.dataset.align !== 'end' && (label.dataset.side === 'left' || label.dataset.side === 'right') ? 1 : 0;
       return [...row.querySelectorAll('.su-measure-label')].every(label => Math.abs(parseFloat(label.style.maxWidth) - Math.max(0, (Number(label.dataset.high) - Number(label.dataset.low)) / 100 * width - gap(label) * 12)) < 1);
     }), null, { timeout: 5000 });
@@ -2863,7 +2761,6 @@ try {
       const geometry = await measure(), other = await measureIn(ANTHROPIC), overflow = await usage.evaluate(() => Math.max(...[...document.querySelectorAll('.su-top, .su-scroll')].map(el => el.scrollWidth - el.clientWidth)));
       console.log(`USAGE LIMITS NARROW: ${JSON.stringify({ geometry, other, overflow })}`);
       await checkFades('narrow Limits', usage, ['.su-measure-text']);
-      // Too narrow for a whole averaging label left of Now: it is cut with a fade (full text in its title) rather than crossing Now.
       check('Limits page fits a narrow workspace: no overflow and every chart keeps its measurement labels on their side of Now', overflow <= 0 && averageOk(geometry) && labelsOk(geometry, { full: false }) && averageOk(other) && labelsOk(other, { full: false }));
       const narrowPlacement = [await markPlacementMatchesOneAtATime(usage, CODEX), await markPlacementMatchesOneAtATime(usage, ANTHROPIC)];
       console.log(`USAGE LIMITS NARROW MARK PLACEMENT: ${JSON.stringify(narrowPlacement)}`);

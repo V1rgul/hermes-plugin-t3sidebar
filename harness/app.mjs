@@ -1,36 +1,29 @@
-// Development-only browser harness. Never imports or executes Hermes/T3 application code.
 import React, { createElement as h, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClientProvider } from '@tanstack/react-query';
 import plugin, { captureScope, scopeKey, PROJECT_PALETTE } from '../desktop/plugin.js';
 import * as mock from '../tests/sdk.mock.mjs';
-// Give each fixture project a distinct native glyph and palette colour, so cards, the picker and the filter show real project appearance rather than the shared test fixtures' neutral defaults.
 const color = name => PROJECT_PALETTE.find(item => item.name === name).value;
 const appearance = { '/projects/hermes-t3sidebar': { icon: 'extensions', color: color('Iris') }, '/projects/docs': { icon: 'book', color: color('Amber') }, '/projects/hydraulics': { icon: 'symbol-ruler', color: color('Turquoise') } };
 for (const row of mock.control.rows) if (appearance[row.cwd]) Object.assign(row.project, appearance[row.cwd]);
 for (const project of mock.control.projectCatalog) if (appearance[project.cwd]) Object.assign(project, appearance[project.cwd]);
 for (const project of mock.control.projects) if (appearance[project.path]) Object.assign(project, appearance[project.path]);
-// Model the public SDK's namespaced JSON storage across real browser reloads.
 mock.ctx.storage = {
   get(key, fallback) { try { const value = localStorage.getItem(`hermes.plugin.hermes-t3sidebar.${key}`); return value === null ? fallback : JSON.parse(value); } catch (_) { return fallback; } },
   set(key, value) { localStorage.setItem(`hermes.plugin.hermes-t3sidebar.${key}`, JSON.stringify(value)); },
   remove(key) { localStorage.removeItem(`hermes.plugin.hermes-t3sidebar.${key}`); }
 };
-// ?hold=sessions keeps the first session listing in flight (its loading state) until window.hermesT3SidebarRelease() is called.
 if (new URLSearchParams(location.search).get('hold') === 'sessions') mock.control.listGate = new Promise(resolve => { window.hermesT3SidebarRelease = () => { mock.control.listGate = null; resolve(); }; });
 plugin.register(mock.ctx);
-// The running fixture's native in-flight turn began just over two minutes ago.
 mock.control.live.find(item => item.id === 'runtime-worker').turn_started_at = Date.now() / 1000 - 125;
 window.hermesT3SidebarHarness = mock;
-// ?limits=light|steady|logged-out picks a synthetic limits scenario (default mixed: Codex runs short with a waste arrow, Anthropic wastes quota); ?limits=error makes the usage endpoints fail.
 const limitsScenario = new URLSearchParams(location.search).get('limits');
 if (limitsScenario === 'error') mock.control.usageError = 'Synthetic usage failure';
 else if (limitsScenario) mock.control.limitsScenario = limitsScenario;
-// Route contributions open in the workspace like Desktop's route tiles; ?route=/path opens one directly.
 const route = mock.atom(new URLSearchParams(location.search).get('route') || '/');
 const navigate = mock.host.navigate;
 mock.host.navigate = path => { navigate(path); route.set(path); };
-// Desktop's in-place open and new chat route the workspace back to a chat, which unmounts any page.
+// Desktop unmounts route pages when a session opens in place or a new chat starts.
 const openSession = mock.host.openSession, newChat = mock.host.newChat;
 mock.host.openSession = async (...args) => { const result = await openSession(...args); route.set('/'); return result; };
 mock.host.newChat = (...args) => { const result = newChat(...args); route.set('/'); return result; };

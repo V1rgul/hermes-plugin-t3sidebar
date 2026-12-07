@@ -1,4 +1,3 @@
-"""Real installed standalone read seam; synthetic registry/auth and scratch DBs only."""
 from contextlib import contextmanager, closing
 from pathlib import Path
 import sys
@@ -59,8 +58,7 @@ class StandaloneRuntime(unittest.TestCase):
 		self.start_patch(patch("hermes_constants.profile_name_for_home", side_effect=lambda home: next((n for n, h in self.homes.items() if h.resolve() == Path(home).resolve()), None)))
 		self.start_patch(patch("hermes_cli.web_server_cron._cron_profile_home", side_effect=lambda profile: (profile, self.homes[profile])))
 		self.start_patch(patch.object(backend, "open_session_db", self.open_db))
-		# Native title projection normally borrows the server's owner DB. Supply only
-		# scratch read-only handles; the mapper/status and scoped helper stay real.
+		# Native title projection normally borrows the server's owner DB.
 		self.start_patch(patch.object(native_server, "_session_db", self.session_db))
 		self.token = set_hermes_home_override(str(self.current))
 		self.addCleanup(reset_hermes_home_override, self.token)
@@ -104,8 +102,6 @@ class StandaloneRuntime(unittest.TestCase):
 			self.assertEqual([(r["id"], r["session_key"], r["status"]) for r in response.json()["sessions"]], [("runtime-a", "collision", "waiting")])
 			self.assertNotIn("private-", response.text)
 			self.assertEqual(response.headers["cache-control"], "no-store")
-			# Same stored id, different runtime/status and owner; default-home rows
-			# must not follow the request into a secondary profile.
 			token = set_hermes_home_override(str(self.homes["other-profile"]))
 			self.grant_home = self.homes["other-profile"]
 			try:
@@ -121,7 +117,7 @@ class StandaloneRuntime(unittest.TestCase):
 	def attach_subagents(self):
 		from persistence_assembly import open_persistence, profile_scope
 
-		# Real native ownership helper and descendant predicate; only records are synthetic. Hermes agents hold their store as a storage interface handle, which has no db_path.
+		# Hermes gives agents a persistence handle with no db_path.
 		db = open_persistence(profile_scope(home=self.current), eager=True)
 		self.addCleanup(db.close)
 		parent = self.registry["runtime-a"]["agent"]
@@ -151,7 +147,6 @@ class StandaloneRuntime(unittest.TestCase):
 		row = self.runtime_row()
 		self.assertEqual(row["turn_started_at"], 1234.5)
 		self.assertNotIn("private-live-prompt", repr(row))
-		# A failed turn is retained for resuming clients until the next one starts; it is not running.
 		self.registry["runtime-a"]["inflight_turn"] = {"started_at": 1234.5, "status": "error"}
 		self.assertIsNone(self.runtime_row()["turn_started_at"])
 		for invalid in (0, -1, float("nan"), float("inf"), True, "1234.5"):
@@ -159,7 +154,7 @@ class StandaloneRuntime(unittest.TestCase):
 			self.assertIsNone(self.runtime_row()["turn_started_at"], invalid)
 
 	def test_manual_compaction_is_timed_from_first_observation_and_never_replaces_a_native_turn(self):
-		# Manual /compress sets running without a turn or hook; the native turn always wins when present.
+		# Native /compress sets running without a turn or hook.
 		session = self.registry["runtime-a"]
 		self.start_patch(patch.dict(backend._compression_seen, clear=True))
 		session["_manual_compress_active"] = True
@@ -173,14 +168,12 @@ class StandaloneRuntime(unittest.TestCase):
 			self.assertEqual(self.runtime_row()["turn_started_at"], 5000.0)
 			session.pop("_manual_compress_active")
 			self.assertIsNone(self.runtime_row()["turn_started_at"])
-		# A later compaction gets its own start, as does a replaced session object under the same runtime id.
 		session["_manual_compress_active"] = True
 		with patch.object(backend.time, "time", return_value=6000.0):
 			self.assertEqual(self.runtime_row()["turn_started_at"], 6000.0)
 		self.registry["runtime-a"] = {**session}
 		with patch.object(backend.time, "time", return_value=6100.0):
 			self.assertEqual(self.runtime_row()["turn_started_at"], 6100.0)
-		# Runtime ids that leave the snapshot are forgotten.
 		del self.registry["runtime-a"]
 		self.client.get("/runtime?profile=exact-profile")
 		self.assertNotIn((str(self.current), "runtime-a"), backend._compression_seen)
@@ -194,7 +187,6 @@ class StandaloneRuntime(unittest.TestCase):
 		session["_manual_compress_active"] = True
 		self.assertIs(self.runtime_row()["compacting"], True)
 		session.pop("_manual_compress_active")
-		# Drive the native heartbeat against a recording agent: started and in-progress stamps count, its stop stamp does not.
 		agent._touch_activity = lambda desc, provenance=None, force_persist=False: (
 			setattr(agent, "_last_activity_desc", desc), setattr(agent, "_last_activity_provenance", provenance or ActivityProvenance.UNKNOWN))
 		heartbeat = _CompressionActivityHeartbeat(agent, interval_seconds=3600).start()
@@ -213,7 +205,6 @@ class StandaloneRuntime(unittest.TestCase):
 		self.assertNotIn("compression", self.client.get("/runtime?profile=exact-profile").text)
 
 	def test_awaited_background_processes_use_the_native_notification_predicate(self):
-		# Real registry predicate with a synthetic tracked process; only notifying processes keep a session busy.
 		running = {}
 		self.start_patch(patch.object(process_registry, "_running", running))
 		self.registry["runtime-a"]["running"] = False
@@ -221,13 +212,11 @@ class StandaloneRuntime(unittest.TestCase):
 		running["proc_server"] = ProcessSession(id="proc_server", command="serve", owner_task_id="collision", started_at=1)
 		self.assertIs(self.runtime_row()["awaiting_processes"], False)
 		running["proc_build"] = ProcessSession(id="proc_build", command="build", owner_task_id="collision", started_at=1, notify_on_complete=True)
-		# The fixture's pending approval keeps status waiting; the flag is independent of it.
 		self.assertIs(self.runtime_row()["awaiting_processes"], True)
 		self.assertNotIn("build", self.client.get("/runtime?profile=exact-profile").text)
 		running["proc_build"].exited = True
 		running["proc_build"]._completion_event.set()
 		self.assertIs(self.runtime_row()["awaiting_processes"], False)
-		# Another owner's work does not count; a predicate failure is unknown, never idle.
 		running["proc_other"] = ProcessSession(id="proc_other", command="build", owner_task_id="someone-else", started_at=1, notify_on_complete=True)
 		self.assertIs(self.runtime_row()["awaiting_processes"], False)
 		with patch("tui_gateway.session_notifications._session_owns_pending_process_notification", side_effect=RuntimeError):
@@ -263,7 +252,6 @@ class StandaloneRuntime(unittest.TestCase):
 		foreign_db = SimpleNamespace(db_path=self.homes["other-profile"] / "state.db")
 		foreign_parent = SimpleNamespace(session_id="collision", _session_db=foreign_db)
 		self.child("foreign", foreign_parent, foreign_db, runtime="runtime-a")
-		# Runtime-only ownership must never be confused with the durable owner id.
 		self.child("runtime-only", None, db, durable=None)
 		self.registry["runtime-reminted"] = self.registry.pop("runtime-a")
 		parent.gateway_session_key = "runtime-reminted"
@@ -290,8 +278,7 @@ class StandaloneRuntime(unittest.TestCase):
 		del parent._session_db
 		self.assertIsNone(self.runtime_row()["running_subagents"])
 		parent._session_db = parent_db
-		# Standalone agents need not have a gateway route attribute: the native
-		# exact-home mapping supplies their runtime route. A conflicting one fails.
+		# Hermes can route standalone agents by exact home alone.
 		del parent.gateway_session_key
 		self.assertEqual(self.runtime_row()["running_subagents"], 1)
 		parent.gateway_session_key = "foreign-runtime"
@@ -309,7 +296,6 @@ class StandaloneRuntime(unittest.TestCase):
 		row = {"id": "runtime-a", "session_key": "collision"}
 		session = self.registry["runtime-a"]
 		request_snapshot = (session, parent)
-		# Each mutation can happen while native fallback/lineage IO is blocked.
 		changes = {
 			"registry": lambda: self.registry.__setitem__("runtime-a", self.session("collision", self.current)),
 			"finalized": lambda: session.__setitem__("_finalized", True),
@@ -368,7 +354,7 @@ class StandaloneRuntime(unittest.TestCase):
 			self.assertEqual(read.call_count, 1)
 
 	def test_watched_subagent_runs_are_not_sidebar_rows(self):
-		# Desktop's lazy watch session on a delegated child registers it as a runtime; native listings hide it by its delegate marker.
+		# Desktop's lazy watch session registers a delegated child as a runtime even though native listings hide it.
 		with closing(NativeWriter(self.current / "state.db")) as db:
 			db.create_session("delegate-child", "desktop", model_config={"_delegate_from": "collision"})
 			db.create_session("worker-child", "subagent", model_config={"_delegate_from": "collision"})
@@ -403,7 +389,6 @@ class StandaloneRuntime(unittest.TestCase):
 			self.assertIsNone(db.get_session("deleted"))
 		self.registry["ghost"] = {**self.session("deleted", None), "source": "desktop", "history": [], "agent": None}
 		self.registry["draft"] = {**self.registry["ghost"], "session_key": "never-persisted"}
-		# A runtime ID can itself be the retired identity, independent of its key.
 		self.registry["deleted"] = {**self.registry["draft"], "session_key": "another-draft"}
 		before = (self.current / "state.db").read_bytes()
 		with patch.object(NativeStore, "retired_session", autospec=True, side_effect=NativeStore.retired_session) as retired:
@@ -413,7 +398,6 @@ class StandaloneRuntime(unittest.TestCase):
 				self.assertEqual({row["id"] for row in response.json()["sessions"]}, {"runtime-a", "draft"})
 			self.assertTrue(retired.called)
 		self.assertEqual((self.current / "state.db").read_bytes(), before)
-		# A same-ID tombstone in the OTHER home cannot retire this home's draft.
 		with closing(NativeWriter(self.homes["other-profile"] / "state.db")) as db:
 			db.create_session("never-persisted", "desktop")
 			self.assertTrue(db.delete_session("never-persisted"))
@@ -463,7 +447,6 @@ class StandaloneRuntime(unittest.TestCase):
 			observed.append(session["profile_home"])
 			yield
 		with patch.object(native_server, "_session_profile_runtime_scope", profile_scope), patch.object(native_server, "_resolve_startup_runtime", return_value=("native-default", None)), patch("hermes_cli.anon_auth.free_tier_route", return_value=True):
-			# Actual native precedence + native free-tier default projection.
 			self.assertEqual(self.runtime_row()["provider"], "nous")
 		self.assertEqual(observed, [str(self.current)])
 		with patch.object(native_server, "_session_default_route", side_effect=AssertionError("picked model must not borrow global default")):
@@ -519,8 +502,6 @@ class StandaloneRuntime(unittest.TestCase):
 		draft = {**self.session("draft", None), "source": "desktop", "history": [], "agent": None, "running": False,
 			"model_override": {"model": "model", "provider": "auto"}}
 		self.registry["draft"] = draft
-		# The native mapper can resolve model/title, but metadata must not ask the
-		# global completion directory or the broad _session_info scanner.
 		with patch.object(native_server, "_completion_cwd", side_effect=AssertionError("global cwd forbidden")), patch.object(native_server, "_session_info", side_effect=AssertionError("broad projection forbidden")):
 			row = self.runtime_row()
 			self.assertIsNone(row["cwd"])
@@ -623,8 +604,7 @@ class StandaloneRuntime(unittest.TestCase):
 		read.assert_not_called()
 
 	def test_standalone_native_grant_cannot_name_foreign_profile(self):
-		# Installed resolver currently validates native profile_id only with an
-		# authority, so the standalone adapter must also compare the native grant.
+		# Hermes validates native profile_id only with an authority.
 		self.grant_home = self.homes["other-profile"]
 		with patch.object(legacy, "_own_profile_read") as read:
 			response = self.client.get("/runtime")

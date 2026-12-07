@@ -1,7 +1,3 @@
-// Chromium interaction benchmark for the real plugin React tree, built with production React on the synthetic SDK harness.
-// Deterministic work (card renders, mounted cards, component renders) is gated strictly because it does not depend on the machine; latency is gated against generous absolute budgets and, with a baseline git ref, against that ref measured interleaved on the same machine so load and CPU speed cancel out.
-// Usage: node tests/perf/browser-bench.mjs [--baseline <ref>|none] [--rounds N] [--warmup N] [--only suite,suite] [--cpu N] [--update-budgets] [--budgets <path>]
-// These are synthetic fixtures in headless Chromium on Linux, not the Windows Electron client, its IPC or the network.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -29,12 +25,11 @@ const SIDEBAR = ['search-all:type', 'search-all:clear', 'search-narrow:type', 's
   'filter:open', 'filter:close', 'project:side', 'project:all', 'focus', 'focus', 'poll', 'scroll:down', 'scroll:up'];
 const ALL_SUITES = [
   { name: 'sidebar', motion: 'reduce', large: true, ops: SIDEBAR },
-  // Ordinary motion keeps the fold transitions; the frame gap over the transition is what a user perceives as jank. Renders during a transition depend on frame timing (identical code measured 21 or 22 cards), so this suite reports its counts without gating them; the reduced-motion suite gates the same folds.
+  // Transition frame timing changes render counts, so only the reduced-motion run gates that work.
   { name: 'sidebar-motion', motion: 'no-preference', large: true, ops: ['fold:archived', 'fold:archived', 'fold:working', 'fold:working'], observeMs: 450, countsGated: false },
   { name: 'usage', motion: 'reduce', ops: ['usage:open', 'usage:period-right', 'usage:period-left', 'usage:mode', 'usage:mode', 'usage:split', 'usage:split', 'usage:hover', 'usage:hover', 'page:close'] },
   { name: 'limits', motion: 'reduce', ops: ['limits:open', 'limits:hover', 'limits:hover', 'limits:lookback', 'limits:lookback', 'page:close'] }
 ];
-// The selection and the budgets are checked before anything is built, so a typo fails in a second rather than after a run that gated nothing.
 let SUITES, budgets;
 try {
   SUITES = selectSuites(ALL_SUITES, args.only);
@@ -42,7 +37,6 @@ try {
 } catch (error) { console.log(`FAIL ${error.message}`); process.exit(1); }
 
 const git = (...argv) => execFileSync('git', argv, { cwd: repo, encoding: 'utf8' }).trim();
-// Without an explicit ref, a feature branch compares against its merge base with main and uncommitted work on main against HEAD; a clean main has nothing to compare and relies on the absolute budgets.
 function defaultBaseline() {
   const branch = git('rev-parse', '--abbrev-ref', 'HEAD');
   if (branch !== 'main') { try { return git('merge-base', 'HEAD', 'main'); } catch (_) { return null; } }
@@ -51,14 +45,13 @@ function defaultBaseline() {
 const baselineRef = args.baseline === 'none' ? null : args.baseline || defaultBaseline();
 const baselineSha = baselineRef ? git('rev-parse', '--verify', `${baselineRef}^{commit}`) : null;
 
-// Production React: the development build's checks distort script timing by several times.
+// React development checks distort script timings by several times.
 async function bundle(source, out) {
   await mkdir(out, { recursive: true });
   await build({ absWorkingDir: source, entryPoints: [join(source, 'harness/app.mjs')], outfile: join(out, 'app.bundle.js'), bundle: true, format: 'esm', platform: 'browser',
     nodePaths: [join(repo, 'node_modules')], alias: { '@hermes/plugin-sdk': join(source, 'tests/sdk.mock.mjs') }, define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'warning' });
   await copyFile(join(source, 'harness/index.html'), join(out, 'index.html'));
 }
-// Each run builds and serves from its own directory and removes only that one, so runs from several checkouts can share the parent with the raw results.
 await mkdir(work, { recursive: true });
 const run = await mkdtemp(join(work, 'browser-run-'));
 process.once('exit', () => rmSync(run, { recursive: true, force: true }));
@@ -66,7 +59,6 @@ for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) process.once(s
 const variants = { candidate: join(run, 'variants/candidate') };
 await bundle(repo, variants.candidate);
 if (baselineSha) {
-  // The baseline is the committed tree of the ref, extracted outside the checkout so the working tree is never touched.
   const source = join(run, `src-${baselineSha.slice(0, 12)}`);
   await mkdir(source, { recursive: true });
   execFileSync('sh', ['-c', `git archive ${baselineSha} desktop harness tests | tar -x -C "${source}"`], { cwd: repo });
@@ -87,7 +79,7 @@ await new Promise(done => server.listen(0, '127.0.0.1', done));
 
 async function executable() {
   if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) return process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-  try { await access(chromium.executablePath()); return chromium.executablePath(); } catch (_) { /* inspect existing cache without downloading */ }
+  try { await access(chromium.executablePath()); return chromium.executablePath(); } catch (_) {  }
   const cache = join(homedir(), '.cache', 'ms-playwright');
   try { for (const name of (await readdir(cache)).filter(name => name.startsWith('chromium-')).sort().reverse()) {
     for (const subdir of ['chrome-linux64', 'chrome-linux']) { const path = join(cache, name, subdir, 'chrome'); try { await access(path); return path; } catch (_) {} }
@@ -95,9 +87,9 @@ async function executable() {
   throw new Error('No Chromium executable. Install the pinned Playwright browser or set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH.');
 }
 
-// ---- Browser side: injected with Function#toString, so these functions must not close over anything in this module. ----
+// Browser-injected functions are serialized with Function#toString and must not capture module variables.
 
-// A minimal DevTools hook counts function components that actually ran in each commit, as React DevTools does: a subtree whose child pointer is unchanged was bailed out and is skipped, and a cloned fiber only carries PerformedWork when its function executed.
+// React reuses the child pointer on a bailout; a cloned fiber carries PerformedWork only if its component ran.
 function installProbe() {
   const P = window.__perf = { counting: false, renders: {}, componentRenders: 0, longTasks: [] };
   const walk = root => {
@@ -122,7 +114,7 @@ function installOps() {
   const frame = () => new Promise(done => requestAnimationFrame(() => done()));
   const channel = new MessageChannel(), queue = [];
   channel.port1.onmessage = () => queue.shift()?.();
-  // A macrotask yield without setTimeout's nesting clamp, so asynchronous completions are observed within a fraction of a millisecond.
+  // MessageChannel yields a task without the nesting delay of setTimeout.
   const yieldTask = () => new Promise(done => { queue.push(done); channel.port2.postMessage(0); });
   const until = async (condition, what, ms = 5000) => { const end = performance.now() + ms; while (!condition()) { if (performance.now() > end) throw new Error(`timed out waiting for ${what}`); await yieldTask(); } };
   const setValue = (input, value) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); };
@@ -156,7 +148,7 @@ function installOps() {
     'project:all': { setup: openPicker, act: () => click('[aria-label="All projects"]'), done: () => !!$('[data-session-id="perf-active-1"]') },
     focus: { before: () => $('[data-session-id="perf-active-2"] .sf-open[aria-current=page]') ? 'perf-active-4' : 'perf-active-2',
       act: id => click(`[data-session-id="${id}"] .sf-open`), done: id => !!$(`[data-session-id="${id}"] .sf-open[aria-current=page]`) },
-    // An unchanged refetch of every sidebar query, as the five-second poll does; the notify manager publishes on a later task, hence the two yields.
+    // React Query posts notifications on a later task, so awaiting invalidation alone misses the rendered work.
     poll: { act: async () => { await window.hermesT3SidebarHarness.queryClient.invalidateQueries(); await new Promise(done => setTimeout(done)); await new Promise(done => setTimeout(done)); }, done: () => true },
     'scroll:down': { before: firstMounted, act: () => { $('[data-section="active"] .sf-section-body').scrollTop = 1500; }, done: before => firstMounted() !== before },
     'scroll:up': { before: firstMounted, act: () => { $('[data-section="active"] .sf-section-body').scrollTop = 0; }, done: before => firstMounted() !== before },
@@ -191,7 +183,7 @@ function installOps() {
     const tasks = P.longTasks.length, start = performance.now();
     await op.act(state);
     await until(() => op.done(state), `${name} to complete`);
-    // Reading layout forces the pending style and layout work into the measurement instead of leaving it to the next frame.
+    // Force pending style and layout work into the timing sample rather than leaving it for the next frame.
     void document.body.offsetHeight;
     const ms = performance.now() - start;
     let last = performance.now(), maxGap = 0;
@@ -204,7 +196,6 @@ function installOps() {
   };
 }
 
-// Five hundred Ready and five hundred Archived cards reproduce the large-history reports; one card in twenty-five belongs to a second project so the project filter narrows the list.
 function seedLarge() {
   const harness = window.hermesT3SidebarHarness, control = harness.control, now = Date.now() / 1000;
   const projects = [{ id: 'perf-main', name: 'Perf main', cwd: '/synthetic/perf-main' }, { id: 'perf-side', name: 'Perf side', cwd: '/synthetic/perf-side' }];
@@ -223,10 +214,8 @@ function seedLarge() {
   harness.queryClient.clear(); harness.switchScope('perf-large-source');
 }
 
-// ---- Node side ----
 
 const errors = [];
-// The server is already listening: a missing or failing Chromium must not leave it open.
 let browser;
 try { browser = await chromium.launch({ executablePath: await executable(), headless: true, args: ['--no-sandbox'] }); } catch (error) { server.close(); throw error; }
 async function openPage(variant, suite) {
@@ -251,7 +240,6 @@ async function openPage(variant, suite) {
 const quantile = (values, q) => { const sorted = [...values].sort((a, b) => a - b); return sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)]; };
 const median = values => { const sorted = [...values].sort((a, b) => a - b), mid = sorted.length >> 1; return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2; };
 
-// results[variant][key] = { samples: [ms], gaps: [ms], longTasks, counts, error }
 const results = Object.fromEntries(Object.keys(variants).map(variant => [variant, {}]));
 const steady = Object.fromEntries(Object.keys(variants).map(variant => [variant, {}]));
 const record = (variant, key) => results[variant][key] ||= { samples: [], gaps: [], longTasks: 0, longTaskMs: 0 };
@@ -259,12 +247,11 @@ try {
   for (const suite of SUITES) {
     const pages = {};
     for (const variant of Object.keys(variants)) { pages[variant] = await openPage(variant, suite); steady[variant][suite.name] = pages[variant].steady; }
-    // Each op sequence leaves the page as it found it, so warmup, counting and timed rounds repeat the same transitions.
+    // Every sequence must restore the page state so warmups, counts, and timings measure the same transitions.
     const sequence = async (variant, mode) => {
       const { page } = pages[variant];
       await page.bringToFront();
       for (const name of suite.ops) {
-        // Repeated unlabeled ops (focus, hover) alternate between equivalent targets and share one key, which doubles their samples.
         let key = `${suite.name}/${name}`;
         try {
           const result = await page.evaluate(([name, options]) => window.__perf.run(name, options), [name, { count: mode.startsWith('count'), observeMs: suite.observeMs || 0 }]);
@@ -272,7 +259,7 @@ try {
           if (mode === 'warmup') continue;
           const entry = record(variant, key);
           if (mode.startsWith('count')) {
-            // Within a counting round repeated occurrences keep their maximum; across rounds the minimum wins, which drops incidental work such as a poll or a transition frame landing inside one sample.
+            // Use the lowest round maximum to discount incidental work such as polling, without dropping costlier occurrences within a round.
             const round = entry.countRounds ||= {}, counts = round[mode] ||= { cardRenders: 0, mounted: 0, componentRenders: 0 };
             for (const metric of Object.keys(counts)) counts[metric] = Math.max(counts[metric], result[metric]);
             entry.counts = Object.fromEntries(Object.keys(counts).map(metric => [metric, Math.min(...Object.values(round).map(item => item[metric]))]));
@@ -280,7 +267,6 @@ try {
           }
           entry.samples.push(result.ms); entry.gaps.push(result.maxGap); entry.longTasks += result.longTasks; entry.longTaskMs += result.longTaskMs;
         } catch (error) {
-          // A baseline may predate an op; the candidate must run every op.
           record(variant, key).error = error.message.split('\n')[0];
           if (variant === 'candidate') throw error;
           return;
@@ -290,7 +276,7 @@ try {
     for (let round = 0; round < warmup; round++) for (const variant of Object.keys(variants)) await sequence(variant, 'warmup');
     for (let round = 0; round < 3; round++) for (const variant of Object.keys(variants)) await sequence(variant, `count${round}`);
     for (let round = 0; round < rounds; round++) {
-      // Alternating the order cancels drift such as thermal throttling or a background job starting mid-run.
+      // Alternating run order reduces bias from thermal drift and competing jobs.
       const order = Object.keys(variants); if (round % 2) order.reverse();
       for (const variant of order) await sequence(variant, 'time');
     }
@@ -298,7 +284,6 @@ try {
   }
 } finally { await browser.close(); server.close(); }
 
-// ---- Gates ----
 
 const tolerance = { ratio: 1.25, floorMs: 3, renderRatio: 1.25, ...budgets.tolerance };
 const failures = [], warnings = [], rows = [];
@@ -343,7 +328,6 @@ await writeFile(output, JSON.stringify({ candidate: 'working tree', baseline: ba
 console.log(`raw results: ${output}`);
 
 if (args['update-budgets']) {
-  // Latency budgets stay generous so only a catastrophic regression trips them on a loaded machine; the baseline comparison catches the subtle ones. Work counts get a small slack for incidental renders such as an age label crossing a minute.
   const measured = { tolerance, ops: {}, steady: {} };
   for (const row of rows) {
     const entry = { ms: Math.ceil(Math.max(row.median * 3, row.median + 15)) };

@@ -1,11 +1,9 @@
-"""A manual compaction that ends while a native turn runs is forgotten, so the next one is timed afresh."""
 
 from typing import Any
 import unittest
 from unittest.mock import patch
 
 from test_backend import backend
-# Only the module object: importing its TestCase class here would run those tests twice under discovery.
 import test_standalone_runtime as fixture
 
 

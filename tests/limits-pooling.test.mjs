@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pooledHistory, pastResetMarkers, planLabel, resetGroups } from '../desktop/plugin.js';
 
-// Test-only references: the implementations these functions had before the single-pass rewrite, kept verbatim so every output can be compared exactly.
 const sampleUnits = sample => Number.isFinite(sample.units) ? sample.units : sample.value;
 function referencePooledHistory(samples) {
   const last = new Map(), points = [];
@@ -36,7 +35,6 @@ function referencePastResetMarkers(accounts, samples, from, to, provider = null)
   });
 }
 
-// Seeded so every run compares the same inputs.
 function mulberry32(seed) {
   return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
 }
@@ -46,11 +44,10 @@ function randomSamples(random, size) {
   const accounts = ACCOUNTS.slice(0, 1 + Math.floor(random() * ACCOUNTS.length)), samples = [];
   for (let index = 0; index < size; index++) {
     const account = accounts[Math.floor(random() * accounts.length)];
-    // Few distinct times, so equal timestamps (also for one account) are common.
     const t = 1_000_000 + Math.floor(random() * size * 0.6) * 300;
     const value = random() < 0.15 ? 0 : random() < 0.3 ? Math.round(random() * 100) : random() * 100;
     const sample = { t, account, value, resets_at: random() < 0.2 ? null : t + Math.floor(random() * 6) * 3600 };
-    // Hand-built samples may lack units; their percent then stands in.
+    // Hand-built samples may omit units, in which case percent is the fallback.
     if (random() >= 0.1) sample.units = value * WEIGHTS[account] / 100;
     samples.push(sample);
   }

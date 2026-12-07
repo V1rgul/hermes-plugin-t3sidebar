@@ -1,4 +1,3 @@
-"""Banked credits that have already expired cannot use up the bound on the kept credit list: scratch SQLite, fake responses, no network or live auth."""
 
 import json
 from pathlib import Path
@@ -27,7 +26,6 @@ class ExpiredCreditCap(unittest.TestCase):
 	def test_only_a_known_past_expiry_drops_a_credit(self):
 		listed = [{"status": "available", "expires_at": NOW}, {"status": "available", "expires_at": None}, {"status": "available", "expires_at": "not a date"}, LIVE]
 		credits = limits.normalize_credits({"credits": listed}, NOW)
-		# Expiring at the collection instant is already gone, as on the page; an unknown expiry is kept.
 		self.assertEqual([credit["expires_at"] for credit in credits], [None, None, NOW + 86400])
 
 	def test_the_store_bounds_what_is_still_live_when_it_records(self):

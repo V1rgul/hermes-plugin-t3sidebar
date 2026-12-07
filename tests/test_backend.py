@@ -1,7 +1,3 @@
-"""Run with: python -m unittest discover -s tests -v
-
-Every API/store test injects scratch storage and a clock. No live state writes.
-"""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -31,7 +27,6 @@ SPEC.loader.exec_module(backend)
 
 class BackendTests(unittest.TestCase):
 	def setUp(self):
-		# Metadata-only fixtures have no native archive store; inject that fact.
 		archive = patch.object(backend, "native_archive", side_effect=lambda profile, sid: {"id": sid, "archived": False})
 		archive.start()
 		self.addCleanup(archive.stop)
@@ -143,7 +138,6 @@ class BackendTests(unittest.TestCase):
 		self.assertEqual(acknowledged, {**active, "woke_at": None})
 		self.assertEqual(self.act("ack_wake", woke_at=wake), acknowledged)
 		self.assertEqual(self.state()["sessions"]["durable-1"], acknowledged)
-		# No timer ever ran: another due snooze is materialized only on reading.
 		self.act("snooze", "late", wake_at=self.now + 2)
 		self.now += 90000
 		self.assertEqual(self.state()["sessions"]["late"]["state"], "active")
@@ -349,7 +343,6 @@ class BackendTests(unittest.TestCase):
 		self.assertEqual(self.state()["sessions"]["durable-1"]["state"], "active")
 
 	def test_profile_resolution_per_request(self):
-		# Production router, but replace the resolver so no live paths are used.
 		app = FastAPI()
 		app.include_router(backend.router)
 		other = Path(self.temp.name) / "other-profile/plugin-data/hermes-t3sidebar/state.sqlite3"
@@ -399,7 +392,6 @@ class BackendTests(unittest.TestCase):
 				with self.assertRaises(sqlite3.OperationalError):
 					db.connection.execute("DELETE FROM sessions")
 		self.assertEqual(path.read_bytes(), before)
-		# A store Hermes never created, or a file it never initialized, is one generic 503.
 		for missing in (Path(self.temp.name) / "absent.db", Path(self.temp.name) / "empty.db"):
 			if missing.name == "empty.db":
 				missing.touch()
@@ -418,7 +410,6 @@ class BackendTests(unittest.TestCase):
 			elif isinstance(node, ast.ImportFrom):
 				imports.add(node.module)
 		self.assertEqual(imports, {"asyncio", "dataclasses", "importlib.util", "json", "logging", "math", "os", "pathlib", "re", "sqlite3", "sys", "threading", "time", "typing", "types", "uuid", "fastapi", "pydantic", "hermes_constants", "persistence_assembly", "agent.voice_turn_route", "hermes_cli.projects_db", "hermes_cli.web_server_sessions", "hermes_cli.web_routers.sessions", "hermes_cli.web_models", "gateway.session_active_list", "gateway.session_ancillary", "gateway.session_contract", "tui_gateway.session_notifications", "tui_gateway.ws_legacy_fallback"})
-		# Native reads remain read-only, and deletion and stored rename delegate to the sanctioned HTTP endpoints. Drafts live in the plugin's own store: no native row is written for them.
 		self.assertNotIn("import tui_gateway.server", source)
 		self.assertNotIn("_ensure_session_db_row", source)
 		parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
@@ -427,8 +418,6 @@ class BackendTests(unittest.TestCase):
 		projection = [node for node in registry_reads for parent in [parents[node]] if isinstance(parent, ast.keyword) and parent.arg == "_sessions"]
 		guards = [node for node in registry_reads for parent in [parents[node]] if isinstance(parent, ast.Attribute) and parent.attr == "get"]
 		self.assertEqual((len(projection), len(guards)), (1, 2))
-		# Direct lookups only revalidate an exact object from the native scoped
-		# mapper (sid) or its ancillary projection (row id), never scan entries.
 		lookups = [lookup for guard in guards for lookup in [parents[parents[guard]]]
 			if isinstance(lookup, ast.Call)]
 		self.assertEqual(len(lookups), 2)
@@ -439,10 +428,8 @@ class BackendTests(unittest.TestCase):
 		self.assertNotIn("session_mutations", source)
 		self.assertNotIn("read_only=False", source)
 		self.assertNotIn("ATTACH", source)
-		# The served profile's store is named in one place only and opened through the plugin's read-only native reader.
 		self.assertEqual(source.count('"state.db"'), 1)
 		self.assertIn("native_store.NativeStore(path)", source)
-		# That reader opens the store through the storage interface's reader, which never creates, migrates or repairs it, and its own SQLite connection read-only.
 		reader = (ROOT / "native_store.py").read_text()
 		reader_imports = {alias.name for node in ast.walk(ast.parse(reader)) if isinstance(node, ast.Import) for alias in node.names}
 		reader_imports |= {node.module for node in ast.walk(ast.parse(reader)) if isinstance(node, ast.ImportFrom)}
@@ -450,7 +437,6 @@ class BackendTests(unittest.TestCase):
 		self.assertIn("open_persistence_reader(self.db_path)", reader)
 		self.assertNotIn("open_persistence(", reader)
 		self.assertIn('"?mode=ro"', reader)
-		# A native history sentinel is untouched by all supported operations.
 		history = Path(self.temp.name) / "sessions/example.jsonl"
 		history.parent.mkdir()
 		history.write_bytes(b'{"role":"user","content":"preserve exactly"}\n')

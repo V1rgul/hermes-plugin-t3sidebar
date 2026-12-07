@@ -41,13 +41,11 @@ test('both persisted and runtime-only empty sessions are absent without a prompt
 	assert.equal(Boolean(document.querySelector('[data-section="active"] .sf-empty')), false);
 });
 
-// One drafts sync, as its 30 s poll would run it.
 async function sync() {
 	await act(async () => mock.queryClient.invalidateQueries({ queryKey: ['hermes-t3sidebar-draft-sync'] })); await tick(); await tick();
 }
 const sent = () => (mock.control.draftSyncs || []).flatMap(body => body.changes.map(({ session_id, text, cwd }) => ({ session_id, text, ...(cwd ? { cwd } : {}) })));
 const serverText = id => mock.control.serverDrafts?.find(draft => draft.session_id === id)?.text;
-// Another client's write, as the backend would record it.
 function remote(id, text) {
 	const drafts = mock.control.serverDrafts, seq = Math.max(0, ...drafts.map(draft => draft.seq)) + 1, current = drafts.find(draft => draft.session_id === id);
 	Object.assign(current, { text, seq, edited_at: Date.now() / 1000 });
@@ -62,12 +60,10 @@ test('draft-bearing empty session displays exact runtime project, glyph, color a
 	assert.equal(draft.querySelector('.sf-project-icon').style.color, 'rgb(255, 96, 0)');
 	assert.ok(draft.querySelector('[data-provider-mark="anthropic"]'));
 	assert.equal(draft.dataset.hasDraft, 'true');
-	// One sync carried the text with the session's folder; neither the page nor any query holds it.
 	assert.deepEqual(sent(), [{ session_id: 'live-empty', text: 'PRIVATE unsent prompt', cwd: '/robot' }]);
 	assert.equal(document.body.textContent.includes('PRIVATE'), false);
 	assert.equal(JSON.stringify(mock.queryClient.getQueryCache().getAll().map(query => query.state.data)).includes('PRIVATE'), false);
 	assert.equal(mock.calls.some(call => call[0] === 'rest' && call[2]?.method === 'POST' && call[1] !== '/drafts/sync'), false, 'no native row or plugin metadata is written');
-	// Without a change, a sync sends nothing.
 	await sync();
 	assert.equal(sent().length, 1);
 	mock.control.mountedDrafts['live-empty'] = '';
@@ -92,7 +88,6 @@ test('inactive stored draft survives filtering, and the first real message keeps
 test('a draft typed into an unsaved session survives Desktop erasing its local copy, and is put back on return', async () => {
 	fixtures(); mock.control.mountedDrafts['live-empty'] = 'unsent';
 	await mount(); await sync();
-	// Leaving the session records its text without a request; Desktop's prune then erases the local copy.
 	const syncs = mock.control.draftSyncs.length;
 	await act(async () => mock.host.state.focusedStoredSessionId.set('history')); await tick();
 	assert.equal(mock.control.draftSyncs.length, syncs);
@@ -100,7 +95,6 @@ test('a draft typed into an unsaved session survives Desktop erasing its local c
 	await sync();
 	const card = row('live-empty'); assert.ok(card, 'the saved draft keeps the card');
 	assert.equal(card.dataset.current, 'false'); assert.equal(card.dataset.hasDraft, 'true');
-	// Back on it: the composer opens empty, and the saved text is put back instead of the draft being deleted.
 	mock.control.mountedDrafts['live-empty'] = '';
 	await act(async () => mock.host.state.focusedStoredSessionId.set('live-empty')); await tick(); await sync();
 	assert.equal(mock.control.mountedDrafts['live-empty'], 'unsent');
@@ -120,13 +114,12 @@ test('discarding a draft from its card unmarks it at once, though Desktop keeps 
 	assert.equal(row('history').dataset.hasDraft, 'true'); assert.equal(row('stored-empty').dataset.hasDraft, 'true');
 	for (const id of ['history', 'stored-empty']) await act(async () => controller.discardDraft(captureScope(), { id }));
 	await refresh();
-	// Only a mounted composer can be written, so both local copies remain; neither counts as a draft any more.
+	// Desktop only accepts writes to mounted composers.
 	assert.equal(mock.control.drafts.history, 'synced copy'); assert.equal(mock.control.drafts['stored-empty'], 'local only');
 	assert.equal(row('history').dataset.hasDraft, 'false'); assert.equal(!!row('stored-empty'), false);
 	await sync(); await refresh();
 	assert.equal(serverText('history'), null);
 	assert.equal(row('history').dataset.hasDraft, 'false'); assert.equal(!!row('stored-empty'), false);
-	// A later edit is a draft again, once the card next reads its composer.
 	mock.control.drafts.history = 'synced copy, edited';
 	await act(async () => mock.queryClient.invalidateQueries({ queryKey: ['hermes-t3sidebar-drafts'] })); await tick();
 	assert.equal(row('history').dataset.hasDraft, 'true');
@@ -137,7 +130,6 @@ test('a composer that mounts late on entering is restored, and a sync meanwhile 
 	await mount(); await sync();
 	await act(async () => mock.host.state.focusedStoredSessionId.set('history')); await tick();
 	delete mock.control.mountedDrafts['live-empty'];
-	// Back on it: at first nothing answers for its composer, and a sync runs before it mounts empty.
 	let mounted = false;
 	mock.control.readDraft = id => id === 'live-empty' && !mounted ? null : mock.control.mountedDrafts[id] ?? mock.control.drafts[id] ?? null;
 	mock.control.composerUnmounted = true;
@@ -168,17 +160,14 @@ test('the most recent edit wins between clients, and a draft sent elsewhere clea
 	await mount(); await sync();
 	assert.deepEqual(sent().map(change => change.text), ['mine']);
 	assert.equal(row('history').dataset.hasDraft, 'true', 'a draft of a conversation with history is synced too');
-	// Another client's newer edit replaces the text here, and is not sent back.
 	remote('history', 'theirs');
 	await sync();
 	assert.equal(mock.control.mountedDrafts.history, 'theirs');
 	await sync();
 	assert.deepEqual(sent().map(change => change.text), ['mine']);
-	// A local edit after that goes up.
 	mock.control.mountedDrafts.history = 'mine again';
 	await sync();
 	assert.deepEqual(sent().map(change => change.text), ['mine', 'mine again']);
-	// Sent from another client: the draft is deleted there, and this composer, still holding the last synced text, is cleared.
 	remote('history', null);
 	await sync(); await sync();
 	assert.equal(mock.control.mountedDrafts.history, '');
@@ -199,11 +188,9 @@ test('a saved draft whose session is gone reopens in a new session in its folder
 	assert.equal(create[3].cwd, '/robot');
 	assert.equal(mock.control.composerCwd, '/robot');
 	assert.equal(mock.control.mountedDrafts['fixture-created'], 'Reopen me');
-	// The move went up at once: the new session holds the draft, the old one's is deleted.
 	assert.equal(serverText('fixture-created'), 'Reopen me');
 	assert.equal(serverText('gone'), null);
 	assert.equal(!!row('gone'), false);
-	// Discarding deletes it and empties the focused composer.
 	mock.control.rows.push({ id: 'fixture-created', source: 'desktop', message_count: 0, cwd: '/robot' });
 	await refresh();
 	await act(async () => controller.discardDraft(captureScope(), { id: 'fixture-created' })); await tick(); await tick();

@@ -1,4 +1,3 @@
-"""Unloading the Limits sampler waits for its thread without holding the lock every /runtime poll takes to start sampling."""
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,7 +11,6 @@ from test_backend import backend
 
 
 limits = backend.usage_limits
-# Captured before any test replaces the module attribute with its factory.
 NATIVE_SAMPLER = limits.LimitsSampler
 
 
@@ -39,7 +37,6 @@ class SamplerUnloadLock(unittest.TestCase):
 		self.key = (limits.os.getpid(), limits._home_key(home))
 
 	def make_sampler(self, store, **kwargs):
-		# A tick that stays in its collector until the test releases it, like a slow provider read.
 		def collector():
 			self.entered.set()
 			self.release.wait(10)
@@ -66,7 +63,6 @@ class SamplerUnloadLock(unittest.TestCase):
 				if acquired:
 					limits._OWNERS_LOCK.release()
 				self.assertTrue(acquired, "the owners lock is held while the sampler thread is joined")
-				# The closed owner still fences late starts while its sampler finishes the tick.
 				self.assertIsNone(limits.start_limits_sampler(self.store))
 			finally:
 				self.release.set()
@@ -88,7 +84,6 @@ class SamplerUnloadLock(unittest.TestCase):
 		self.assertIsNot(new, old)
 		self.assertTrue(new.is_running())
 		self.assertFalse(old._thread.is_alive())
-		# The old sampler's clean-up removed only its own registry entry.
 		self.assertIs(limits._REGISTRY.get(self.key), new)
 
 

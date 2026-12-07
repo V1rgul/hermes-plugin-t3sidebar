@@ -6,7 +6,6 @@ import * as flow from '../desktop/plugin.js?performance-test';
 const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'http://localhost' });
 const { document } = dom.window;
 
-// The mark label placement as it was before measuring in batches, frozen as the reference with the helpers it used.
 const GAP = 4, ROW_GAP = 2, TIGHT = 16;
 const overlap = (box, other, gap) => !(box.right + gap <= other.left || box.left >= other.right + gap || box.bottom <= other.top || box.top >= other.bottom);
 function referencePlace(layer) {
@@ -43,7 +42,7 @@ function random(seed) {
   return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let value = Math.imul(seed ^ seed >>> 15, 1 | seed); value = value + Math.imul(value ^ value >>> 7, 61 | value) ^ value; return ((value ^ value >>> 14) >>> 0) / 4294967296; };
 }
 const rect = (left, width, top, height) => ({ left, right: left + width, top, bottom: top + height, width, height, x: left, y: top });
-// jsdom has no layout. Each synthetic node carries its geometry: marks their x share and level, labels their width, flags their width; a label's box follows the side it currently has, as the plugin's CSS places it.
+// The stub mirrors CSS by placing each label's box on its current side of the mark.
 function geometry(width) {
   return function () {
     if (this.classList.contains('su-marks')) return rect(0, width, 0, 200);
@@ -56,7 +55,6 @@ function geometry(width) {
     return rect(0, 0, 0, 0);
   };
 }
-// A dense layer: projected resets with labels, past resets without, waste arrows with labels, and flags, many sharing nearby x.
 function layer(rng, count) {
   const node = document.createElement('div');
   node.className = 'su-marks';
@@ -108,7 +106,7 @@ test('measuring both sides in batches places every label, flag row and tight arr
 });
 
 test('placing the mark labels uses a bounded number of write-to-measurement phases, however many labels it holds', () => {
-  // JSDOM has no layout: count geometry reads after attribute writes, the boundaries where a browser may have to flush layout.
+  // jsdom has no layout engine; geometry reads after mutations stand in for potential browser layout flushes.
   const phases = node => {
     const observer = new dom.window.MutationObserver(() => {});
     observer.observe(node, { attributes: true, subtree: true });
@@ -121,7 +119,7 @@ test('placing the mark labels uses a bounded number of write-to-measurement phas
   };
   const few = phases(layer(random(3), 2)), many = phases(layer(random(4), 60));
   assert.ok(many.labels >= 30, `the dense layer holds many labels (${many.labels})`);
-  // Flag rows, waste heights and obstacles each read after the previous step's writes; then one measurement phase for every label's right side and one for every left side.
+  // Allow one measurement phase each for flag rows, waste heights, obstacles, and labels on each side.
   assert.ok(many.count <= 5, `five write-to-measurement phases at most (${many.count})`);
   assert.ok(many.count <= few.count + 2, `no more than a two-label layer needs, give or take its flags and arrows (${few.count} and ${many.count})`);
 });

@@ -1,4 +1,3 @@
-"""A verified deletion also drops the deleted sessions' organisation, Done marker and turn start, but keeps their delivery receipts."""
 
 from contextlib import closing
 from pathlib import Path
@@ -50,7 +49,6 @@ class DeletedSessionMetadata(unittest.TestCase):
 			self.ledger.begin_run(sid, f"{sid}-next", NOW - 10)
 		self.delete()
 		self.assertEqual(self.keys(), {"sessions": ["other"], "completions": ["other"], "runs": ["other"]})
-		# The durable receipt is kept: a replayed end of the deleted session's turn cannot bring its Done back.
 		self.assertFalse(self.ledger.record("target", "target-turn"))
 		self.assertEqual(self.keys()["completions"], ["other"])
 
@@ -82,7 +80,6 @@ class DeletedSessionMetadata(unittest.TestCase):
 		class SessionIdText(str):
 			pass
 
-		# As the inline checks is_session_id replaced: any str matching the pattern, unlike the two validators that require exactly str.
 		self.store.mutate(SessionIdText("target"), backend.SessionAction(action="pin"))
 		self.assertEqual(self.keys()["sessions"], ["target"])
 		self.store.forget([SessionIdText("target")])

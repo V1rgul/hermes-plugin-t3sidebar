@@ -11,7 +11,7 @@ Object.assign(globalThis, { window: dom.window, document: dom.window.document, H
 const { createRoot } = await import('react-dom/client');
 let root;
 const H = 3600, D = 86400;
-// Yield for queued query notifications; JSDOM has no animation that needs a fixed wall-clock sleep.
+// Yield to TanStack Query's queued notifications; no animation needs a fixed sleep.
 const tick = async () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
@@ -31,7 +31,7 @@ afterEach(async () => {
   mock.reset();
 });
 
-// Pure projection math ------------------------------------------------------------------------------------------------ Pro 100 accounts weigh 100 plan units, so in these projection tests one percent of an account is exactly one unit of the pool.
+// The default `prolite` fixture is Pro 100: one percentage point equals one pool unit.
 const account = (id, priority, remaining, resetsAt, period = 604800, fetched = 1000, plan = 'prolite') => ({ id, label: id, priority, plan, fetched_at: fetched,
   windows: [{ key: 'weekly', label: 'Weekly', window_seconds: period, remaining_percent: remaining, resets_at: resetsAt }] });
 const codex = { provider: 'openai-codex' };
@@ -70,7 +70,6 @@ test('a reset that passed after the last reading counts the account full and sch
 test('without drain data the projection is flat apart from resets, and unknown readings stay out of the pool', () => {
   const now = 1000;
   const accounts = [account('a', 1, 40, now + 2 * H, 5 * H), { id: 'u', priority: 2, fetched_at: null, windows: [{ key: 'weekly', remaining_percent: null, resets_at: null }] }];
-  // A single reading: no interval to measure a drain over (two readings, even a minute apart, would give one).
   const result = usage.projectPool(accounts, [], 'weekly', now, 4 * H, codex);
   assert.equal(result.rate, null); assert.equal(result.unknown, true);
   assert.deepEqual(round(result.points), [[now, 40], [now + 2 * H, 40], [now + 2 * H, 100], [now + 4 * H, 100]]);
@@ -78,13 +77,12 @@ test('without drain data the projection is flat apart from resets, and unknown r
 });
 
 test('compacted history gives the same drain rates, pooled line, past resets, projection and verdict as every sample', () => {
-  // The synthetic drain follows office hours; pin the browser smoke's weekday afternoon so idle nights and weekends give long unchanged stretches.
   const realNow = Date.now, fixed = Date.parse('2026-10-28T15:00:00+01:00');
   Date.now = () => fixed;
   try {
     const now = fixed / 1000, round = (value, digits = 0) => value === null ? null : Math.round(value * 10 ** digits) / 10 ** digits;
     for (const scenario of ['mixed', 'light', 'steady']) {
-      // Reference: every sample at the wire precision (whole seconds, one decimal), so only the dropped samples differ.
+      // Use wire precision for the reference so rounding cannot masquerade as a compaction error.
       const raw = mock.syntheticUsageLimits(840, scenario, { compact: false });
       const precise = series => series.map(item => ({ ...item, t: item.t.map(t => round(t)), remaining_percent: item.remaining_percent.map(value => round(value, 1)), resets_at: item.resets_at.map(value => round(value)) }));
       const reference = usage.validUsageLimits({ ...raw, providers: raw.providers.map(item => ({ ...item, history: precise(item.history) })) });
@@ -117,7 +115,6 @@ test('limit history rows come from the compacted series, in time order', () => {
   assert.deepEqual(usage.limitHistoryRows(series), [
     { t: 10, account: 'a', window: 'weekly', remaining_percent: 60, resets_at: 90 }, { t: 10, account: 'b', window: 'weekly', remaining_percent: 50, resets_at: 100 },
     { t: 20, account: 'a', window: 'weekly', remaining_percent: null, resets_at: 90 }, { t: 30, account: 'b', window: 'weekly', remaining_percent: 49.5, resets_at: null }]);
-  // Per-sample objects are not a history shape: they are dropped.
   assert.deepEqual(usage.limitHistoryRows([{ t: 20, account: 'a', window: 'weekly', remaining_percent: 1, resets_at: null }]), []);
   assert.deepEqual([usage.limitHistoryRows(null), usage.validUsageLimits({ providers: [{ provider: 'x', history: series }] }).providers[0].history.length], [[], 4]);
 });
@@ -134,10 +131,9 @@ test('drain rate pools consumption over the lookback and ignores reset jumps', (
     { t: now - H, account: 'b', window: 'weekly', remaining_percent: 49, resets_at: now + 4 * D },
     { t: now - H, account: 'b', window: 'five_hour', remaining_percent: 0, resets_at: null }
   ], 'weekly', 'openai-codex');
-  // a: 80→70 (10) and 100→90 (10); the rise is a reset. b: 50→49 straddles a new reset time, so it counts as none. The 99→80 pair straddles the 6h lookback start, so its last 3 of 5 hours count (11.4) and the coverage starts at the lookback.
+  // A new reset time invalidates even a falling pair; a pair straddling the lookback contributes only its in-range fraction.
   const six = usage.drainStats(samples, now, 6 * H);
   assert.deepEqual([Math.round(six.rate * 1000) / 1000, six.coveredS, Math.round(six.consumed * 1000) / 1000, six.partial], [Math.round(31.4 / 6 * 1000) / 1000, 6 * H, 31.4, false]);
-  // Twelve hours reach back to the 99% reading: 99→80 adds 19 points over the 8 hours the readings cover.
   const wide = usage.drainStats(samples, now, 12 * H);
   assert.deepEqual([wide.rate, wide.coveredS, wide.consumed, wide.partial], [39 / 8, 8 * H, 39, true], 'less history than the lookback uses what exists and says so');
   assert.equal(usage.drainStats(samples, now, 8 * H).partial, false);
@@ -149,7 +145,6 @@ test('drain rate pools consumption over the lookback and ignores reset jumps', (
 
 test('drain rate ignores readings at 0% remaining (Hermes reports Anthropic 1% used as 100%)', () => {
   const now = 100 * H, reading = (t, value) => ({ t, account: 'claude-code', value, resets_at: null });
-  // A fresh window as stored: 0% used, then 1% misread as 100%, then 2%.
   const stats = usage.drainStats([reading(now - 2 * H, 100), reading(now - H, 0), reading(now, 98)], now, 2 * H);
   assert.deepEqual([stats.rate, stats.coveredS, stats.consumed], [1, 2 * H, 2], 'only the real 100 → 98 delta counts, over the full covered time');
   assert.equal(usage.drainRate([{ t: now - H, account: 'a', value: 0, resets_at: null }, { t: now, account: 'a', value: 0, resets_at: null }], now), null, 'an account seen only at zero has no rate');
@@ -172,12 +167,12 @@ test('pace tick and windows follow the contract keys', () => {
 test('lookback stops are discrete, labeled and drive how much history the limits query asks for', () => {
   assert.deepEqual(usage.LOOKBACK_STOPS.map(usage.lookbackLabel), ['1h', '2h', '5h', '12h', '1d', '2d', '3d', '7d', '15d', '30d']);
   assert.equal(usage.USAGE_DEFAULTS.lookback, 12);
-  // The slider runs longest-first; positions map to stored hours, so saved preferences keep their meaning.
+  // Persist hours, not slider positions, so reversing the slider preserves saved lookbacks.
   assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(position => usage.lookbackLabel(usage.lookbackAtPosition(position))), ['30d', '15d', '7d', '3d', '2d', '1d', '12h', '5h', '2h', '1h']);
   assert.deepEqual(usage.LOOKBACK_STOPS.map(usage.lookbackPosition), [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
   assert.deepEqual([usage.lookbackPosition(999), usage.lookbackAtPosition(-3), usage.lookbackAtPosition(42), usage.lookbackAtPosition('x')], [6, 720, 1, 720], 'unknown hours show the 12h default; out-of-range positions clamp');
   assert.deepEqual([1, 12, 168, 360, 720].map(hours => usage.limitsHistoryHours(hours)), [168, 168, 168, 360, 720]);
-  // The longest past of either window group counts too, so switching the window never waits for more history: 30 days of weekly past need 720 hours, a week of session past no more than the week minimum.
+  // Fetch enough for both window groups so switching windows does not need another history read.
   const range = (weekly, session) => ({ weekly: { past: weekly, future: 168 }, session: { past: session, future: 24 } });
   assert.deepEqual([usage.limitsHistoryHours(12, range(720, 5)), usage.limitsHistoryHours(12, range(24, 168)), usage.limitsHistoryHours(360, range(168, 24)), usage.limitsHistoryHours(12, null)], [720, 168, 360, 168]);
   assert.equal(usage.limitsHistoryHours(2000), 840, 'the backend caps history at 840 hours');
@@ -186,7 +181,6 @@ test('lookback stops are discrete, labeled and drive how much history the limits
 
 test('the projection rate follows the lookback and reports partial coverage', () => {
   const now = 1_000_000;
-  // a drains 1 point per hour for the last 3 hours, but 4 per hour before that.
   const history = [-10, -3, -2, -1, 0].map(hour => ({ t: now + hour * H, account: 'a', window: 'weekly', remaining_percent: hour === -10 ? 98 : 70 - (hour + 3), resets_at: now + 3 * D }));
   const accounts = [account('a', 1, 67, now + 3 * D, 604800, now)];
   const short = usage.projectPool(accounts, history, 'weekly', now, D, { lookbackS: 2 * H, ...codex });
@@ -210,14 +204,13 @@ test('the first zero crossing is interpolated and ignores a later refill', () =>
   assert.equal(usage.firstEmpty([]), null);
 });
 
-// Plan units -----------------------------------------------------------------------------------------------------------
 test('plan units follow the capacity table: Codex is linear in price in every window, Anthropic differs per window', () => {
   const codexRows = [['plus', 20], ['team', 20], ['business', 20], ['self_serve_business_usage_based', 20], ['self_serve_business_prolite', 100], ['prolite', 100], ['pro', 200], ['promax', 500]];
   for (const [plan, units] of codexRows) for (const key of ['weekly', 'five_hour', 'weekly:gpt-5', 'w7200']) {
     assert.equal(usage.planWeight('openai-codex', plan, key), units, `Codex ${plan} in ${key}`);
     assert.equal(usage.planUnknown('openai-codex', plan), false, `Codex ${plan} is known`);
   }
-  // Older samples hold Hermes's title-cased plan; case and separators fold back to the enum.
+  // Older Hermes samples store title-cased plan names.
   assert.deepEqual(['Team', 'Prolite', 'Self Serve Business Usage Based', ' PROMAX ', 'Self Serve Business Prolite'].map(plan => usage.planWeight('openai-codex', plan)), [20, 100, 20, 500, 100]);
   const anthropicRows = [['pro', 20, 20], ['max_5x', 100, 100], ['max_20x', 200, 400], ['team_standard', 20, 20], ['team_premium', 100, 100]];
   for (const [plan, weekly, fiveHour] of anthropicRows) {
@@ -225,11 +218,10 @@ test('plan units follow the capacity table: Codex is linear in price in every wi
   }
   assert.deepEqual([usage.planWeight('anthropic', 'max_20x', 'weekly'), usage.planWeight('anthropic', 'max_20x', 'five_hour')], [200, 400], 'Max 20x is 2x Max 5x weekly but 4x in five hours');
   assert.deepEqual([usage.planWeight('anthropic', 'max_20x', 'weekly:opus'), usage.planWeight('anthropic', 'max_20x', 'five_hour:opus'), usage.planWeight('anthropic', 'max_20x', 'w7200'), usage.planWeight('anthropic', 'max_20x', undefined)], [200, 400, 200, 200], 'unknown windows use the weekly weight');
-  // Anthropic strings vary by source; the seat tiers match tolerantly.
+  // Anthropic reports different seat names depending on the source.
   const tolerant = { 'Claude Pro': 20, 'default_claude_max_5x': 100, 'Max 5x': 100, 'default_claude_max_20x': 200, 'MAX 20X': 200, 'Team Standard': 20, 'standard seat': 20, 'Team Premium': 100, premium: 100, 'Enterprise Premium Seat': 100 };
   for (const [plan, units] of Object.entries(tolerant)) assert.equal(usage.planWeight('anthropic', plan), units, `Anthropic "${plan}"`);
   assert.deepEqual([usage.planLabel('anthropic', 'default_claude_max_20x'), usage.planLabel('anthropic', 'team_standard'), usage.planLabel('anthropic', 'premium')], ['Max 20x', 'Standard seat', 'Premium seat']);
-  // Unknown capacity adds nothing to the pool and is flagged; "premium" alone never matches a Codex row, and a bare "max" stays unknown.
   for (const [provider, plan] of [['openai-codex', 'premium'], ['openai-codex', 'enterprise'], ['openai-codex', null], ['anthropic', 'max'], ['anthropic', 'team'], ['nous', 'pro']]) {
     assert.deepEqual([usage.planWeight(provider, plan), usage.planUnknown(provider, plan)], [0, true], `${provider} ${plan} is unknown`);
   }
@@ -241,10 +233,8 @@ test('xAI plans follow the published multiples of Plus with Ultra at 200, and ol
   for (const [plan, units] of Object.entries(rows)) {
     assert.deepEqual([usage.planWeight('xai-oauth', plan, 'weekly'), usage.planUnknown('xai-oauth', plan), usage.planLabel('xai-oauth', plan)], [units, false, plan], `xAI ${plan}`);
   }
-  // The plus sign keeps X Premium+ apart from X Premium; unknown names are flagged and left out, and the table belongs to xAI alone.
   for (const plan of ['mystery', null]) assert.deepEqual([usage.planWeight('xai-oauth', plan), usage.planUnknown('xai-oauth', plan)], [0, true], `xAI ${plan} is unknown`);
   assert.deepEqual([usage.planUnknown('openai-codex', 'super'), usage.planUnknown('openai-codex', 'X Premium'), usage.planUnknown('nous', 'Ultra')], [true, true, true], 'xAI rows never apply to another provider');
-  // Accounts without a paid pool add no capacity: the pool of a Free and an X Basic account has no verdict, rather than a division by zero.
   const now = 1_000_000, free = usage.limitsVerdict(verdictProvider(now, { provider: 'xai-oauth', label: 'xAI Grok', plans: ['Free', 'X Basic'] }), usage.USAGE_DEFAULTS, now);
   assert.deepEqual([free.status, free.capacity, free.remaining_pct], ['unknown', null, null]);
   const mixed = usage.limitsVerdict(verdictProvider(now, { provider: 'xai-oauth', label: 'xAI Grok', plans: ['X Basic', 'X Premium'] }), usage.USAGE_DEFAULTS, now);
@@ -271,7 +261,6 @@ test('the pool weighs accounts by plan units: a raw point on Pro 100 moves it fi
   const accounts = [{ id: 'biz', plan: 'team', priority: 0, windows: [] }, { id: 'pro', plan: 'prolite', priority: 1, windows: [] }];
   const at = (t, biz, pro) => [{ t, account: 'biz', window: 'weekly', remaining_percent: biz, resets_at: now + D }, { t, account: 'pro', window: 'weekly', remaining_percent: pro, resets_at: now + 2 * D }];
   const pooled = history => usage.pooledHistory(usage.limitSamples(accounts, history, 'weekly', 'openai-codex')).map(point => Math.round(point.value * 1000) / 1000);
-  // 60% of 20 units plus 60% of 100 units.
   assert.deepEqual(pooled(at(now - H, 60, 60)), [72]);
   const businessDrop = pooled([...at(now - H, 60, 60), ...at(now, 50, 60)]), proDrop = pooled([...at(now - H, 60, 60), ...at(now, 60, 50)]);
   assert.deepEqual([businessDrop.at(-1), proDrop.at(-1)], [70, 62], 'ten raw points cost 2 units on Business and 10 on Pro 100');
@@ -282,13 +271,10 @@ test('the pool weighs accounts by plan units: a raw point on Pro 100 moves it fi
   const projection = usage.projectPool(withWindows, [], 'weekly', now, 3 * D, { rate: 0, provider: 'openai-codex' });
   assert.deepEqual([projection.capacity, projection.current], [120, 60]);
   assert.deepEqual(projection.members.map(item => [item.id, item.plan_label, item.weight, item.unknown]), [['biz', 'Business', 20, false], ['pro', 'Pro 100', 100, false]]);
-  // Each reset restores the account's own weight: Business gains 10 units, Pro 100 gains 50; what was left expires as `lost`.
   assert.deepEqual(projection.resets.map(item => [item.account, item.t - now, item.gain, item.lost, item.before]), [['biz', D, 10, 10, 60], ['pro', 2 * D, 50, 50, 70]]);
   assert.deepEqual(usage.projectPool(withWindows, [], 'five_hour', now, D, { rate: 0, provider: 'openai-codex' }).capacity, 0, 'no readings in that window, no capacity');
 });
 
-// A two-account pool for verdict cases: the priority-0 Business seat is empty and resets in 4 days, while the Pro 100 account (one percent = one unit) has `left` percent, resets in 1 day and has dropped `perHour` points every hour for the last 12 hours.
-// What the backend would serve for a hand-built provider: its per-sample rows as series on the wire.
 const served = provider => ({ ...provider, history: mock.limitSeries(provider.history) });
 function verdictProvider(now, { provider = 'openai-codex', label = 'OpenAI Codex', plans = ['team', 'prolite'], left = 60, perHour = 0.5, stale = false, auth = 'ok', firstReset = 4 * D } = {}) {
   const history = [];
@@ -304,14 +290,12 @@ function verdictProvider(now, { provider = 'openai-codex', label = 'OpenAI Codex
 test('the verdict says waste when resets discard at least 5% of capacity and the pool never runs dry', () => {
   const now = 1_000_000, prefs = usage.USAGE_DEFAULTS;
   const verdict = usage.limitsVerdict(verdictProvider(now), prefs, now);
-  // 0.5 units an hour for a day leaves 48 of Pro 100's 60 units to expire at its reset; afterwards 120 units outlast the week.
   assert.deepEqual([verdict.status, verdict.window, verdict.remaining, verdict.capacity, verdict.remaining_pct, verdict.empty_at, verdict.last_loss_at - now], ['waste', 'weekly', 60, 120, 50, null, D]);
   assert.equal(Math.round(verdict.lost * 1000) / 1000, 48); assert.equal(Math.round(verdict.lost_pct * 10) / 10, 40);
   assert.match(usage.verdictText(verdict, now), /^48 units will expire unused by [A-Z][a-z]{2}$/, 'the fact only, no advice');
   assert.deepEqual([verdict.severity, verdict.missing], ['medium', 0], '48 of 120 units lost is 40% of the capacity: orange from 30%');
   const marks = usage.wasteMarks(usage.projectPool(verdictProvider(now).accounts, verdictProvider(now).history, 'weekly', now, 7 * D, { lookbackS: 12 * H, provider: 'openai-codex' }));
   assert.deepEqual(marks.map(mark => [mark.t - now, Math.round(mark.before), Math.round(mark.lost), mark.accounts.map(item => `${item.label} ${item.plan_label}`).join()]), [[D, 48, 48, 'codex-pro Pro 100']]);
-  // A loss under 5% of capacity is noise: 13% of Pro 100 at 0.5 units an hour leaves 1 unit at the reset.
   const ok = usage.limitsVerdict(verdictProvider(now, { left: 13 }), prefs, now);
   assert.deepEqual([ok.status, Math.round(ok.lost), ok.severity], ['ok', 1, null]);
   assert.match(usage.verdictText(ok, now), /^On track for the next 7 days/);
@@ -319,37 +303,29 @@ test('the verdict says waste when resets discard at least 5% of capacity and the
 
 test('the verdict says waste when a reset discards units before the pool runs dry, keeping the run-out facts', () => {
   const now = 1_000_000;
-  // Two units an hour: 12 units still expire at Pro 100's reset after a day, then its fresh 100 run out 50 hours later, 22 hours before the Business seat resets. Only spending now saves those 12, so the glyph says waste.
   const verdict = usage.limitsVerdict(verdictProvider(now, { perHour: 2 }), usage.USAGE_DEFAULTS, now);
   assert.deepEqual([verdict.status, Math.round(verdict.empty_at - now), verdict.next_reset_at - now, verdict.last_loss_at - now], ['waste', 74 * H, 4 * D, D]);
   assert.match(usage.verdictText(verdict, now), /^12 units will expire unused by [A-Z][a-z]{2}, then runs out [A-Z][a-z]{2} \d{1,2}:\d{2} (AM|PM), 22h 0m before the next reset · missing ~168 units$/, 'both facts in the order they happen, no advice');
-  // Severity follows the 12 units lost (10% of capacity), not the 84 hours blocked later.
   assert.deepEqual([Math.round(verdict.lost), verdict.severity, Math.round(verdict.missing * 1000) / 1000, verdict.blocked_s], [12, 'low', 168, 84 * H]);
-  // A loss under 5% of capacity is not a meaningful event: 2.4 units an hour leaves 2.4 units to expire at Pro 100's reset, so the later run-out decides.
   const small = usage.limitsVerdict(verdictProvider(now, { perHour: 2.4 }), usage.USAGE_DEFAULTS, now);
   assert.deepEqual([small.status, small.severity], ['short', 'high']);
 });
 
 test('the verdict skips a reset that discards nothing and judges the next meaningful event', () => {
   const now = 1_000_000;
-  // The empty Business seat resets first, in six hours, and loses nothing; the next event is Pro 100 discarding 32 units at its reset in a day, before the pool runs dry.
   const waste = usage.limitsVerdict(verdictProvider(now, { perHour: 2, firstReset: 6 * H }), usage.USAGE_DEFAULTS, now);
   assert.deepEqual([waste.status, Math.round(waste.lost), waste.severity, waste.last_loss_at - now, Math.round(waste.empty_at - now)], ['waste', 32, 'caution', D, 74 * H]);
-  // From 20 units, the same empty reset is followed by the pool running dry after 20 hours, before Pro 100 resets with nothing left to lose.
   const short = usage.limitsVerdict(verdictProvider(now, { left: 20, perHour: 2, firstReset: 6 * H }), usage.USAGE_DEFAULTS, now);
   assert.deepEqual([short.status, short.lost, Math.round(short.empty_at - now)], ['short', 0, 20 * H]);
 });
 
 test('the verdict says short when the projection hits zero before a reset, using the saved lookback', () => {
   const now = 1_000_000;
-  // Two units an hour from 20: Pro 100 runs dry after 10 hours, 14 hours before its reset, so nothing expires first.
   const verdict = usage.limitsVerdict(verdictProvider(now, { left: 20, perHour: 2 }), usage.USAGE_DEFAULTS, now);
   assert.deepEqual([verdict.status, Math.round(verdict.empty_at - now), verdict.next_reset_at - now], ['short', 10 * H, D]);
   assert.match(usage.verdictText(verdict, now), /^Runs out [A-Z][a-z]{2} \d{1,2}:\d{2} (AM|PM), 14h 0m before the next reset · missing ~196 units$/, 'the facts only, no advice');
-  // Missing units are the drain over every empty stretch in the week at 2 units an hour: 14 hours until Pro 100 resets, 22 hours from when its fresh 100 run out until the Business seat refills, then 62 hours from when its 20 units run out to the end of the week.
-  // 98 hours blocked is over a day: red.
+  // The 98 blocked hours include all three empty stretches (14h, 22h, 62h), not just the first.
   assert.deepEqual([Math.round(verdict.missing * 1000) / 1000, verdict.blocked_s, verdict.severity, Math.round(verdict.lost)], [196, 98 * H, 'high', 0]);
-  // The verdict reads the user's lookback: one hour of the same steady drain gives the same rate, so the same empty time.
   assert.equal(Math.round(usage.limitsVerdict(verdictProvider(now, { perHour: 2 }), { ...usage.USAGE_DEFAULTS, lookback: 1 }, now).empty_at - now), 74 * H);
   const steep = verdictProvider(now, { perHour: 2 });
   steep.history = steep.history.map(item => item.account === 'second' && item.t === now - H ? { ...item, remaining_percent: 70 } : item);
@@ -369,23 +345,19 @@ test('the verdict is unknown without drain data, with stale readings or for a lo
 });
 
 test('verdict severity follows the severity bands: hours blocked for a run-out, units lost against capacity for waste', () => {
-  // Blocked: from 24h red, 6h orange, 2h yellow, 15 min muted; below that no glyph.
   assert.deepEqual([24 * H, 24 * H - 1, 6 * H, 6 * H - 1, 2 * H, 2 * H - 1, 900, 899, 0, NaN].map(usage.blockedSeverity), ['high', 'medium', 'medium', 'caution', 'caution', 'low', 'low', null, null, null]);
-  // Lost: from 50% of capacity red, 30% orange, 15% yellow, 5% muted; below that no glyph.
   assert.deepEqual([[60, 120], [59.99, 120], [36, 120], [35.99, 120], [18, 120], [17.99, 120], [6, 120], [5.99, 120], [0, 120]].map(([lost, capacity]) => usage.lostSeverity(lost, capacity)), ['high', 'medium', 'medium', 'caution', 'caution', 'low', 'low', null, null]);
   assert.deepEqual([usage.lostSeverity(10, 0), usage.lostSeverity(NaN, 120)], [null, null]);
-  // Pro 100 at half a unit an hour loses its remaining units minus 12 at its reset: 72 units leave exactly 60 of the pool's 120 (50%), 48 leave 36 (30%), 30 leave 18 (15%), 18 leave 6 (5%), 17 leave 5.
   const now = 1_000_000, at = left => usage.limitsVerdict(verdictProvider(now, { left }), usage.USAGE_DEFAULTS, now);
   assert.deepEqual([72, 48, 30, 18, 17].map(left => { const verdict = at(left); return [verdict.status, Math.round(verdict.lost * 1000) / 1000, verdict.severity]; }),
     [['waste', 60, 'high'], ['waste', 36, 'medium'], ['waste', 18, 'caution'], ['waste', 6, 'low'], ['ok', 5, null]]);
-  // A run-out shorter than 15 minutes is not an event either: half a unit an hour from 11.95 units empties Pro 100 6 minutes before its reset, and its fresh 100 units then outlast the week.
+  // A starting balance of 11.95 units isolates a six-minute run-out with no later shortfall.
   const brief = usage.limitsVerdict(verdictProvider(now, { left: 11.95, perHour: 0.5 }), usage.USAGE_DEFAULTS, now);
   assert.deepEqual([brief.status, brief.severity, brief.empty_at], ['ok', null, null]);
 });
 
 test('accounts resetting together stack their markers in pool priority order on one vertical line', () => {
   const now = 1000;
-  // Business (20 units, priority 0) is empty and Pro 100 (priority 1) holds 30 units; both reset in a day, and a second Pro 100 resets ten minutes later.
   const accounts = [account('biz', 0, 0, now + D, 7 * D, now, 'team'), account('pro', 1, 30, now + D, 7 * D, now), account('late', 2, 50, now + D + 600, 7 * D, now)];
   const projection = usage.projectPool(accounts, [], 'weekly', now, 3 * D, { rate: 0, ...codex });
   const markers = usage.resetMarkers(projection, now, now + 3 * D);
@@ -414,7 +386,6 @@ test('past step-ups stack below the pooled level after the step', () => {
 
 test('a redeemed reset is judged by the weekly allowance it throws away', () => {
   const win = (key, remaining, extra = {}) => ({ key, label: key === 'weekly' ? 'Weekly' : key, remaining_percent: remaining, window_seconds: key === 'weekly' ? 604800 : 18000, ...extra });
-  // Business seat: the full 5-hour window does not count, only the empty weekly one.
   const team = usage.redeemLoss('openai-codex', { plan: 'team' }, [win('five_hour', 100), win('weekly', 0)]);
   assert.deepEqual([team.win.key, team.percent, team.units], ['weekly', 0, 0]);
   const pro = usage.redeemLoss('openai-codex', { plan: 'prolite' }, [win('weekly', 59.4), win('weekly:gpt', 10, { scope: 'model' })]);
@@ -470,7 +441,6 @@ test('axis labels show the month only when it changes and the date only at the f
 
 test('local midnights follow the zone across a DST change', () => {
   const at = text => Date.parse(text) / 1000;
-  // Paris leaves summer time on 25 October 2026: that day lasts 25 hours.
   const midnights = usage.localMidnights(at('2026-10-24T12:00:00Z'), at('2026-10-27T12:00:00Z'), 'Europe/Paris');
   assert.deepEqual(midnights.map(t => new Date(t * 1000).toISOString()), ['2026-10-24T22:00:00.000Z', '2026-10-25T23:00:00.000Z', '2026-10-26T23:00:00.000Z']);
   assert.equal(usage.startOfLocalDay(at('2026-10-25T20:00:00Z'), 'Europe/Paris'), at('2026-10-24T22:00:00Z'));
@@ -481,7 +451,6 @@ test('local midnights follow the zone across a DST change', () => {
   assert.equal(usage.timeAxisTicks(at('2026-10-26T00:00:00Z'), at('2026-11-04T00:00:00Z'), 'UTC').times.length, 10);
 });
 
-// Series transforms ---------------------------------------------------------------------------------------------------
 const history = { buckets: [0, 1, 2], resolution: 'day', tz: 'UTC', pricing_missing: [],
   by_provider: [{ key: 'openai-codex', label: 'openai-codex', tokens: [5, 1, 0], cost_usd: [1, 0, 0], user_messages: [1, 0, 0] }, { key: 'anthropic', label: 'anthropic', tokens: [1, 2, 3], cost_usd: [0, 0, 0], user_messages: [0, 0, 2] }],
   by_model: [{ key: 'openai-codex/a', label: 'a', tokens: [5, 0, 0] }, { key: 'openai-codex/b', label: 'b', tokens: [0, 1, 0] }, { key: 'anthropic/c', label: 'c', tokens: [1, 2, 3] }] };
@@ -512,7 +481,6 @@ test('usage charts plot the amount in each bucket, the bucket size being the uni
 });
 
 test('parallel agents read as a mean: per bucket on the chart, over the time elapsed in the headline and legend', () => {
-  // Three hourly buckets, the last one half elapsed: its mean so far covers the whole hour, so the period mean divides by 2.5 hours, not 3.
   const agents = { buckets: [0, H, 2 * H], window_end: 3 * H, generated_at: 2.5 * H, resolution: '60m', bucket_minutes: 60, tz: 'UTC', days: 1, pricing_missing: [],
     by_provider: [{ key: 'anthropic', label: 'anthropic', tokens: [1, 1, 1], agents: [2, 1, 0.5] }, { key: 'openai-codex', label: 'openai-codex', tokens: [9, 9, 9], agents: [0.5, 0, 0] }], by_model: [] };
   const chart = usage.buildUsageCharts(agents, 'provider', 'stacked').charts.find(item => item.metric.key === 'agents');
@@ -525,7 +493,7 @@ test('parallel agents read as a mean: per bucket on the chart, over the time ela
 });
 
 test('sub-day buckets over several days keep their own length and are labelled by day', () => {
-  // Paris, 24-26 October 2026 in 6-hour steps: the 00:00 bucket of the 25th lasts 7 hours (the clocks go back at 03:00).
+  // The fall-back transition makes a six-hour wall-clock bucket span seven elapsed hours.
   const at = text => Date.parse(text) / 1000;
   const buckets = ['2026-10-24T00:00:00+02:00', '2026-10-24T06:00:00+02:00', '2026-10-24T12:00:00+02:00', '2026-10-24T18:00:00+02:00', '2026-10-25T00:00:00+02:00', '2026-10-25T06:00:00+01:00', '2026-10-25T12:00:00+01:00', '2026-10-25T18:00:00+01:00', '2026-10-26T00:00:00+01:00'].map(at);
   const steps = { ...history, resolution: '360m', bucket_minutes: 360, tz: 'Europe/Paris', buckets, window_end: at('2026-10-26T06:00:00+01:00'),
@@ -539,7 +507,6 @@ test('sub-day buckets over several days keep their own length and are labelled b
 });
 
 test('curve slopes pass through every value without overshooting, and stacked boundaries add their bands\' slopes', () => {
-  // Ends, peaks, troughs and the edges of flat runs are flat; on a slope the centred slope is capped at three times either side.
   assert.deepEqual(usage.curveSlopes([0, 2, 4, 1, 1, 0, 0, 3, 9]), [0, 2, 0, 0, 0, 0, 0, 4.5, 0]);
   assert.deepEqual(usage.curveSlopes([0, 1, 10, 10]), [0, 3, 0, 0], 'a steep centred slope is capped at three times the gentler side, and a plateau edge is flat');
   assert.deepEqual(usage.curveSlopes([0, 1, 10, 20]), [0, 3, 9.5, 0]);
@@ -547,7 +514,6 @@ test('curve slopes pass through every value without overshooting, and stacked bo
   const own = series.map(item => usage.curveSlopes(item.values));
   assert.deepEqual(stacked.layers.map(layer => [layer.lowerSlope, layer.upperSlope]), [[[0, 0, 0], own[0]], [own[0], own[0].map((slope, index) => slope + own[1][index])]]);
   assert.deepEqual(independent.layers.map(layer => [layer.lowerSlope, layer.upperSlope]), [[[0, 0, 0], own[0]], [[0, 0, 0], own[1]]]);
-  // A Hermite segment with these slopes stays inside its two end values, so a band of non-negative values never turns negative.
   const values = [0, 3, 9, 4, 4, 0, 1, 7, 7, 2], slopes = usage.curveSlopes(values);
   for (let index = 0; index < values.length - 1; index++) for (let step = 0; step <= 20; step++) {
     const t = step / 20, a = values[index], b = values[index + 1];
@@ -582,17 +548,15 @@ test('preferences validate every field and fall back to safe defaults', () => {
   assert.deepEqual(usage.validUsagePreferences({ days: 30, split: 'model', mode: 'independent', lookback: 72, window: 'five_hour', range, accounts: { 'openai-codex': true, anthropic: false } }),
     { days: 30, split: 'model', mode: 'independent', lookback: 72, window: 'five_hour', range, accounts: { 'openai-codex': true, anthropic: false } });
   assert.deepEqual(usage.validUsagePreferences({ days: '7', split: 1, mode: 'stack', lookback: 6, window: '', range: 'wide', accounts: 'open' }), usage.USAGE_DEFAULTS);
-  // Saved before the overview: the Usage|Limits tab and the provider picked by the retired Limits tabs are dropped.
+  // Legacy stored preferences may include `tab`, `provider`, and `horizon`.
   const legacy = usage.validUsagePreferences({ tab: 'limits', provider: 'anthropic' });
   assert.deepEqual([Object.hasOwn(legacy, 'tab'), Object.hasOwn(legacy, 'provider')], [false, false]);
-  // The retired 7d | 30d horizon is dropped; each of the four ranges keeps only a stop of its own window group, else its default (weekly 7d past, 7d ahead; session 5h past, 1d ahead).
   assert.equal(Object.hasOwn(usage.validUsagePreferences({ horizon: 30 }), 'horizon'), false);
   assert.deepEqual(usage.LIMITS_RANGE_STOPS, { weekly: [24, 168, 720], session: [5, 24, 168] });
   assert.deepEqual(usage.validUsagePreferences({ range: { weekly: { past: 5, future: 720 }, session: { past: '24', future: 168 } } }).range, { weekly: { past: 168, future: 720 }, session: { past: 5, future: 168 } });
   assert.deepEqual(usage.validUsagePreferences({ range: { weekly: null, session: [] } }).range, { weekly: { past: 168, future: 168 }, session: { past: 5, future: 24 } });
   assert.deepEqual(['five_hour', 'five_hour:opus', 'weekly', 'weekly:opus', 'w7200', undefined].map(usage.rangeGroup), ['session', 'session', 'weekly', 'weekly', 'weekly', 'weekly']);
   for (const bad of ['12', 0, 13, 1000, null, Infinity]) assert.equal(usage.validUsagePreferences({ lookback: bad }).lookback, 12, `lookback ${bad} falls back to 12h`);
-  // Account folds keep only booleans under provider-shaped keys; anything else reads as folded.
   assert.deepEqual(usage.validUsagePreferences({ accounts: { a: true, b: 'yes', c: 1, '': true, ['x'.repeat(201)]: true, d: false } }).accounts, { a: true, d: false });
   assert.deepEqual([usage.validUsagePreferences({ accounts: [true] }).accounts, usage.validUsagePreferences({ accounts: null }).accounts], [{}, {}]);
   mock.control.storageReadError = true;
@@ -608,14 +572,11 @@ test('overview order puts providers with accounts first and logged-out ones last
   const windows = usage.sharedWindowCatalog([{ accounts: [{ windows: [{ key: 'weekly', label: 'Weekly' }] }], history: [] }, { accounts: [{ windows: [{ key: 'five_hour', label: '5-hour' }, { key: 'weekly', label: 'Weekly' }] }], history: [] }, { auth: 'logged_out', accounts: [{ windows: [{ key: 'w7200' }] }], history: [] }]);
   assert.deepEqual(windows.map(item => item.key), ['five_hour', 'weekly'], 'the shared selector offers every logged-in provider\'s windows');
   assert.deepEqual([usage.chartWindow(windows, 'five_hour')?.key, usage.chartWindow([{ key: 'weekly' }], 'five_hour')?.key, usage.chartWindow([{ key: 'w7200' }], 'five_hour')?.key, usage.chartWindow([], 'weekly')], ['five_hour', 'weekly', 'w7200', null]);
-  // Model-scoped windows are numbered in selector order across providers; account-wide ones keep their label.
   const scoped = usage.sharedWindowCatalog([{ accounts: [{ windows: [{ key: 'weekly:sonnet', label: 'Sonnet week' }, { key: 'weekly', label: 'Weekly' }] }], history: [] }, { accounts: [{ windows: [{ key: 'weekly:fable', label: 'Fable week' }, { key: 'five_hour', label: '5-hour' }] }], history: [] }]);
   assert.deepEqual(usage.windowOptions(scoped).map(item => `${item.id}=${item.label}`), ['five_hour=5-hour', 'weekly=Weekly', 'weekly:fable=Model limit #1', 'weekly:sonnet=Model limit #2']);
 });
 
-// Sidebar footer and registration -----------------------------------------------------------------------------------
 const ADVICE = /cut optional|background work|room for|optional work/i;
-// Page parts name their tooltip for the page's shared tooltip, or in a native title on hosts without it.
 const tipText = node => node.getAttribute('data-sf-tip') ?? node.getAttribute('title');
 const adviceFree = () => !ADVICE.test(document.body.textContent) && $$('[aria-label]').every(node => !ADVICE.test(node.getAttribute('aria-label'))) && $$('[title],[data-sf-tip]').every(node => !ADVICE.test(tipText(node)));
 test('Usage and Limits register as two routes and the sidebar footer has the Usage icon button then one Limits button', async () => {
@@ -627,7 +588,6 @@ test('Usage and Limits register as two routes and the sidebar footer has the Usa
   const footer = $('.sf > footer.sf-footer');
   assert.equal(footer !== null, true); assert.equal($('.sf').lastElementChild?.className, 'sf-footer', 'the footer is the last row of the pane');
   const buttons = [...footer.querySelectorAll('button')];
-  // Icon-only Usage: the name comes from aria-label and the tooltip, never from visible text.
   assert.deepEqual(buttons.map(node => node.className), ['sf-limits', 'sf-utility'], 'exactly two controls: the single Limits button on the left, then Usage on the right');
   assert.deepEqual([buttons[1].getAttribute('aria-label'), buttons[1].textContent, buttons[1].getAttribute('title'), buttons[1].querySelector('svg')?.getAttribute('data-icon')], ['Usage', '', 'Token usage', 'ChartNoAxesColumn']);
   assert.deepEqual($$('.sf-footer .sf-limit').map(node => node.dataset.provider), ['openai-codex', 'anthropic'], 'the default fixture has two logged-in providers');
@@ -637,7 +597,6 @@ test('Usage and Limits register as two routes and the sidebar footer has the Usa
   assert.equal(adviceFree(), true);
 });
 
-// Page rendering -----------------------------------------------------------------------------------------------------
 const seriesCount = metric => $$(`.su-chart[data-metric="${metric}"] svg g[data-series]`).length;
 const restPaths = () => mock.calls.filter(call => call[0] === 'rest').map(call => call[1]);
 
@@ -645,12 +604,10 @@ test('the Usage page draws four charts from /usage/history only and toggles spli
   plugin.register(mock.ctx); await render(page());
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   assert.deepEqual(restPaths(), [`/usage/history?days=7&tz=${encodeURIComponent(tz)}`]);
-  // Each route shows only its own content: no Usage|Limits switch and no limits chart here.
   assert.deepEqual([$('.su').dataset.view, button('Usage') === undefined, button('Limits') === undefined, $('.su-pooled') === null], ['usage', true, true, true]);
   assert.deepEqual($$('.su-chart').map(node => node.dataset.metric), ['tokens', 'cost_usd', 'user_messages', 'agents']);
   assert.equal($('.su-chart[data-metric="cost_usd"] .su-sub').textContent, 'API-equivalent');
   assert.deepEqual([seriesCount('tokens'), seriesCount('cost_usd'), seriesCount('user_messages'), seriesCount('agents')], [2, 2, 2, 2]);
-  // Largest first in the legend, largest band stacked last (on top): openai-codex leads tokens, anthropic (priced higher) leads cost.
   const order = (metric, selector) => $$(`.su-chart[data-metric="${metric}"] ${selector}`).map(node => node.dataset.series).join();
   assert.deepEqual([order('tokens', '.su-legend-item'), order('tokens', 'svg g[data-series]'), order('cost_usd', '.su-legend-item'), order('cost_usd', 'svg g[data-series]')],
     ['openai-codex,anthropic', 'anthropic,openai-codex', 'anthropic,openai-codex', 'openai-codex,anthropic']);
@@ -667,12 +624,10 @@ test('the Usage page draws four charts from /usage/history only and toggles spli
   assert.equal(seriesCount('tokens'), 2);
   assert.notEqual($('.su-chart[data-metric="tokens"] g[data-series="openai-codex"] .su-area').getAttribute('d'), stackedArea, 'independent bands no longer sit on the series below');
   assert.deepEqual(mock.ctx.storage.get('usage-preferences'), { ...usage.USAGE_DEFAULTS, mode: 'independent' });
-  // The period is an unfold control beside every chart's x axis, not a header selector; it is one page-wide preference.
   assert.deepEqual(['24h', '7d', '30d', '90d'].map(label => button(label) === undefined), [true, true, true, true]);
   assert.deepEqual($$('.su-axis-range').map(node => `${node.closest('.su-chart')?.dataset.metric}:${node.dataset.side}:${node.dataset.hours}`), ['tokens:past:168', 'cost_usd:past:168', 'user_messages:past:168', 'agents:past:168']);
   const arrows = () => $$('.su-chart[data-metric="cost_usd"] .su-axis-range [data-direction]').map(node => `${node.dataset.direction}:${node.getAttribute('aria-label')}:${node.disabled}`);
   assert.deepEqual(arrows(), ['left:Show 30d before Now:false', 'right:Show 1d before Now:false']);
-  // The unit opens the line under each title and the legend follows on the same line; no 0 tick label on any chart.
   assert.deepEqual($$('.su-chart').map(chart => [...chart.querySelector('.su-chart-sub').children].map(node => node.className).join()), Array(4).fill('su-yunit,su-legend'));
   assert.deepEqual($$('.su-yaxis span').filter(node => /^\$?0(\.00)?$/.test(node.textContent)).length, 0);
   await click($('.su-chart[data-metric="cost_usd"] .su-axis-range [data-direction=right]'));
@@ -681,18 +636,16 @@ test('the Usage page draws four charts from /usage/history only and toggles spli
   assert.equal(mock.ctx.storage.get('usage-preferences').days, 1);
   assert.deepEqual($$('.su-total-label').map(node => node.textContent), [...Array(3).fill('/ day'), 'mean over 24 h']);
   assert.deepEqual(arrows(), ['left:Show 7d before Now:false', 'right:Shortest past shown:true']);
-  // A curve through the 144 ten-minute buckets: one cubic segment between each pair, its anchors on the buckets' x positions.
   const line = $$('.su-chart[data-metric="tokens"] svg g[data-series] .su-line')[0].getAttribute('d');
   const anchors = [...line.matchAll(/(?:^M| )(-?[\d.]+),(-?[\d.]+)(?= C|$)/g)].map(match => Number(match[1]));
   assert.deepEqual([line.split(' C').length, anchors.length, anchors.every((x, index) => Math.abs(x - index / 143 * 1000) < 0.01)], [144, 144, true], 'the day view has 144 ten-minute buckets');
   assert.deepEqual($$('.su-yunit').map(node => node.textContent), ['tokens / 10 min', '$ / 10 min', 'messages / 10 min', 'agents, mean per 10 min']);
   await key($('.su-chart[data-metric="user_messages"] .su-plot'), 'End');
-  // The tooltip gives each bucket's real amount, no per-day rate.
   const tipValues = $$('.su-chart[data-metric="user_messages"] .su-tip-row b').map(node => Number(node.textContent.replace(/,/g, '')));
   assert.deepEqual([tipValues.length, tipValues.at(-1), $$('.su-tip-raw').length], [3, tipValues[0] + tipValues[1], 0]);
 });
 
-// A manual frame queue stands in for requestAnimationFrame, so a test steps glides at chosen timestamps. As in a browser, handles only grow, so cancelling one never hits another frame, and a step runs only the frames requested before it that are still pending.
+// Match browser frame batches: callbacks requested during a frame wait for the next one.
 function fakeFrames(t, reduced) {
   const frames = new Map(), saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame, media: globalThis.matchMedia };
   let last = 0;
@@ -714,18 +667,16 @@ test('a usage period change glides all four charts: a longer period widens once 
   const settled = Array(4).fill('0 0 1000 100').join();
   const step = direction => click($(`.su-axis-range [data-direction=${direction}]`));
   assert.deepEqual([gliding(), boxes().join(), days()], [',,,', settled, 7], 'nothing glides on the first render');
-  // 7d → 30d: the 30-day payload is drawn when it arrives, and the glide opens on the old seven days at its right end.
   await step('left');
   let [left, , width] = box();
   assert.deepEqual([gliding(), days(), new Set(boxes()).size], ['true,true,true,true', 30, 1], 'all four charts glide on the 30-day drawing, through one window');
-  // The 7-day span ends with the hour in progress, a few hours after the last 6-hour bucket starts, so it reaches just past the 30-day drawing's right edge.
+  // The hour in progress can extend the short range beyond the last six-hour bucket's start.
   assert.ok(left > 22 / 30 * 1000 && left < 24 / 30 * 1000 && left + width > 995 && left + width < 1010 && translated() > 0, `the glide opens on the last seven days (${boxes()[0]})`);
   await run(1000); await run(1110);
   [left, , width] = box();
   assert.ok(left > 0 && left < 22 / 30 * 1000 && width > 7 / 30 * 1000 && width < 1000, `half way the window is between the periods (${boxes()[0]})`);
   await run(1300);
   assert.deepEqual([gliding(), boxes().join(), translated(), frames.size], [',,,', settled, 0, 0], 'settled: the React viewBox is back and every translate is cleared');
-  // 30d → 7d: the 30-day drawing stays while the glide zooms in on the last seven days, then the 7-day payload is drawn once, at the end.
   await step('right');
   assert.deepEqual([gliding(), days(), boxes()[0]], ['true,true,true,true', 30, '0.000 0 1000.000 100'], 'the click keeps the wide drawing');
   await run(1500); await run(1610);
@@ -733,7 +684,6 @@ test('a usage period change glides all four charts: a longer period widens once 
   assert.ok(left > 0 && left < 22 / 30 * 1000 && days() === 30, `half way it zooms inside the same drawing (${boxes()[0]})`);
   await run(1800);
   assert.deepEqual([gliding(), boxes().join(), translated(), days()], [',,,', settled, 0, 7], 'the 7-day period is drawn once, at the end');
-  // Reduced motion: the period changes instantly.
   reduce = true;
   await step('left');
   assert.deepEqual([gliding(), boxes().join(), days(), frames.size], [',,,', settled, 30, 0]);
@@ -752,7 +702,6 @@ test('hovering a bucket synchronizes the crosshair and tooltip across all four c
 });
 
 test('preferences persist through a remount and the page shows empty and error states', async () => {
-  // Saved before the pages were split: the old tab key must not matter.
   mock.ctx.storage.set('usage-preferences', { tab: 'limits', days: 30, split: 'model', mode: 'independent', horizon: 7 });
   mock.control.usageHistory = { generated_at: 1, days: 30, tz: 'UTC', resolution: 'day', buckets: [1, 2], by_provider: [], by_model: [], totals: { tokens: 0, cost_usd: 0, user_messages: 0 }, pricing_missing: ['mystery/model-x'] };
   plugin.register(mock.ctx); await render(page());
@@ -771,7 +720,6 @@ test('preferences persist through a remount and the page shows empty and error s
 
 test('a refetch behind shown data spins the refresh icon on both pages instead of showing text', async () => {
   plugin.register(mock.ctx);
-  // The Limits page's Refresh then waits out the backend's cooldown.
   for (const [contribution, after] of [[page(), 'Refresh'], [limitsPage(), 'Refresh available in 30 s']]) {
     await render(contribution);
     const refresh = () => $('.su-refresh');
@@ -787,7 +735,6 @@ test('a refetch behind shown data spins the refresh icon on both pages instead o
 });
 
 const restCalls = path => mock.calls.filter(call => call[0] === 'rest' && call[1].startsWith(path)).map(call => call[1]);
-// One controlled time for the page's monotonic clock and the mock backend's wall clock.
 function controlledClock() {
   const realNow = Date.now, realMonotonic = performance.now;
   let wall = realNow(), elapsed = realMonotonic.call(performance);
@@ -800,26 +747,22 @@ test('the Limits page\'s Refresh reads the providers once, then follows the cool
     plugin.register(mock.ctx); await render(limitsPage());
     mock.calls.length = 0;
     await click($('.su-refresh'));
-    // The collection is asked for first, then the limits are read again.
     assert.deepEqual(mock.calls.filter(call => call[0] === 'rest').map(call => call[1].split('?')[0]), ['/usage/limits/collect', '/usage/limits']);
     assert.equal(mock.calls[0][2].method, 'POST');
     const refresh = () => $('.su-refresh');
     assert.deepEqual([refresh().getAttribute('aria-disabled'), refresh().getAttribute('aria-label'), refresh().disabled], ['true', 'Refresh available in 30 s', false]);
-    // Disabled only by ARIA, so its tip still says when it comes back, and a click asks nothing.
+    // Use ARIA-only disabling so the cooldown tooltip stays reachable.
     await click(refresh());
     assert.deepEqual(restCalls('/usage/limits/collect'), ['/usage/limits/collect']);
-    // A page opened again within the wait counts it down from the payload it holds.
     await act(async () => root.unmount()); clock.advance(12_000);
     await render(limitsPage());
     assert.equal(refresh().getAttribute('aria-label'), 'Refresh available in 18 s');
-    // Once it has passed, Refresh asks again.
     await act(async () => root.unmount()); clock.advance(18_000);
     await render(limitsPage());
     assert.deepEqual([refresh().getAttribute('aria-disabled'), refresh().getAttribute('aria-label')], [null, 'Refresh']);
     await click(refresh());
     assert.equal(restCalls('/usage/limits/collect').length, 2);
     assert.equal(refresh().getAttribute('aria-label'), 'Refresh available in 30 s');
-    // Another Source/profile is another sampler, with its own wait.
     await act(async () => root.unmount()); root = null;
     await act(async () => mock.switchScope('collect-elsewhere'));
     await render(limitsPage());
@@ -834,7 +777,7 @@ test('the countdown of an open page moves on its own at each whole second', asyn
     mock.control.usageLimits = { ...mock.syntheticUsageLimits(168), generated_at: server, sampler: { interval_s: 300, last_collect_at: server - 9.98, next_collect_at: server + 20.02 } };
     plugin.register(mock.ctx); await render(limitsPage());
     assert.equal($('.su-refresh').getAttribute('aria-label'), 'Refresh available in 21 s');
-    // The next timer is due when the count changes, 20 ms from now.
+    // The real timer has 20 ms until the displayed count changes.
     clock.advance(1000);
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
     await tick();
@@ -848,7 +791,6 @@ test('a Limits page opened again during a collection follows it to its end', asy
   plugin.register(mock.ctx); await render(limitsPage());
   await click($('.su-refresh'));
   assert.equal($('.su-refresh').getAttribute('aria-label'), 'Updating');
-  // The page is left and opened again while the providers are still being read.
   await act(async () => root.unmount()); root = null;
   await render(limitsPage());
   assert.deepEqual([$('.su-refresh').getAttribute('aria-label'), $('.su-refresh').disabled], ['Updating', true]);
@@ -863,7 +805,7 @@ test('a collection\'s end cancels limits reads that left before it, in every loo
   plugin.register(mock.ctx); await render(limitsPage());
   const shown = mock.queryClient.getQueryCache().findAll().find(query => query.queryKey[4] === 'limits').queryKey;
   await click($('.su-refresh'));
-  // First reads with no data yet, under another lookback and under a later activation, leave while the providers are being read.
+  // Use uncached keys to cover first-load cancellation, not just refetch cancellation.
   let answer;
   const held = new Promise(resolve => { answer = resolve; });
   const others = [[...shown.slice(0, 5), 1], [...shown.slice(0, 3), 'later-activation', 'limits', shown[5]]];
@@ -879,7 +821,7 @@ test('a collection\'s end cancels limits reads that left before it, in every loo
 test('a cooldown another client started shows from the backend\'s own times, whatever this client\'s clock says', async () => {
   const clock = controlledClock();
   try {
-    // Another client had the providers read 10 s ago, by the backend's clock, which runs an hour ahead of this one and goes on whatever this client's wall clock does. Every read answers at the backend's current time, so a page whose query was collected and read again sees the same wait.
+    // Advance server time from the monotonic clock so changing `Date.now()` affects only the client.
     const start = Date.now() / 1000 + 3600, began = performance.now(), fixture = mock.syntheticUsageLimits(168);
     Object.defineProperty(mock.control, 'usageLimits', { configurable: true, enumerable: true, get: () => {
       const server = start + (performance.now() - began) / 1000;
@@ -890,7 +832,6 @@ test('a cooldown another client started shows from the backend\'s own times, wha
     assert.deepEqual([refresh().getAttribute('aria-disabled'), refresh().getAttribute('aria-label')], ['true', 'Refresh available in 20 s']);
     await click(refresh());
     assert.deepEqual(restCalls('/usage/limits/collect'), []);
-    // Setting this client's wall clock back an hour does not stretch the wait.
     await act(async () => root.unmount()); clock.advance(20_000); Date.now = (now => () => now - 3_600_000)(Date.now());
     await render(limitsPage());
     assert.equal(refresh().getAttribute('aria-label'), 'Refresh');
@@ -928,7 +869,6 @@ async function slide(node, value) {
   await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(node, String(value)); node.dispatchEvent(new window.Event('input', { bubbles: true })); });
   await tick(); await tick();
 }
-// The lookback slider lives in a popover behind the pencil after the first chart's "Average over" label; open it once and reuse it.
 async function lookbackSlider() {
   if (!$('.su-lookback')) await click($('.su-measure[data-kind="average"] .su-lookback-edit'));
   return $('.su-lookback input[type=range]');
@@ -941,51 +881,41 @@ test('the Limits page is one overview of every provider under a shared controls 
   assert.deepEqual([$$('.su-provider-tabs').length, $$('button.su-provider').length], [0, 0], 'no provider tabs');
   assert.deepEqual($$('.su-provider-limits').map(node => node.dataset.provider), ['openai-codex', 'anthropic']);
   assert.deepEqual($$('.su-provider-head').map(node => [node.textContent, node.querySelector('svg[data-provider-mark]')?.dataset.providerMark]), [['OpenAI Codex', 'openai-codex'], ['Anthropic', 'anthropic']]);
-  // One chart per provider with data, each in its own section with its own headline and verdict.
   assert.deepEqual($$('.su-provider-limits').map(node => node.querySelectorAll('.su-pooled').length), [1, 1]);
   assert.deepEqual($$('.su-pooled').map(node => [node.dataset.window, node.getAttribute('aria-label')]), [['weekly', 'OpenAI Codex pooled remaining quota'], ['weekly', 'Anthropic pooled remaining quota']], 'weekly is the default window');
-  // Business (20 units) plus Pro 100 (100 units), and one Max 20x (200 weekly units): pools count capacity in plan units, not percent.
   assert.deepEqual($$('.su-capacity').map(node => node.textContent), ['/ 120 units', '/ 200 units']);
   assert.equal($$('.su-composition').length, 0, 'the plan list stays in the Accounts fold, not the headline');
   assert.equal($$('.su-pool').every(node => /^\d+(\.\d)?$/.test(node.textContent)), true);
-  // The drain rate is only in each chart's averaging label under the plot, not repeated in the headline.
   assert.deepEqual([$$('.su-rate').length, $$('.su-measure[data-kind="average"]').every(node => / · ~\d+(\.\d)? units \/ h$/.test(node.textContent))], [0, true]);
   assert.deepEqual($$('.su-pooled').map(chart => [...chart.querySelectorAll('.su-yaxis span')].map(node => node.textContent).join()), ['25,50,75,100,120', '50,100,150,200'], 'no unit caption and no 0 label beside the past range control');
   assert.deepEqual($$('.su-verdict').map(node => node.closest('.su-provider-limits').dataset.provider), ['openai-codex', 'anthropic']);
   assert.equal($$('.su-pooled .su-line.su-past').length + $$('.su-pooled .su-line.su-projected').length + $$('.su-now').length, 6);
   assert.ok($$('.su-pooled')[1].querySelectorAll('.su-day-grid').length >= 13, 'a week of past plus a week ahead crosses at least thirteen midnights');
   assert.equal($('.su-legend') === null, true, 'the Remaining/Projected legend is gone');
-  // Reset times are markers in the charts now, never a Next reset line; no wording anywhere still says plan units.
   assert.deepEqual([/Next reset/.test(document.body.textContent), /plan units/i.test(document.body.textContent), $$('[title],[data-sf-tip]').some(node => /plan units/i.test(tipText(node)))], [false, false, false]);
-  // One controls bar at the top: window and refresh, none of them repeated per chart; the past and future ranges sit beside each chart's x axis and the lookback is edited from each averaging label.
   const bar = $('.su-limits-controls');
-  // The bar sits in its own fixed strip above the scrolling pane, so it stays visible whatever is scrolled.
   assert.deepEqual([bar.parentElement.className, bar.parentElement.parentElement.className, bar.closest('.su-scroll') === null, $('.su-scroll').contains($('.su-overview'))], ['su-top', 'su', true, true], 'the controls head the page outside the scrolling pane');
   assert.equal(bar.compareDocumentPosition($('.su-provider-limits')) & 4, 4, 'the controls come before the first section');
   assert.deepEqual([$$('.su-lookback').length, $$('.su-horizon').length, $$('.su [role=group][aria-label=Window]').length, $$('.su [role=group][aria-label=Horizon]').length], [0, 0, 1, 0], 'the lookback slider is not shown until asked for');
   assert.deepEqual([bar.querySelector('.su-axis-range') === null, bar.querySelector('[aria-label=Window]') !== null, bar.querySelector('[aria-label=Refresh]') !== null], [true, true, true]);
   assert.deepEqual($$('.su-pooled').map(chart => [...chart.querySelectorAll('.su-limits-grid > .su-axis-range')].map(node => node.dataset.side).join()), ['past,future', 'past,future'], 'every chart has its own past and future range controls');
-  // Each chart's averaging label ends with a pencil that opens the shared lookback slider in a popover.
   const edits = $$('.su-measure[data-kind="average"] .su-measure-label').map(label => { const edit = label.lastElementChild;
     return [edit.classList.contains('su-lookback-edit'), edit.getAttribute('aria-label'), edit.getAttribute('aria-expanded'), edit.querySelector('svg') !== null]; });
   assert.deepEqual(edits, [[true, 'Edit averaging period', 'false', true], [true, 'Edit averaging period', 'false', true]]);
   await lookbackSlider();
   assert.deepEqual([$$('.su-lookback').length, $('.su-lookback').closest('.su') === null, $('.su-lookback-edit').getAttribute('aria-expanded')], [1, true, 'true'], 'one slider, in a popover outside the page');
   const range = $('.su-lookback input[type=range]');
-  // The chosen period sits left of the track, since the label above names the period actually averaged, which is shorter with less history.
+  // Show the requested lookback in the slider because the chart label reports only covered history.
   const value = $('.su-lookback-value');
   assert.deepEqual([$('.su-lookback').textContent, value.parentElement.firstElementChild === value, value.getAttribute('aria-hidden'), range.getAttribute('aria-label'), range.getAttribute('aria-valuetext')], ['12h', true, 'true', 'Averaging period', '12h']);
   await slide(range, 1);
   assert.equal($('.su-lookback-value').textContent, '15d', 'the value follows the thumb');
   await slide($('.su-lookback input[type=range]'), 6);
-  // The popover hangs from a zero-size anchor at the averaging arrow's Now end, right-aligned to it.
   const anchor = $('.su-measures .su-lookback-anchor'), arrowEnd = $('.su-measure[data-kind="average"] .su-measure-span');
   assert.ok(Math.abs(parseFloat(anchor.style.left) - (parseFloat(arrowEnd.style.left) + parseFloat(arrowEnd.style.width))) < 1e-6, 'the anchor sits on the arrow\'s right end');
   assert.deepEqual([...bar.querySelectorAll('[aria-label=Window] button')].map(node => node.textContent), ['5-hour', 'Weekly']);
-  // Account details are folded under each chart; the shared footnote appears once at the bottom.
   assert.equal($$('.su-account').length, 0, 'accounts are folded by default');
   assert.deepEqual($$('.su-disclosure').map(node => [node.getAttribute('aria-label'), node.getAttribute('aria-expanded')]), [['Accounts (2)', 'false'], ['Accounts (1)', 'false']]);
-  // The folded card previews its accounts by name; the label and count stay separate spans so the count can be quieter.
   assert.deepEqual([...$('.su-disclosure').children].slice(1).map(node => `${node.className}|${node.textContent}`), ['su-disclosure-label|Accounts', 'su-disclosure-count|2', 'su-disclosure-names|codex-team · codex-pro']);
   assert.equal($$('.su-footnote').length, 1);
   assert.match($('.su-footnote').textContent, /^Sampled every 5m · last sample .*averaged over the selected period.*20 units = one \$20 plan's allowance/);
@@ -993,7 +923,6 @@ test('the Limits page is one overview of every provider under a shared controls 
   assert.equal(button('3d'), undefined, 'the 1d/3d/7d horizon control is gone');
   await click(button('5-hour'));
   assert.deepEqual($$('.su-pooled').map(node => node.dataset.window), ['five_hour', 'five_hour'], 'the window choice applies to every chart');
-  // The Pro 100 account has no five-hour window, so Codex's five-hour pool is the Business seat alone; Max 20x is 400 units in five hours. The verdicts keep judging the weekly pools.
   assert.deepEqual($$('.su-capacity').map(node => node.textContent), ['/ 20 units', '/ 400 units']);
   assert.deepEqual($$('.su-verdict').map(node => [node.dataset.window, node.textContent.startsWith('Weekly: ')]), [['weekly', true], ['weekly', true]]);
   assert.equal(mock.ctx.storage.get('usage-preferences').window, 'five_hour');
@@ -1001,7 +930,7 @@ test('the Limits page is one overview of every provider under a shared controls 
 });
 
 test('the shared lookback and the page-wide axis ranges change every chart at once', async () => {
-  // The synthetic drain follows office hours, so at some times of day the 12h and 15d averages coincide; pin the same weekday afternoon as the browser smoke.
+  // Pin an active hour so the office-hours fixture gives different 12h and 15d averages.
   const realNow = Date.now, fixed = Date.parse('2026-10-28T15:00:00+01:00');
   Date.now = () => fixed;
   try {
@@ -1012,11 +941,9 @@ test('the shared lookback and the page-wide axis ranges change every chart at on
     assert.equal($('.su-lookback input[type=range]').getAttribute('aria-valuetext'), '15d');
     const after = rates();
     assert.deepEqual(after.map((text, index) => text !== before[index] && /^(~\d+(\.\d)? units \/ h|no drain data)$/.test(text)), [true, true], `every provider's rate follows the slider (${before} → ${after})`);
-    // The fixtures hold ten days of history, so a 15d lookback averages over those ten days.
     assert.deepEqual($$('.su-measure[data-kind="average"]').map(node => node.textContent.split(' · ')[0]), ['Average over 10d', 'Average over 10d']);
     const spans = () => $$('.su-pooled .su-plot').map(node => Math.round((Number(node.dataset.end) - Number(node.dataset.start)) / D * 100) / 100);
     assert.deepEqual(spans(), [14, 14]);
-    // Either chart's arrows set the page-wide range, so the other chart follows.
     await click($$('.su-pooled')[1].querySelector('.su-axis-range[data-side=future] [data-direction=right]'));
     assert.deepEqual([spans(), $$('.su-pooled').map(node => node.dataset.future)], [[37, 37], ['720', '720']], 'one future choice extends every chart');
     await click($$('.su-pooled')[0].querySelector('.su-axis-range[data-side=past] [data-direction=left]'));
@@ -1036,7 +963,6 @@ test('account details are folded by default and each provider remembers its own 
   assert.equal(toggle('openai-codex').getAttribute('aria-controls'), section('openai-codex').querySelector('.su-accounts').id);
   assert.deepEqual([section('openai-codex').querySelectorAll('.su-account').length, section('anthropic').querySelectorAll('.su-account').length], [2, 0]);
   assert.deepEqual(mock.ctx.storage.get('usage-preferences').accounts, { 'openai-codex': true });
-  // Open, the card holds the account cards and drops the name preview they would repeat.
   assert.deepEqual([section('openai-codex').querySelector('.su-accounts').parentElement.className, toggle('openai-codex').querySelector('.su-disclosure-names') === null, toggle('anthropic').querySelector('.su-disclosure-names') !== null], ['su-accounts-group', true, true]);
   const first = $('.su-account[data-account="acct-team"]');
   assert.match(first.querySelector('.su-account-head').textContent, /^codex-teampriority0Business20 units/);
@@ -1047,7 +973,6 @@ test('account details are folded by default and each provider remembers its own 
   assert.equal($('.su-assumed') === null, true, 'every plan is in the capacity table');
   assert.equal(first.querySelectorAll('.su-window').length, 2);
   assert.equal(first.querySelectorAll('.su-pace').length, 2, 'every window with a length and reset time has a pace tick');
-  // In the mixed fixture both Codex accounts reset together tomorrow.
   assert.match(first.querySelector('.su-window[data-window="weekly"] .su-window-reset').textContent, /^resets in (23h \d+m|1d 0h)$/);
   await act(async () => root.unmount()); root = null; mock.queryClient.clear();
   await render(limitsPage());
@@ -1077,7 +1002,6 @@ test('the mixed fixture stacks both Codex resets on one line, flags banked credi
       assert.equal(node.style.height, '', 'a reset mark does not span the reset step');
     }
     assert.deepEqual([Number(stacked.dataset.t), codexSection.querySelector('.su-waste').dataset.t], [Math.round(fixed / 1000 + D), stacked.dataset.t], 'the waste arrow sits at the same x');
-    // Two credits expiring ten minutes apart, five hours from now, get one flag each; the nine-day ones are beyond the 7-day chart.
     const flags = () => [...codexSection.querySelectorAll('.su-flag')].map(node => [node.dataset.account, node.getAttribute('aria-label').replace(/expires \w{3} \d{1,2}:\d{2} (AM|PM)/g, 'expires <time>')]);
     assert.deepEqual(flags(), [['acct-team', 'codex-team · banked reset expires <time>'], ['acct-prolite', 'codex-pro · banked reset expires <time>']]);
     assert.equal(codexSection.querySelectorAll('.su-flag-count').length, 0, 'different expiries are never counted together');
@@ -1085,7 +1009,6 @@ test('the mixed fixture stacks both Codex resets on one line, flags banked credi
     const axisStep = (side, direction) => click(codexSection.querySelector(`.su-axis-range[data-side=${side}] [data-direction=${direction}]`));
     await axisStep('future', 'right'); await axisStep('past', 'left');
     assert.deepEqual([flags().length, [...codexSection.querySelectorAll('.su-flag-count')].map(node => node.textContent).join()], [3, '×2'], 'the 30-day projection adds one ×2 flag for the two credits expiring at the same instant');
-    // The weekly resets six days ago are within the past shown: a quieter stacked marker without labels.
     const past = [...codexSection.querySelectorAll('.su-reset[data-kind=past]')].find(node => node.querySelectorAll('.su-reset-mark').length === 2);
     assert.deepEqual([past !== undefined, past?.querySelectorAll('.su-reset-text').length], [true, 0]);
     await axisStep('future', 'left'); await axisStep('past', 'right');
@@ -1112,7 +1035,6 @@ test('a logged-out provider is a compact muted row after every chart', async () 
   assert.equal(row.querySelector('.su-logged-out-row').textContent, 'Anthropic · logged out in Hermes — sign in to track limits' + 'No usable Anthropic credential in the Hermes pool');
   assert.deepEqual([row.querySelectorAll('.su-pooled').length, row.querySelectorAll('.su-disclosure').length, row.querySelector('svg[data-provider-mark]')?.dataset.providerMark], [0, 0, 'anthropic']);
   assert.equal($$('.su-pooled').length, 1);
-  // Listed first by the backend, the logged-out provider still comes last.
   const data = mock.syntheticUsageLimits(168, 'logged-out');
   mock.control.usageLimits = { ...data, providers: [...data.providers].reverse() };
   await click(button('Refresh'));
@@ -1128,17 +1050,14 @@ test('the Limits page shows the verdict and a waste measurement at each reset th
   const verdict = $('.su-verdict');
   assert.equal(verdict.dataset.status, 'waste');
   assert.match(verdict.textContent, /^48 units will expire unused by [A-Z][a-z]{2}$/);
-  // 48 of 120 units is 40% of the capacity: an orange clock-x, the verdict text itself neutral.
   assert.deepEqual([verdict.dataset.severity, verdict.querySelector('[data-verdict-icon]')?.dataset.verdictIcon, verdict.querySelector('[data-verdict-icon]')?.dataset.severity, verdict.querySelector('svg')?.getAttribute('data-icon')], ['medium', 'waste', 'medium', 'ClockX']);
   const marks = $$('.su-pooled .su-waste');
   assert.equal(marks.length, 1);
   const mark = marks[0], near = (a, b, tolerance = 0.01) => Math.abs(a - b) < tolerance;
-  // Default weekly range: seven days either side of Now, so the reset one day ahead sits 192 / 336 of the way along; the pool holds 48 of its 120 units just before the reset, all of which expire.
   assert.ok(near(parseFloat(mark.style.left), 192 / 336 * 100), `x ${mark.style.left}`);
   assert.ok(near(parseFloat(mark.style.top), 60) && near(parseFloat(mark.style.height), 40), `span ${mark.style.top} + ${mark.style.height}`);
   assert.deepEqual([mark.querySelector('.su-waste-text').textContent, mark.querySelectorAll('.su-waste-arrow').length, mark.querySelectorAll('.su-waste-tick').length], ['48 lost', 2, 2]);
   assert.match(tipText(mark), /^codex-pro · Pro 100 · 48 units unused at reset [A-Z][a-z]{2} \d{1,2}:\d{2} (AM|PM)$/);
-  // Each reset is a marker on its step: Pro 100 rises from the 48 units left by the 52 it restores; three days of half a unit an hour later the Business seat rises from 64 by its 20.
   const resets = $$('.su-pooled .su-reset[data-kind=projected] .su-reset-mark').map(node => [node.dataset.account, Math.round(Number(node.dataset.base)), Math.round(Number(node.dataset.top)), node.querySelector('.su-reset-text')?.textContent]);
   assert.deepEqual(resets, [['second', 48, 100, '⟳100 +52'], ['first', 64, 84, '⟳20 +20']]);
   const dot = $('.su-reset-mark[data-account=second] .su-reset-dot');
@@ -1155,11 +1074,10 @@ test('a pool that wastes at a reset before running dry gets the waste glyph, bot
   assert.match($('.su-verdict').textContent, /^12 units will expire unused by [A-Z][a-z]{2}, then runs out [A-Z][a-z]{2} \d{1,2}:\d{2} (AM|PM), 22h 0m before the next reset · missing ~168 units$/);
   assert.deepEqual([$('.su-verdict [data-verdict-icon]').dataset.verdictIcon, $('.su-verdict [data-verdict-icon]').dataset.severity, $('.su-verdict svg')?.getAttribute('data-icon')], ['waste', 'low', 'ClockX']);
   assert.deepEqual($$('.su-pooled .su-waste .su-waste-text').map(node => node.textContent), ['12 lost']);
-  // About 74 hours ahead; the page reads its own clock a moment after the fixture's.
+  // A render just after seeding can floor the 74-hour interval to 73 hours.
   assert.match($('.su-measure[data-kind="empty"]').textContent, /^Empty in 3d [12]h · /);
 });
 
-// Sidebar footer status ------------------------------------------------------------------------------------------------
 const footerItems = () => $$('.sf-footer .sf-limits .sf-limit').map(node => ({ provider: node.dataset.provider, status: node.dataset.status, value: node.querySelector('.sf-limit-value').textContent,
   icon: node.querySelector('[data-verdict-icon]')?.dataset.verdictIcon ?? null, mark: node.querySelector('svg[data-provider-mark]')?.dataset.providerMark ?? null }));
 
@@ -1176,12 +1094,10 @@ test('the single Limits button shows each provider\'s pooled units with a verdic
   assert.equal(restPaths().find(path => path.startsWith('/usage/limits?')), '/usage/limits?hours=168');
   assert.deepEqual(footerItems().map(item => [item.provider, item.status, item.value, item.icon, item.mark]), [
     ['openai-codex', 'short', '20', 'short', 'openai-codex'], ['anthropic', 'waste', '60', 'waste', 'anthropic'], ['xai-oauth', 'ok', '2.1', null, 'xai-oauth']], 'the logged-out provider and the one whose plans have no known capacity are left out');
-  // Codex is blocked for 98 hours (red), Anthropic loses 48 of 120 units (40%: orange); an ok pool has no glyph and no severity.
   assert.deepEqual($$('.sf-footer .sf-limit').map(node => [node.dataset.severity ?? null, node.querySelector('[data-verdict-icon]')?.dataset.severity ?? null, node.querySelector('[data-verdict-icon] svg')?.getAttribute('data-icon') ?? null]),
     [['high', 'high', 'ArrowBarToDownTouching'], ['medium', 'medium', 'ClockX'], [null, null, null]]);
   const limits = $('.sf-footer .sf-limits');
   assert.deepEqual([$$('.sf-footer button').length, limits.querySelectorAll('button').length, limits.dataset.empty, limits.getAttribute('title')], [2, 0, 'false', null], 'one button holds every item; its tooltip is the SDK Tip, not a title');
-  // The accessible name repeats the tooltip: one factual line per provider, no advice.
   const name = limits.getAttribute('aria-label');
   assert.match(name, /^Limits\. OpenAI Codex: 20 \/ 120 units · Runs out [A-Z][a-z]{2} \d{1,2}:\d{2} (AM|PM), (14h 0m|13h 59m) before the next reset · missing ~196 units\. Anthropic: 60 \/ 120 units · 48 units will expire unused by [A-Z][a-z]{2}\. xAI Grok: 2\.1 \/ 32 units · On track for the next 7 days: nothing runs out and little expires unused\.$/);
   assert.equal(ADVICE.test(name), false);
@@ -1197,7 +1113,7 @@ test('a provider whose verdict cannot be computed shows a muted warning glyph in
   const flat = verdictProvider(now, { provider: 'anthropic', label: 'Anthropic', plans: ['pro', 'max_5x'] }); flat.history = [];
   mock.control.usageLimits = { generated_at: now, sampler: null, providers: [served(verdictProvider(now, { stale: true })), served(flat)] };
   plugin.register(mock.ctx); await render(mock.control.contributions[0]);
-  // Stale readings and no drain data both leave the verdict unknown: a warning instead of no glyph, so no glyph always means on track.
+  // No glyph must always mean on track, not missing data.
   assert.deepEqual(footerItems().map(item => [item.provider, item.status, item.icon]), [['openai-codex', 'unknown', 'unknown'], ['anthropic', 'unknown', 'unknown']]);
   assert.deepEqual($$('.sf-footer .sf-limit [data-verdict-icon]').map(node => [node.dataset.severity ?? null, node.querySelector('svg')?.getAttribute('data-icon')]), [[null, 'AlertTriangle'], [null, 'AlertTriangle']]);
   await act(async () => { root.unmount(); }); root = null;
@@ -1234,20 +1150,17 @@ test('the Limits button shares the page cache, follows its preferences and falls
 
 test('the lookback slider moves between stops, changes the drain rate and widens the history request', async () => {
   const now = Date.now() / 1000;
-  // Four points per hour for the last two hours, one per hour for the eight hours before.
   const history = [[-10 * H + 30, 90], [-2 * H + 30, 82], [-H + 30, 78], [-30, 74]].map(([offset, value]) => ({ t: now + offset, account: 'a', window: 'weekly', remaining_percent: value, resets_at: now + 5 * D }));
   mock.control.usageLimits = { generated_at: now, sampler: null, providers: [{ provider: 'openai-codex', label: 'OpenAI Codex', history: mock.limitSeries(history),
     accounts: [{ id: 'a', label: 'a', priority: 0, plan: 'prolite', fetched_at: now - 60, windows: [{ key: 'weekly', label: 'Weekly', window_seconds: 604800, remaining_percent: 74, resets_at: now + 5 * D }] }] }] };
   mock.ctx.storage.set('usage-preferences', { lookback: 2 });
   plugin.register(mock.ctx); await render(limitsPage());
   const slider = await lookbackSlider();
-  // Reversed: position 0 is 30d on the left, 9 is 1h on the right, so 2h sits at position 8.
   assert.deepEqual([slider.min, slider.max, slider.step, slider.value, slider.getAttribute('aria-valuetext'), slider.style.getPropertyValue('--su-share')], ['0', '9', '1', '8', '2h', String(8 / 9)]);
   assert.equal($('.su-measure[data-kind="average"]').textContent.split(' · ')[1], '~4.0 units / h', 'a Pro 100 account: one percent is one plan unit');
   assert.equal(document.querySelectorAll('.su-coverage').length, 0, 'the headline never carries a coverage note');
   assert.match($('.su-measure[data-kind="empty"]').textContent, /^Empty in 18h \d+m · /, '74 points at about 4 per hour');
   assert.equal($('.su-measure[data-kind="average"]').textContent, 'Average over 2h · ~4.0 units / h');
-  // The trendline, read back in chart time and units: it ends on the units left at Now and rises backwards at the averaged rate over the averaged span.
   const trend = () => {
     const plot = $('.su-pooled .su-plot'), path = $('.su-pooled .su-trend').getAttribute('d'), [x0, y0, x1, y1] = path.match(/-?\d+(\.\d+)?/g).map(Number);
     const start = Number(plot.dataset.start), end = Number(plot.dataset.end), cap = Number(plot.dataset.cap), at = xv => start + xv / 1000 * (end - start), value = yv => (100 - yv) / 100 * cap;
@@ -1258,7 +1171,6 @@ test('the lookback slider moves between stops, changes the drain rate and widens
   await slide(slider, 6);
   assert.equal($('.su-lookback input[type=range]').getAttribute('aria-valuetext'), '12h');
   assert.deepEqual([$('.su-lookback input[type=range]').getAttribute('aria-valuetext'), $('.su-lookback-value').textContent, document.querySelectorAll('.su-coverage').length], ['12h', '12h', 0], 'the slider shows the chosen 12h while the label names the 10h it covers');
-  // Only ten of the requested twelve hours are covered: the arrow and its label span those ten hours, and the title names the requested lookback.
   const averaged = $('.su-measure[data-kind="average"]');
   assert.deepEqual([averaged.textContent, averaged.getAttribute('aria-label'), averaged.dataset.seconds], ['Average over 10h · ~1.6 units / h', 'Average over 10h · ~1.6 units / h (all the data in the last 12h)', String(10 * H - 60)]);
   assert.equal(mock.ctx.storage.get('usage-preferences').lookback, 12);
@@ -1275,14 +1187,12 @@ test('the lookback slider moves between stops, changes the drain rate and widens
 });
 
 test('unfold arrows beside each end of the x axis set four page-wide ranges that survive a remount', async () => {
-  // A horizon saved by the retired 7d | 30d control is dropped: the chart opens at the weekly defaults.
   mock.ctx.storage.set('usage-preferences', { horizon: 30 });
   plugin.register(mock.ctx); await render(limitsPage());
   const chart = () => $('.su-pooled'), group = side => chart().querySelector(`.su-axis-range[data-side=${side}]`);
   const arrows = side => [...group(side).querySelectorAll('button')].map(node => `${node.dataset.direction}:${node.getAttribute('aria-label')}:${node.disabled}`);
   const days = () => { const node = chart().querySelector('.su-plot'); return Math.round((Number(node.dataset.end) - Number(node.dataset.start)) / D * 1000) / 1000; };
   const stored = () => mock.ctx.storage.get('usage-preferences').range;
-  // Each control is a left arrow, a decorative dashed crease and a right arrow: on the past side ← reaches further back, on the future side → projects further ahead.
   assert.deepEqual([group('past').getAttribute('role'), group('past').getAttribute('aria-label'), group('future').getAttribute('aria-label')], ['group', 'Past shown: 7d', 'Projection: 7d']);
   assert.deepEqual([...group('past').children].map(node => `${node.tagName}:${node.getAttribute('aria-hidden') ?? ''}:${node.querySelector('svg')?.dataset.icon}`), ['BUTTON::UnfoldLeft', 'SPAN:true:UnfoldCrease', 'BUTTON::UnfoldRight']);
   assert.deepEqual([arrows('past'), arrows('future')], [['left:Show 30d before Now:false', 'right:Show 1d before Now:false'], ['left:Project 1d ahead:false', 'right:Project 30d ahead:false']]);
@@ -1297,7 +1207,6 @@ test('unfold arrows beside each end of the x axis set four page-wide ranges that
   await click(group('future').querySelector('[data-direction=left]'));
   assert.deepEqual([arrows('future'), days()], [['left:Shortest projection shown:true', 'right:Project 7d ahead:false'], 31]);
   assert.deepEqual(stored(), { weekly: { past: 720, future: 24 }, session: { past: 5, future: 24 } });
-  // The five-hour window has its own past and future stops (5h, 1d, 7d); setting them leaves the weekly ones alone.
   await click(button('5-hour'));
   assert.deepEqual([chart().dataset.past, chart().dataset.future, group('past').getAttribute('aria-label'), group('future').getAttribute('aria-label'), days()], ['5', '24', 'Past shown: 5h', 'Projection: 1d', 1.208]);
   assert.deepEqual([arrows('past'), arrows('future')], [['left:Show 1d before Now:false', 'right:Shortest past shown:true'], ['left:Project 5h ahead:false', 'right:Project 7d ahead:false']]);
@@ -1305,7 +1214,6 @@ test('unfold arrows beside each end of the x axis set four page-wide ranges that
   await click(group('past').querySelector('[data-direction=left]'));
   assert.deepEqual([chart().dataset.past, chart().dataset.future, days()], ['24', '168', 8]);
   assert.deepEqual(stored(), { weekly: { past: 720, future: 24 }, session: { past: 24, future: 168 } });
-  // Saved in client storage: a remount restores all four.
   await act(async () => root.unmount()); root = null; mock.queryClient.clear();
   await render(limitsPage());
   assert.deepEqual([chart().dataset.window, chart().dataset.past, chart().dataset.future], ['five_hour', '24', '168']);
@@ -1321,14 +1229,12 @@ test('a range change glides through the viewBox and translates, then settles; po
   const translated = () => $$('.su-limits-grid .su-xaxis > span, .su-limits-grid .su-marks > *, .su-limits-grid .su-now').filter(node => node.style.translate !== '').length;
   assert.deepEqual([grid().dataset.gliding, viewBox()], [undefined, '0 0 1000 100'], 'nothing glides on the first render');
   const spans = () => $$('.su-limits-grid .su-measure-span').map(node => `${node.style.left}|${node.style.width}`).join(), sevenDays = spans();
-  // Glide frames compute positions through the time mapping, so an identity frame can differ from React's percentages in the last float digits.
+  // The glide and React map positions separately, so even identical geometry can differ by rounding.
   const near = (a, b) => { const x = a.split(/[|,]/).map(parseFloat), y = b.split(/[|,]/).map(parseFloat); return x.length === y.length && x.every((value, index) => Math.abs(value - y[index]) < 1e-9); };
-  // 7d → 30d ahead with 7d of past is drawn on the click: the old 14 days are 14/37 of the new span, so the glide opens on that slice of the viewBox.
   await click($('.su-axis-range[data-side=future] [data-direction=right]'));
   assert.deepEqual($$('.su-limits-grid').map(node => node.dataset.gliding), ['true', 'true'], 'both charts glide, since the range is page-wide');
   assert.equal(viewBox(), `0.000 0 ${(14 / 37 * 1000).toFixed(3)} 100`);
   assert.ok(translated() > 0, 'marks, the Now line and axis labels carry a translate');
-  // The measurement arrows glide too: their spans start at the old mapping and end exactly where React placed them.
   const gliding = spans();
   await run(1000); await run(1110);
   const middle = Number(viewBox().split(' ')[2]);
@@ -1337,7 +1243,6 @@ test('a range change glides through the viewBox and translates, then settles; po
   assert.deepEqual([grid().dataset.gliding, viewBox(), translated(), frames.size], [undefined, '0 0 1000 100', 0, 0], 'settled: the React viewBox is back and every translate is cleared');
   const settled = spans();
   assert.ok(settled !== gliding && settled.split(',').every(item => /^[\d.]+%\|[\d.]+%$/.test(item)), `measurement spans moved (${gliding}) and settled on React's percentages (${settled})`);
-  // Shrinking 30d → 7d keeps the 37-day drawing on the click and opens on all of it, zooms in on its first 14 days, then draws the 7-day range once, at the end. The drawn range shows in the plot's data-end.
   const plotEnd = () => $('.su-pooled .su-plot').dataset.end, ends = [];
   const observer = new window.MutationObserver(records => records.forEach(() => ends.push(plotEnd())));
   observer.observe($('.su-pooled .su-plot'), { attributes: true, attributeFilter: ['data-end'] });
@@ -1349,14 +1254,12 @@ test('a range change glides through the viewBox and translates, then settles; po
   assert.ok(zoom < 1000 && zoom > 14 / 37 * 1000 && ends.length === 0, `half way it zooms inside the same drawing (${viewBox()})`);
   await run(1800);
   assert.deepEqual([grid().dataset.gliding, viewBox(), translated(), gridline().getAttribute('x2'), spans(), ends.length], [undefined, '0 0 1000 100', 0, '1000', sevenDays, 1], 'the 7-day range is drawn once, at the end, with React\'s spans');
-  // Growing again draws once, on the click.
   ends.length = 0;
   await click($('.su-axis-range[data-side=future] [data-direction=right]'));
   assert.equal(ends.length, 1);
   await run(1900); await run(2200);
   assert.deepEqual([ends.length, spans(), grid().dataset.gliding], [1, settled, undefined]);
   observer.disconnect();
-  // A change while gliding restarts from the window being shown: shrink the future, then the past half way through.
   await click($('.su-axis-range[data-side=future] [data-direction=left]'));
   await run(3000); await run(3050);
   const shown = viewBox();
@@ -1367,16 +1270,14 @@ test('a range change glides through the viewBox and translates, then settles; po
   const plot = $('.su-pooled .su-plot');
   assert.deepEqual([grid().dataset.gliding, viewBox(), translated(), gridline().getAttribute('x1'), gridline().getAttribute('x2'), (Number(plot.dataset.end) - Number(plot.dataset.start)) / D],
     [undefined, '0 0 1000 100', 0, '0', '1000', 8], `the interrupted glide (at ${shown}) settles on one day back and seven ahead`);
-  // A poll moves Now and both ends of the axis but keeps the range: no glide. The clock jumps an hour before it, so the move cannot be missed.
   const before = Number($('.su-pooled .su-plot').dataset.start), realNow = Date.now;
   Date.now = () => realNow() + 3600_000;
   try { await act(async () => { await mock.queryClient.refetchQueries(); }); await tick(); } finally { Date.now = realNow; }
   const moved = Number($('.su-pooled .su-plot').dataset.start) - before;
   assert.deepEqual([moved >= 3600 && moved <= 3602, grid().dataset.gliding, viewBox()], [true, undefined, '0 0 1000 100'], `the axis start moved by ${moved}s`);
-  // Switching the window redraws at once: a different series, not the same one at another range.
+  // A window switch changes the series, so there is no shared drawing to glide through.
   await click(button('5-hour'));
   assert.deepEqual([grid().dataset.gliding, viewBox()], [undefined, '0 0 1000 100']);
-  // Reduced motion: the range changes instantly.
   reduce = true;
   await click($('.su-axis-range[data-side=future] [data-direction=right]'));
   assert.deepEqual([grid().dataset.gliding, viewBox(), grid().closest('.su-pooled').dataset.future], [undefined, '0 0 1000 100', '168']);
@@ -1391,7 +1292,6 @@ test('the averaging period is measured left of Now and cut at the plot edge with
   };
   const nowPct = () => parseFloat($('.su-now').style.left);
   const near = (a, b) => Math.abs(a - b) < 1e-6;
-  // Default weekly range: seven days of past, so 12 hours start 156 hours into it.
   let geometry = shape();
   assert.deepEqual([geometry.cap, geometry.startArrows, geometry.endArrows, geometry.endTicks], ['true', 2, 1, 1], 'inside the plot both ends get an arrowhead and a tick');
   assert.ok(near(geometry.left, 156 / 336 * 100) && near(geometry.right, nowPct()), `12h spans its lookback up to Now (${JSON.stringify(geometry)})`);
@@ -1416,13 +1316,12 @@ test('stale, failing and unread accounts keep the normal view', async () => {
   plugin.register(mock.ctx); await render(limitsPage());
   assert.equal($('.su-disclosure').getAttribute('aria-label'), 'Accounts (2)');
   await click($('.su-disclosure'));
-  // "max" alone does not say 5x or 20x: the account read is left out of the pool, flagged on the row and in a footnote, and the pool's size reads unknown rather than empty.
   assert.deepEqual([$('.su-pool').textContent, $('.su-capacity').textContent], ['—', 'capacity unknown']);
   assert.deepEqual([$('.su-account[data-account="acct-b1"] .su-badge[data-badge=plan]').textContent, $('.su-account[data-account="acct-b1"] .su-assumed').textContent], ['maxunknown', 'capacity unknown, not counted*']);
   assert.match($('.su-assumption').textContent, /^\* Capacity unknown for claude-max \(max\), claude-team \(no plan reported\): not counted in the pool\.$/);
   assert.equal($('.su-verdict').dataset.status, 'unknown', 'a stale pool without drain data gets no verdict');
   assert.match($('.su-chart-notes').textContent, /1 account without a reading left out of the pool/);
-  // Compare text, never a DOM node: a failing assertion on a jsdom element tries to diff the whole DOM.
+  // Assert scalar values: a failed JSDOM node comparison can diff the entire DOM.
   assert.match($('.su-measure[data-kind="average"]')?.textContent ?? '', /· no drain data$/, 'the averaging label says there is no drain data');
   assert.equal($('.su-measure[data-kind="empty"]') === null, true, 'a flat projection never empties');
   const unknown = $('.su-account[data-account="acct-b2"]');
@@ -1451,7 +1350,6 @@ test('the Limits page reports a missing backend and an empty sampler', async () 
   assert.equal($('.su-footnote').textContent, 'The limits sampler has not reported yet.');
 });
 
-// A Codex pool built by hand: one account whose weekly allowance is at `left` percent, holding `credits` banked resets.
 const redeemPool = (now, accounts) => ({ generated_at: now, sampler: null, providers: [{ provider: 'openai-codex', label: 'OpenAI Codex', auth: 'ok', history: [], accounts: accounts.map(({ id, plan = 'prolite', left, five = null, credits = 2 }) => ({
   id, label: id, priority: 0, plan, fetched_at: now - 60, stale: false, error: null, banked_resets: credits,
   banked_credits: { fetched_at: now - 60, applicable_count: 0, credits: Array.from({ length: credits }, (_, index) => ({ status: 'available', granted_at: now - 7 * D, expires_at: now + (index + 1) * D })) },
@@ -1476,7 +1374,6 @@ test('a refused reset keeps its button but locks it, naming that every bar is at
 test('hovering or focusing a usable reset shows in green what it would give back on each account-wide bar', async () => {
   const now = Date.now() / 1000;
   const pool = redeemPool(now, [{ id: 'spare', plan: 'plus', left: 85, five: 92 }, { id: 'edge', plan: 'plus', left: 40, five: 70 }]);
-  // A model-scoped window is not refilled by a Codex reset.
   pool.providers[0].accounts[1].windows.push({ key: 'weekly:gpt', label: 'Weekly gpt', scope: 'model', window_seconds: 604800, remaining_percent: 10, resets_at: now + D });
   mock.control.usageLimits = pool;
   await openCodexAccounts();
@@ -1496,7 +1393,6 @@ test('hovering or focusing a usable reset shows in green what it would give back
   assert.equal(gains('spare'), 'five_hour=-,weekly=-', 'a locked reset gives nothing back, so it previews nothing');
 });
 
-// An Anthropic account built by hand: Claude Code's login at `week` percent weekly left, Fable's own window at `fable`, holding the given limit resets.
 const resetsPool = (now, { week = 40, five = 70, fable = 30, share = 12, grants }) => ({ generated_at: now, sampler: null, providers: [{ provider: 'anthropic', label: 'Anthropic', auth: 'ok', history: [], accounts: [{
   id: 'claude-code', label: 'Claude Code', priority: 0, plan: 'default_claude_max_5x', fetched_at: now - 60, stale: false, error: null,
   reset_grants: { fetched_at: now - 60, weekly_share_used: share, grants },
@@ -1513,13 +1409,11 @@ test('each Anthropic limit reset gets a line and its own button, previewing on h
   assert.match(lines[1].querySelector('.su-reset-label').textContent, /^Fable reset · expires .+ in 5d 23h$/);
   const [locked, usable] = lines.map(line => line.querySelector('.su-redeem-use'));
   assert.deepEqual([locked.dataset.state, locked.getAttribute('aria-disabled'), usable.dataset.state, usable.querySelector('svg')?.dataset.icon], ['locked', 'true', 'usable', 'Ticket']);
-  // Padlocked like Codex's refused button, with the reason on its second line.
   assert.deepEqual([locked.querySelector('svg')?.dataset.icon, locked.querySelector('small')?.textContent, locked.dataset.size], ['TicketLocked', 'at a limit only', undefined]);
   assert.match(locked.title || locked.dataset.sfTip, /only once you reach a limit it refills/);
   const gains = () => $$('.su-account .su-window').map(row => `${row.dataset.window}=${row.querySelector('.su-bar-gain')?.dataset.gain ?? '-'}`).join();
   const pointer = async (node, type) => { await act(async () => node.dispatchEvent(new window.MouseEvent(type, { bubbles: true, relatedTarget: document.body }))); await tick(); };
   await pointer(usable, 'pointerover');
-  // Fable's own window refills; the weekly one gets back only the 12% Fable took of it.
   assert.equal(gains(), 'five_hour=-,weekly=12,weekly:fable=70');
   await pointer(usable, 'pointerout');
   await pointer(locked, 'pointerover');
@@ -1539,7 +1433,6 @@ test('using an Anthropic reset confirms the loss on the window it refills and po
   await click([...dialog().querySelectorAll('button')].find(node => node.textContent === 'Use reset')); await tick();
   assert.deepEqual(mock.calls.filter(call => call[0] === 'rest' && call[1] === '/usage/limits/redeem').map(call => call[2].body), [{ provider: 'anthropic', account: 'claude-code', grant: 'grant_fable_1' }]);
   assert.equal(dialog() === null, true);
-  // A refusal keeps the dialog open with Anthropic's reason; an unconfirmed claim locks the account's resets until a newer reading.
   mock.control.redeemResult = { status: 'not_limited', resets_left: 1 };
   await click($('.su-reset-line .su-redeem-use'));
   await click([...dialog().querySelectorAll('button')].find(node => node.textContent === 'Use reset')); await tick();
@@ -1579,7 +1472,6 @@ test('using a reset confirms the weekly loss, posts the account and reloads the 
   assert.deepEqual(mock.calls.filter(call => call[0] === 'rest' && call[1] === '/usage/limits/redeem').map(call => call[2]), [{ method: 'POST', body: { provider: 'openai-codex', account: 'codex-pro' } }]);
   assert.equal(dialog() === null, true, 'the confirmation closes once the reset is used');
   assert.ok(reads() > before, 'the limits are read again to show the restored allowance');
-  // Weekly already empty: nothing is lost, whatever the full 5-hour window holds.
   await click($('.su-account[data-account="codex-team"] .su-redeem-use'));
   assert.deepEqual([dialog().querySelector('.su-redeem-lost').textContent, dialog().querySelector('.su-redeem-lost b').dataset.zero, dialog().querySelector('.su-redeem-gain').textContent], ['0%of the weekly allowance lost', 'true', '+100%']);
   assert.equal([...dialog().querySelectorAll('button')].find(node => node.textContent === 'Use reset').dataset.destructive, 'false');

@@ -1,4 +1,3 @@
-"""After a verified native deletion, the deleted sessions' drafts are cleared off the event loop, and a failed clean-up is logged."""
 
 import asyncio
 import logging

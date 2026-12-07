@@ -1,9 +1,3 @@
-"""Plugin delete delegates to installed native HTTP against isolated synthetic homes.
-
-Auth/profile selection and owner discovery are injected; native HTTP, offline
-ownership reservation, SQLite mutation/receipts, guards and cleanup are real.
-No real gateway is discovered, no real credentials or history are accessed.
-"""
 import asyncio
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -55,7 +49,7 @@ class DeleteEndpoint(unittest.TestCase):
 			state="absent", endpoint=None, reason_code=None, detail=None))
 		self.owner_forward = self.start_patch("hermes_cli.web_server_sessions._mutate_via_gateway_owner",
 											 new=AsyncMock(wraps=native_sessions._mutate_via_gateway_owner))
-		# Hermes runs the deletion hooks after a committed delete; never load this profile's real lifecycle plugins from a scratch store.
+		# Hermes invokes registered deletion hooks after commit; suppress discovery so scratch deletes do not load real plugins.
 		self.emit = self.start_patch("session_retention.emit_session_deleted")
 		self.app = FastAPI()
 
@@ -119,7 +113,6 @@ class DeleteEndpoint(unittest.TestCase):
 		self.assertTrue(self.exists("target", self.homes["other-profile"]))
 		self.assertFalse(any((files / name).exists() for name in names))
 		self.assertTrue((files / "target-longer.jsonl").exists())
-		# Core's durable receipt rejects a changed retry digest, even after deletion.
 		changed = self.post(body=BODY | {"expected_generation": 1})
 		self.assertEqual(changed.status_code, 409, changed.text)
 		self.assertEqual(changed.json()["detail"], "admission_conflict")
@@ -276,7 +269,6 @@ class DeleteEndpoint(unittest.TestCase):
 		response = self.rename()
 		self.assertEqual(response.status_code, 200, response.text)
 		self.assertEqual(response.headers["cache-control"], "no-store")
-		# Core's sanitized title is what is stored and reported.
 		self.assertEqual(response.json(), {"ok": True, "profile": self.profile, "session_id": "target", "title": "Renamed archive"})
 		self.assertEqual(self.title("target"), "Renamed archive")
 		with closing(NativeStore(self.home / "state.db")) as db:
@@ -285,7 +277,6 @@ class DeleteEndpoint(unittest.TestCase):
 			self.assertTrue(row["archived"])
 		self.assertIsNone(self.title("target-longer"))
 		self.assertIsNone(self.title("target", self.homes["other-profile"]))
-		# A repeat is a fresh, revision-fenced idempotent write.
 		self.assertEqual(self.rename().status_code, 200)
 		self.assertFalse((self.home / "plugin-data").exists())
 
@@ -331,18 +322,16 @@ class DeleteEndpoint(unittest.TestCase):
 			return bool(row["archived"]), bool(row["pinned"])
 
 	def test_archive_of_unopened_history_uses_native_http_and_exact_readback(self):
-		# No runtime and no Desktop revision: the stored revision fences core's own edit.
 		with closing(NativeWriter(self.home / "state.db")) as db:
 			db.set_session_pinned("target", True)
 		response = self.archive()
 		self.assertEqual(response.status_code, 200, response.text)
 		self.assertEqual(response.headers["cache-control"], "no-store")
 		self.assertEqual(response.json(), {"ok": True, "profile": self.profile, "session_id": "target", "archived": True})
-		# Archiving releases the durable keep, as Desktop's own sidebar sends it.
+		# Desktop drops the native keep flag when it archives a session.
 		self.assertEqual(self.stored("target"), (True, False))
 		self.assertEqual(self.stored("target-longer"), (False, False))
 		self.assertEqual(self.stored("target", self.homes["other-profile"]), (False, False))
-		# A repeat is a fresh, revision-fenced idempotent write.
 		self.assertEqual(self.archive().status_code, 200)
 		response = self.archive(body={"archived": False})
 		self.assertEqual(response.status_code, 200, response.text)
@@ -435,14 +424,12 @@ class DeleteEndpoint(unittest.TestCase):
 			db.end_session("target", "compression")
 			db.create_session("tip", "desktop", parent_session_id="target", cwd="/different-tip")
 			db.set_session_title("target", "title-alias")
-			# The legacy move's exact-row native write does not move the tip.
 			db.update_session_cwd("target", "/chosen/sub", "feature", "/chosen", replace_git_meta=True)
 		with NativeStore(self.home / "state.db") as reader:
 			projected = next(row for row in reader.list_sessions_rich(limit=20)
 							 if row.get("_lineage_root_id") == "target")
 			self.assertEqual(projected["cwd"], "/different-tip")
 		before = {path: path.read_bytes() for path in (self.home / "state.db", self.home / "projects.db")}
-		# One exact read through Hermes's public get_session; only allowlisted fields reach the response.
 		with patch.object(NativeStore, "get_session", autospec=True, side_effect=NativeStore.get_session) as reads:
 			response = self.client.get(f"{PREFIX}/sessions/target/workspace?profile=exact-profile&profile=exact-profile")
 			self.assertEqual([call.args[1] for call in reads.call_args_list], ["target"])
@@ -474,7 +461,6 @@ class DeleteEndpoint(unittest.TestCase):
 			self.assertEqual(response.status_code, 409, response.text)
 			self.assertEqual(response.json()["detail"], "native_session_archived")
 			self.assertFalse(metadata.exists())
-		# Existing organization and completion records stay byte-identical on refusal.
 		store = backend.HermesT3SidebarStore(metadata, lambda: 1000)
 		store.mutate("target", backend.SessionAction(action="pin"))
 		store.mutate("other", backend.SessionAction(action="snooze", wake_at=1001))
@@ -491,7 +477,6 @@ class DeleteEndpoint(unittest.TestCase):
 				row = db.get_session("target")
 				assert row is not None
 				self.assertTrue(row["archived"])
-		# Same durable ID in another profile is active and may still be pinned.
 		response = self.client.post(f"{PREFIX}/sessions/target?profile=other-profile", json={"action": "pin"})
 		self.assertEqual(response.status_code, 200, response.text)
 

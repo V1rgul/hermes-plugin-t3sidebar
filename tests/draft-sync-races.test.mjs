@@ -1,4 +1,3 @@
-// Draft-sync reconciliations that overlap other work: focus moves, verified deletion, Discard, reopening, and a second client.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as mock from './sdk.mock.mjs';
@@ -27,7 +26,6 @@ test('a composer read from an earlier entry of the focused session cannot overwr
   };
   const old = controller.noteDraft(scope, target('design'));
   await arrived.promise;
-  // Focus leaves design and comes back to it, where the composer now holds newer text.
   mock.host.state.focusedStoredSessionId.set('readme');
   mock.control.mountedDrafts.readme = '';
   await controller.enterDraft(scope, target('readme'));
@@ -40,7 +38,6 @@ test('a composer read from an earlier entry of the focused session cannot overwr
   assert.equal(mock.control.mountedDrafts.design, 'latest text');
 });
 
-// The companion marks a deleted session's draft deleted before it answers the deletion; the fixture's delete route does not.
 function withDraftDeletion(rest) {
   return async (path, options) => {
     const value = await rest(path, options);
@@ -69,7 +66,6 @@ test('a sync answered before a session\'s verified deletion cannot bring its dra
     mock.control.mountedDrafts.readme = 'pending edit';
     await controller.noteDraft(scope, target('readme'));
     mock.host.state.focusedStoredSessionId.set('design');
-    // The companion applies the edit; its answer is delivered only after the deletion.
     hold = true;
     const sync = controller.syncDrafts(scope);
     await ready.promise;
@@ -96,7 +92,6 @@ test('leaving the focused session after its verified deletion does not queue its
     await controller.noteDraft(scope, target('readme'));
     await controller.delete(scope, { id: 'readme', status: 'idle' });
     assert.equal(mock.host.state.focusedStoredSessionId.get(), null, 'the deletion opened a fresh chat');
-    // As the sidebar does once focus has moved: the session left is reconciled one last time.
     await controller.leaveDraft(scope, target('readme'));
     await controller.syncDrafts(scope);
     assert.deepEqual(mock.control.draftSyncs.slice(1).flatMap(body => body.changes.map(change => change.session_id)), []);
@@ -110,7 +105,6 @@ test('Discard retires the text its composer actually held when the clear fails, 
   await controller.syncDrafts(scope);
   mock.control.mountedDrafts.design = 'old synced text';
   await controller.enterDraft(scope, design);
-  // Edited, then discarded before the next focused poll; the composer refuses the clear.
   mock.control.mountedDrafts.design = 'text actually discarded';
   mock.control.composerUnmounted = true;
   await controller.discardDraft(scope, { id: 'design' });
@@ -125,7 +119,6 @@ test('Discard retires the text its composer actually held when the clear fails, 
 
 test('reopening keeps the source draft when only its folder changed during the handoff', async () => {
   const scope = captureScope(), arrived = deferred(), release = deferred();
-  // The new session's workspace confirmation is held until the source draft has changed.
   const host = Object.create(mock.host, { request: { value: async (method, params) => {
     if (method === 'session.cwd.set') { arrived.resolve(); await release.promise; }
     return mock.host.request(method, params);
@@ -145,7 +138,6 @@ test('reopening keeps the source draft when only its folder changed during the h
   assert.equal(mock.control.serverDrafts.find(draft => draft.session_id === 'gone')?.text, 'same text');
 });
 
-// A second Desktop client on the same companion: its own composers (mounted while listed in texts), its own plugin storage, focused on one session.
 function client(texts, focused) {
   const composer = {
     async getDraft(id) { return Object.hasOwn(texts, id) ? texts[id] : null; },
@@ -175,7 +167,6 @@ test('a draft from another client reaches a focused, untouched empty composer in
   assert.equal(serverText('x'), 'written on A');
   assert.equal(textsA.x, 'written on A');
   assert.equal(textsB.x, 'written on A');
-  // Clearing it on B, once it held the draft, still deletes it everywhere.
   textsB.x = '';
   await b.noteDraft(scope, x);
   await b.syncDrafts(scope, () => x);
@@ -192,7 +183,6 @@ test('text typed on a focused client before another client\'s draft arrives stay
   textsA.x = 'written on A';
   await a.noteDraft(scope, x);
   await a.syncDrafts(scope, () => x);
-  // Typed on B after A's edit, not seen by any poll yet when A's draft arrives.
   textsB.x = 'typed on B';
   await b.syncDrafts(scope, () => x);
   await b.syncDrafts(scope, () => x);

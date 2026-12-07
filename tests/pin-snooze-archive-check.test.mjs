@@ -1,11 +1,10 @@
-// Pin and snooze rely on the companion's own archived-session refusal instead of reading the archive flag first.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createController, captureScope, scopeKey } from '../desktop/plugin.js';
 import * as mock from './sdk.mock.mjs';
 
 const UNARCHIVE_FIRST = 'Unarchive this session before pinning or snoozing it.';
-// How the companion's HTTPException(409, "native_session_archived") reaches a plugin: the Webapp's fetch transport throws "<status>: <body>", and Electron's IPC bridge wraps that message.
+// Webapp fetch exposes the HTTP status and body; Electron's IPC bridge wraps that message.
 const REFUSALS = {
 	webapp: '409: {"detail":"native_session_archived"}',
 	electron: 'Error invoking remote method \'hermes:api\': Error: 409: {"detail":"native_session_archived"}'

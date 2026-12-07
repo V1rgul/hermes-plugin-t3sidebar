@@ -22,7 +22,6 @@ afterEach(async () => {
   mock.reset();
 });
 
-// One Codex account at 50% weekly, holding banked resets, read a minute ago.
 const pool = now => ({ generated_at: now, sampler: null, providers: [{ provider: 'openai-codex', label: 'OpenAI Codex', auth: 'ok', history: [], accounts: [{
   id: 'a', label: 'a', plan: 'prolite', priority: 0, fetched_at: now - 60, stale: false, error: null, banked_resets: 2,
   windows: [{ key: 'weekly', label: 'Weekly', window_seconds: 604800, remaining_percent: 50, resets_at: now + 86400 }] }] }] });
@@ -31,13 +30,11 @@ async function openLimits() {
   await tick(); await tick();
   if ($('.su-disclosure')?.getAttribute('aria-expanded') === 'false') await click($('.su-disclosure'));
 }
-// Every redeem response is answered by the test.
 function gatedRedeem() {
   const gate = {};
   mock.control.redeemResult = () => new Promise((resolve, reject) => Object.assign(gate, { resolve, reject }));
   return gate;
 }
-// Holds every usage read in flight until released.
 function holdReads() {
   let release;
   mock.control.usageGate = new Promise(resolve => { release = resolve; });
@@ -52,11 +49,9 @@ test('a page opened again shows the account waiting when an attempt from the pre
   const source = mock.host.state.connectionId.get(), gate = gatedRedeem();
   await click(redeemButton('a')); await click(dialogButton('Use reset'));
   assert.deepEqual(postedAccounts(), ['a']);
-  // Away and back while the request is in transit: the page opened again has read the limits before the outcome.
   await act(async () => mock.switchScope('reopened-away')); await openLimits();
   await act(async () => mock.switchScope(source)); await openLimits();
   assert.equal(redeemButton('a').dataset.state, 'usable');
-  // The old page's request reports a reset that cannot be credited to this activation; the newer read it starts is held.
   const release = holdReads();
   await act(async () => gate.resolve({ status: 'reset', available_count: 1, windows_reset: 2 })); await tick(); await tick();
   assert.equal(redeemButton('a').dataset.state, 'locked', 'the page opened again shows the account waiting for the newer read');

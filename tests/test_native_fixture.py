@@ -1,4 +1,3 @@
-"""The optimized fixture keeps real SQLite stores independent and never erases one."""
 
 from contextlib import closing
 from pathlib import Path
@@ -19,7 +18,6 @@ class NativeFixtureTests(unittest.TestCase):
 
 		with tempfile.TemporaryDirectory(prefix="t3-native-fixture-test-") as directory:
 			root = Path(directory)
-			# Each store is its profile folder's state.db, so every store gets its own folder.
 			with open_persistence(profile_scope(home=root / "reference"), eager=True):
 				pass
 			with closing(sqlite3.connect(root / "reference/state.db")) as reference:

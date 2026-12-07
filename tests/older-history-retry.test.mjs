@@ -1,4 +1,3 @@
-// A failed first "Browse older sessions" request leaves the button in place, so the pane itself can retry.
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';

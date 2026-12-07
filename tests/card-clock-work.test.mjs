@@ -8,7 +8,6 @@ import * as flow from '../desktop/plugin.js';
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, MouseEvent: dom.window.MouseEvent, KeyboardEvent: dom.window.KeyboardEvent, IS_REACT_ACT_ENVIRONMENT: true });
-// A minimal DevTools hook, as the browser benchmark installs: it counts the function components that actually ran in each commit.
 const renders = {};
 const walk = root => {
   const stack = [root];
@@ -34,7 +33,6 @@ afterEach(async () => {
   mock.control.disposers.forEach(dispose => dispose()); mock.reset();
 });
 
-// Cards whose visible time does not change within a few minutes, beside the clock-driven values they do not show: a Done card's age, a waiting card's age and a Snoozed card's precise countdown.
 function fixture(start) {
   const card = (id, title, last_active, extra = {}) => ({ id, title, cwd: '/projects/clock', last_active, source: 'desktop', archived: false, provider: 'openai-codex', input_tokens: 1200, output_tokens: 300, total_tokens: 1500,
     project: { id: 'synthetic:/projects/clock', name: 'clock', icon: '◇', color: null, cwd: '/projects/clock', is_home: false }, ...extra });
@@ -55,7 +53,6 @@ const poll = async () => { await act(async () => mock.queryClient.refetchQueries
 const times = () => ['aged', 'done', 'asking', 'snoozed'].map(id => row(id).querySelector('.sf-time').textContent).join('|');
 
 test('a poll that only moves the clock re-renders no card whose visible time is unchanged; the open Snooze menu still counts down', async () => {
-  // Whole seconds, so minute boundaries fall where the fixture puts them.
   let now = Math.floor(realNow() / 1000) * 1000;
   const start = now / 1000;
   Date.now = () => now;
@@ -65,13 +62,11 @@ test('a poll that only moves the clock re-renders no card whose visible time is 
   assert.match(before, /^3d\|.*Done.*\|.*Input.*\|3d$/, `the fixture shows a stable age, two badges and a rounded countdown (${before})`);
   const previous = mock.queryClient.getQueryData(sessionsKey());
   resetRenders();
-  // The hidden ages (30m, 10m) and the precise countdown cross a minute; nothing shown changes.
   now += 61_000;
   await poll();
   assert.equal(mock.queryClient.getQueryData(sessionsKey()), previous, 'the poll exercises structural sharing');
   assert.equal(times(), before);
   assert.equal(cardRenders(), 0, 'no card re-rendered for values it does not show');
-  // Opening the Snooze menu shows the precise countdown of the current poll, and later polls keep it current while only that card renders.
   const trigger = row('snoozed').querySelector('[aria-label="Snooze session"]');
   await act(async () => trigger.click()); await tick();
   const info = () => document.querySelector('.sf-snooze-remaining')?.textContent;
@@ -83,14 +78,12 @@ test('a poll that only moves the clock re-renders no card whose visible time is 
   assert.equal(info(), '2d 16h 10min left', 'the open menu follows the poll');
   assert.equal(row('snoozed').querySelector('.sf-snooze-time').textContent, '3d');
   assert.equal(cardRenders(), 1, 'only the menu owner re-rendered');
-  // A Done card read again shows its age as of the current poll, not the one it last rendered with.
   resetRenders();
   await act(async () => mock.queryClient.setQueryData(sessionsKey(), data => ({ ...data, sessions: data.sessions.map(item => item.id === 'done' ? { ...item, unread: false } : item) })));
   await tick();
   assert.equal(row('done').querySelector('.sf-time').textContent, flow.relative(start - 30 * 60 - 10, now / 1000));
   assert.equal(row('done').querySelector('.sf-time').textContent, '32m');
   assert.ok(cardRenders() >= 1);
-  // And the age gives way to a badge again when the card becomes Done.
   await act(async () => mock.queryClient.setQueryData(sessionsKey(), data => ({ ...data, sessions: data.sessions.map(item => item.id === 'aged' ? { ...item, unread: true } : item) })));
   await tick();
   assert.match(row('aged').querySelector('.sf-time').textContent, /Done/);

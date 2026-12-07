@@ -1,9 +1,3 @@
-"""hermes-t3sidebar metadata, native listings and sanctioned native deletion.
-
-The host mounts ``router`` in its authenticated /api/plugins/hermes-t3sidebar namespace.
-This module is self-contained because Hermes loads it directly via importlib.
-"""
-
 import asyncio
 import dataclasses
 import importlib.util
@@ -28,7 +22,7 @@ log = logging.getLogger(__name__)
 
 
 def _load_sibling(name, filename):
-	# Dashboard loads this file directly, without a reliable package name. Load exactly our fixed sibling modules; no request or profile value controls code.
+	# Hermes loads this file by path without a package context; keep dynamic imports independent of request and profile data.
 	spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / filename)
 	assert spec is not None and spec.loader is not None
 	module = importlib.util.module_from_spec(spec)
@@ -47,17 +41,16 @@ gateway_processes = _load_sibling("hermes_t3sidebar_gateway_processes", "gateway
 
 
 def session_db_path() -> Path:
-	"""The served profile's session store: routes run inside the host's profile scope, where Hermes's home is that profile's home."""
 	from hermes_constants import get_hermes_home
 
 	return get_hermes_home() / "state.db"
 
 
 def open_session_db(profile):
-	"""The served profile's session store through Hermes's public storage interface, always read-only. ``profile`` is already asserted to be the served one by every caller; any failure to open is a generic 503."""
+	# The host enters the served profile scope before dispatch; profile is an assertion, not a store selector.
 	path = session_db_path()
 	try:
-		# Hermes creates and migrates the store when the profile's gateway starts; an empty file was never initialized.
+		# An empty SQLite file means Hermes has not initialized the profile store.
 		if path.stat().st_size == 0:
 			raise sqlite3.OperationalError("uninitialized session store")
 		return native_store.NativeStore(path)
@@ -66,7 +59,6 @@ def open_session_db(profile):
 
 
 def authority_store_path(authority):
-	"""The state.db of the store an authority was built with, or None when its provider keeps no such file."""
 	from persistence_assembly import store_location
 
 	path = store_location(authority.persistence.scope)
@@ -74,7 +66,7 @@ def authority_store_path(authority):
 
 
 def handle_store_path(handle):
-	"""The state.db a store handle reads, or None: a storage interface handle (what Hermes agents hold as ``_session_db``) names it by its scope and has no ``db_path``; the plugin's own reader names its file."""
+	# Hermes agents hold a Persistence handle as _session_db, not a reader with db_path.
 	from persistence_assembly import Persistence, store_location
 
 	path = store_location(handle.scope) if isinstance(handle, Persistence) else getattr(handle, "db_path", None)
@@ -82,7 +74,6 @@ def handle_store_path(handle):
 
 
 def default_history_db_path(profile) -> Path:
-	# usage_history opens it strictly read-only.
 	return session_db_path()
 
 
@@ -93,14 +84,11 @@ def default_limits_path() -> Path:
 
 
 def ensure_limits_sampler():
-	"""Start (once per process and profile home) the 5-minute limits sampler; returns the running sampler.
-
-	Started from Desktop's routine sidebar polls rather than at import, so the thread inherits the request's profile and secret scope, and test imports of this module never reach live credentials.
-	"""
+	# Start inside a request so the thread inherits its profile and secret scope; imports must not access live credentials.
 	return usage_limits.start_limits_sampler(usage_limits.LimitsStore(default_limits_path()))
 
 
-# The completion ledger's definition. session_drafts keeps an identical copy: it is loaded by file path, outside any package, so it cannot import the ledger.
+# Keep this ID format in sync with session_drafts; that module is loaded outside a package.
 SESSION_ID_PATTERN = _completion_module.SESSION_ID_PATTERN
 SessionId = Annotated[str, PathParameter(pattern=SESSION_ID_PATTERN, max_length=256)]
 
@@ -125,8 +113,7 @@ class SessionAction(BaseModel):
 	def numeric_timestamp(cls, value, info):
 		if value is None:
 			return value
-		# Reject booleans and numeric strings; avoid non-finite values appearing
-		# inside FastAPI's JSON validation error payload (JSON cannot encode NaN).
+		# Raise HTTPException directly: FastAPI can echo a rejected non-finite input in a validation error it cannot JSON-encode.
 		try:
 			valid = type(value) in (int, float) and math.isfinite(value)
 		except (OverflowError, TypeError):
@@ -158,7 +145,7 @@ class SessionAction(BaseModel):
 
 
 class SessionDelete(BaseModel):
-	"""Keep the entire confirmed request unchanged after an ambiguous response."""
+	"""Retry an ambiguous response with the entire confirmed payload unchanged to match the native receipt."""
 	model_config = ConfigDict(extra="forbid", strict=True)
 
 	request_id: str = Field(pattern=SESSION_ID_PATTERN, min_length=1, max_length=256)
@@ -169,7 +156,7 @@ class SessionDelete(BaseModel):
 class BankedResetRedeem(BaseModel):
 	model_config = ConfigDict(extra="forbid", strict=True)
 
-	# The account is an id as listed by /usage/limits. Codex picks which banked credit is spent; an Anthropic reset is named by its grant id.
+	# Account IDs come from /usage/limits; Codex selects the credit, while Anthropic needs a grant ID.
 	provider: Literal["openai-codex", "anthropic"]
 	account: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
 	grant: str | None = Field(default=None, pattern=r"^[a-z0-9_-]{1,40}$")
@@ -179,20 +166,19 @@ class DraftChange(BaseModel):
 	model_config = ConfigDict(extra="forbid")
 
 	session_id: str = Field(pattern=SESSION_ID_PATTERN, max_length=256)
-	# Blank text deletes the draft.
+	# Blank text is the draft deletion signal.
 	text: Annotated[str, Field(strict=True, max_length=session_drafts.MAX_TEXT_LENGTH)]
-	# The folder a new session reopens this draft in when its own session has no stored history; absent keeps the stored one.
+	# Used when reopening without session history; omission preserves the draft's stored folder.
 	cwd: Annotated[str, Field(strict=True, min_length=1, max_length=4096)] | None = None
-	# When the edit happened, by the client's clock; only its distance to sent_at is used.
+	# edited_at and sent_at are epoch seconds on the same client clock; only their difference matters.
 	edited_at: float = Field(allow_inf_nan=False)
 
 
 class DraftSync(BaseModel):
 	model_config = ConfigDict(extra="forbid")
 
-	# The cursor returned by the previous sync; 0 asks for every draft.
+	# Use the cursor from the last sync, or 0 for a full sync.
 	since: Annotated[int, Field(strict=True, ge=0)]
-	# The client's clock when sending.
 	sent_at: float = Field(allow_inf_nan=False)
 	changes: list[DraftChange] = Field(default_factory=list, max_length=200)
 
@@ -200,7 +186,7 @@ class DraftSync(BaseModel):
 class SessionTitle(BaseModel):
 	model_config = ConfigDict(extra="forbid", strict=True)
 
-	# Core enforces its own maximum; this only bounds the request.
+	# The request cap is not Hermes's title limit.
 	title: str = Field(min_length=1, max_length=1024)
 
 
@@ -238,30 +224,19 @@ class FlowState(BaseModel):
 
 
 def default_state_path() -> Path:
-	# Resolve on each request, not import: Hermes can scope the active home
-	# with contextvars when dispatching to a profile's plugin namespace.
+	# Hermes sets the profile home in a request context variable; do not cache it at import.
 	from hermes_constants import get_hermes_home
 
 	return get_hermes_home() / "plugin-data" / "hermes-t3sidebar" / "state.sqlite3"
 
 
 class HermesT3SidebarStore:
-	"""Short-lived per-operation connections; SQLite serializes writers.
-
-	Current-schema reads with no due wake use a read-only snapshot. Migrations,
-	mutations and due sweeps serialize in an IMMEDIATE transaction and recheck
-	time/state there. Exact wake acknowledgments never sweep other snoozes.
-	Wake eligibility uses UTC epoch seconds even after the app/backend closed.
-	"""
-
 	def __init__(self, path: Path, clock: Callable[[], float] = time.time):
 		self.path = Path(path)
 		self.clock = clock
 
 	def state(self) -> dict:
-		# Probe the complete current schema and rows in ONE read-only snapshot.
-		# An established, not-due GET must not queue behind an unrelated writer.
-		# Close the reader before escalating: never upgrade a stale read snapshot.
+		# A normal GET must not queue behind a writer; close the read snapshot before escalating rather than upgrading it.
 		if self.path.is_file():
 			connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
 			connection.row_factory = sqlite3.Row
@@ -275,7 +250,6 @@ class HermesT3SidebarStore:
 					completions = CompletionStore.read(connection)
 					runs = CompletionStore.read_runs(connection)
 				except sqlite3.OperationalError as exc:
-					# Only absent/legacy schema needs a writer; do not hide IO/lock errors.
 					if not str(exc).startswith(("no such table:", "no such column:")):
 						raise
 				else:
@@ -290,13 +264,12 @@ class HermesT3SidebarStore:
 		return self._transaction()
 
 	def organized_ids(self) -> tuple:
-		"""The sorted ids of organised and completed sessions, with the same schema and due-wake handling as state(), without building it."""
 		if self.path.is_file():
 			connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
 			try:
 				connection.execute("BEGIN")
 				try:
-					# woke_at and the run columns are probed, not used: a store that needs a migration still gets it from this request, as from state().
+					# Probe even unused columns so this lighter read still triggers the same migrations as state().
 					rows = connection.execute("SELECT session_id, state, wake_at, woke_at FROM session_metadata").fetchall()
 					completed = [sid for (sid,) in connection.execute("SELECT session_id FROM session_completions")]
 					connection.execute("SELECT started_at, ended_at, pending FROM session_runs LIMIT 0").fetchall()
@@ -326,10 +299,7 @@ class HermesT3SidebarStore:
 		return result
 
 	def forget(self, session_ids) -> None:
-		"""Drop the organisation, Done marker and turn start of sessions whose native deletion was verified.
-
-		Delivery receipts stay, so a replayed end of their turns still cannot bring a Done back. Creates neither the store nor a table.
-		"""
+		"""Retain delivery receipts so replayed turn ends cannot bring back a deleted session's Done marker."""
 		if not all(is_session_id(sid) for sid in session_ids):
 			raise ValueError("invalid session id")
 		if not session_ids or not self.path.is_file():
@@ -360,8 +330,7 @@ class HermesT3SidebarStore:
 		connection.row_factory = sqlite3.Row
 		try:
 			connection.execute("BEGIN IMMEDIATE")
-			# Capture time after acquiring the lock, so a queued snooze cannot
-			# become invalid while waiting and still be committed as future.
+			# A snooze can become due while waiting for the writer lock.
 			now = float(self.clock())
 			if not math.isfinite(now):
 				raise ValueError("clock must return a finite UTC epoch timestamp")
@@ -383,15 +352,11 @@ class HermesT3SidebarStore:
 					)
 				)
 			""")
-			# Additive migration preserves existing organization and constraints.
-			# The same writer lock serializes concurrent first requests/upgrades.
 			columns = {row["name"] for row in connection.execute("PRAGMA table_info(session_metadata)")}
 			if "woke_at" not in columns:
 				connection.execute("ALTER TABLE session_metadata ADD COLUMN woke_at REAL")
 			CompletionStore.ensure_schema(connection)
-			# updated_at is the wake instant, not the time somebody next opens
-			# Desktop. Reading late does not change effective wake chronology.
-			# Acknowledgment must not materialize a different, newly due snooze.
+			# Polling late must not reorder wakes; acknowledging one marker must not materialize another.
 			if body is None or body.action not in ("ack_wake", "ack_done"):
 				connection.execute("""
 					UPDATE session_metadata
@@ -422,8 +387,7 @@ class HermesT3SidebarStore:
 						wake_at = ?, woke_at = NULL, updated_at = ? WHERE session_id = ?
 					""", (body.wake_at, now, session_id))
 				elif body.action == "ack_wake":
-					# Compare-and-clear: a delayed read cannot acknowledge a newer wake.
-					# Do not create absent rows or alter organization/updated_at.
+					# A delayed acknowledgment must not clear a newer wake.
 					connection.execute("""
 						UPDATE session_metadata SET woke_at = NULL
 						WHERE session_id = ? AND woke_at = ?
@@ -456,22 +420,20 @@ def served_profile():
 
 
 def running_subagent_count(records):
-	"""Reduce a native, ownership-qualified live roster; missing status is not zero."""
 	if not isinstance(records, list) or any(not isinstance(row, dict) or not isinstance(row.get("status"), str) for row in records):
 		return None
 	return sum(row["status"] == "running" for row in records)
 
 
 def standalone_subagent_count(server, row, snapshot, db, home):
-	# Reuse ONLY the object admitted by the native exact-home snapshot. A runtime
-	# replacement/rebuild must not lend its parent's children to a stale row.
+	# A replaced runtime must not lend its children to a stale exact-home snapshot.
 	try:
 		from gateway.session_ancillary import subagent_records
 
 		session, parent = snapshot
 
 		def admitted_db():
-			# Called only under the registry lock, before and after native IO.
+			# Caller must hold the registry lock.
 			if (server._sessions.get(row["id"]) is not session or session.get("_finalized")
 				or parent is None or session.get("agent") is not parent
 				or session.get("session_key") != row["session_key"]
@@ -489,20 +451,18 @@ def standalone_subagent_count(server, row, snapshot, db, home):
 			owner_db = admitted_db()
 		if owner_db is None:
 			return None
-		# Native lineage reads may wait for token flushing. Never hold the global
-		# registry lock across them, and retain the actual DB object's fallback identity.
+		# Lineage reads can wait for token flushing; release the registry lock and keep the original DB handle for native fallback ownership.
 		count = running_subagent_count(subagent_records(parent, session_id=row["session_key"],
 			session_db=owner_db, route=row["id"], include_fallback_evicted=True))
 		with server._sessions_lock:
 			return count if admitted_db() is owner_db else None
 	except Exception as exc:
-		# Older cores, stale objects and failed projections are unknown per row.
 		log.debug("Running subagent count unavailable (%s)", type(exc).__name__)
 		return None
 
 
 def subagent_run(record):
-	"""Delegated subagent runs are never sidebar conversations. Desktop's lazy watch session on a child puts it in the runtime registry, while native listings hide it by the same `model_config._delegate_from` marker (worker children also store source `subagent`)."""
+	"""Desktop can register a lazy watch runtime for a child that native listings hide via _delegate_from."""
 	if not record:
 		return False
 	if str(record.get("source") or "").strip().lower() == "subagent":
@@ -517,7 +477,6 @@ def subagent_run(record):
 
 
 def stored_rows(db, session_ids):
-	"""Exact stored rows by id through Hermes's public ``get_session``, one read each; missing ids are absent. Only plain session columns are read from them: the list's own query carries preview and recency."""
 	rows = {}
 	for sid in dict.fromkeys(sid for sid in session_ids if sid):
 		row = db.get_session(sid)
@@ -527,17 +486,17 @@ def stored_rows(db, session_ids):
 
 
 def runtime_retired(db, row):
-	"""A missing row can be an unsaved draft; only native retirement proves deletion."""
+	"""A missing stored row can be an unsent draft, not a deletion."""
 	return any(db.retired_session(sid) for sid in {row.get("session_key"), row.get("id")} if sid)
 
 
-# Manual /compress holds a session busy without a native turn or plugin hook, and records no start time. Remember when this process first saw each compaction so its Working time is shown and continuous; keyed by home and runtime id, and owned by the session object observed.
+# Manual /compress can mark a standalone runtime busy without a turn, hook, or start timestamp.
 _compression_lock = threading.Lock()
 _compression_seen: dict[tuple[str, str], tuple[int, float]] = {}
 
 
 def runtime_compression_started_at(home, sid, session, compressing, now=None):
-	"""First observation of the session's current manual compaction, or None. Call once per snapshot row."""
+	"""Call even during a native turn so an ended manual compaction does not leave a stale start time."""
 	key = (str(home), sid)
 	with _compression_lock:
 		if not compressing:
@@ -550,14 +509,13 @@ def runtime_compression_started_at(home, sid, session, compressing, now=None):
 
 
 def forget_compressions(home, present):
-	"""Drop compaction observations for runtime ids absent from this home's snapshot."""
 	with _compression_lock:
 		for key in [key for key in _compression_seen if key[0] == str(home) and key[1] not in present]:
 			del _compression_seen[key]
 
 
 def runtime_awaits_processes(session):
-	"""Native predicate: a background process this session started (notify_on_complete or watch_patterns) is running, or its notice is still on the way back into the session. Plain background servers that never report back do not count. Unknown is None."""
+	"""The native predicate includes undelivered notices, not just running processes."""
 	try:
 		from tui_gateway.session_notifications import _session_owns_pending_process_notification
 
@@ -566,12 +524,11 @@ def runtime_awaits_processes(session):
 		return None
 
 
-# The automatic compaction heartbeat stamps the agent's activity with these descriptions under the agent.compression provenance while it runs. Stopping writes "completed" or "failed" under the same provenance, and the next ordinary activity replaces it, so neither counts.
+# The compaction heartbeat also uses agent.compression for terminal activity, so provenance alone is not a busy signal.
 _COMPACTION_RUNNING = frozenset({"context compression started", "context compression in progress"})
 
 
 def runtime_compacting(session, agent):
-	"""Manual /compress (session flag) or an automatic compaction whose heartbeat is still running on the live agent. Call under the registry lock."""
 	if session.get("_manual_compress_active"):
 		return True
 	provenance = getattr(agent, "_last_activity_provenance", None)
@@ -580,10 +537,7 @@ def runtime_compacting(session, agent):
 
 
 def runtime_turn_started_at(session):
-	"""Native in-flight turn start (Desktop's own elapsed-timer source), never a retained failed turn.
-
-	Call under the registry lock. Unlike the plugin hook, this exists before ``message.start`` is emitted, so the runtime refresh that reveals Working already carries it.
-	"""
+	"""Read under the registry lock; Hermes sets this before message.start and can retain failed turns."""
 	turn = session.get("inflight_turn")
 	if not isinstance(turn, dict) or turn.get("status") == "error":
 		return None
@@ -594,11 +548,7 @@ def runtime_turn_started_at(session):
 
 
 def runtime_session_facts(session):
-	"""Copy only per-session display evidence, never history, prompts or credentials.
-
-	Call under the registry lock; native route/default resolution and catalog IO
-	happen later, against this copy, with ownership revalidated before publication.
-	"""
+	"""Capture under the registry lock so route and catalog I/O can run outside it on display-only data."""
 	facts = {key: session[key] for key in ("session_key", "source", "cwd", "explicit_cwd", "profile_home") if key in session}
 	for key, fields in (("model_override", ("model", "provider")),
 		("pending_model_switch", ("display_model", "display_provider")),
@@ -614,12 +564,10 @@ def runtime_session_facts(session):
 
 
 def runtime_display_metadata(server, facts, projects, owners=None):
-	"""``owners``, when given, is project_owners(projects) prepared once for the request's runtime rows."""
 	item: dict = {"cwd": None, "project": None, "provider": None}
 	if "cwd" in facts:
 		cwd = facts["cwd"]
-		# Desktop's implicit launch directory is not a chosen workspace. A
-		# missing cwd is unknown; an explicit empty/null cwd is detached/Home.
+		# Desktop can report an implicit launch directory for Home; missing cwd is unknown, but an explicit empty cwd means Home.
 		if facts.get("source") == "desktop" and facts.get("explicit_cwd") is False:
 			cwd = None
 		if cwd is None or isinstance(cwd, str):
@@ -627,30 +575,26 @@ def runtime_display_metadata(server, facts, projects, owners=None):
 			item["project"] = card_project(item["cwd"], projects, owners)
 			item["project"].setdefault("is_home", False)
 	try:
-		# Never pass the real agent or call _session_info: that broad projection
-		# reads prompts, credentials and process-wide workspace defaults.
+		# Do not use the real agent or _session_info here: that projection can read prompts, credentials and process-wide workspace defaults.
 		snapshot = {**facts, "agent": SimpleNamespace(**facts["agent"])}
 		item["provider"] = provider_name(server._live_session_identity(snapshot)[1])
 	except Exception:
-		# Older cores may lack the read helper. Explicit evidence is still safe;
-		# a failed default resolver is unknown, never a model-name inference.
 		candidates = (facts["pending_model_switch"].get("display_provider"),
 			facts["_metadata_mirror"].get("provider"), facts["agent"].get("provider"),
 			facts["model_override"].get("provider"))
-		# A higher-priority automatic/unknown selection masks older evidence.
+		# An explicit auto selection masks lower-priority provider evidence.
 		item["provider"] = provider_name(next((value for value in candidates
 			if isinstance(value, str) and value.strip()), None))
 	return item
 
 
 def runtime_message_count(live_count, stored_count=None):
-	# Do not let a lazy resume's empty in-memory history erase persisted history.
+	# Hermes can leave in-memory history empty on lazy resume.
 	counts = [value for value in (live_count, stored_count) if type(value) is int and value >= 0]
 	return max(counts) if counts else None
 
 
 def require_actor(request, actor, home, capability, *, missing):
-	"""The profile boundary of every native entry point: an actor whose profile path is absolute and resolves to the served ``home``, a native HTTP grant (when the request carries one) for that same home, and ``capability``. A missing actor is refused with ``missing``, a (status, code) pair each caller keeps as its contract; the other refusals are 403."""
 	if actor is None:
 		raise HTTPException(*missing)
 	owner = Path(actor.profile_id)
@@ -664,15 +608,12 @@ def require_actor(request, actor, home, capability, *, missing):
 
 
 def standalone_runtime(request, profile, actor):
-	# Version-sensitive standalone seam: use ONLY this process's already-loaded
-	# server and the native exact-home snapshot, never import a fresh registry or
-	# dispatch the unqualified legacy RPC. Authentication still comes from core.
+	# A fresh registry cannot see another process's chats, and legacy session.active_list is not profile-scoped.
 	import sys
 	from hermes_constants import get_hermes_home
 
 	home = get_hermes_home().resolve()
-	# The installed standalone resolver does not check a native grant's home
-	# (its authority-backed branch does), so the guard retains that boundary here too.
+	# Core checks a native grant's home only in the authority-backed branch.
 	require_actor(request, actor, home, "session:read", missing=(503, "session_authority_unavailable"))
 	server = sys.modules.get("tui_gateway.server")
 	if server is None:
@@ -684,7 +625,7 @@ def standalone_runtime(request, profile, actor):
 
 	def profile_home(name):
 		resolved = server._profile_home(name)
-		# Native None means the launch home, not an unresolved profile.
+		# _profile_home uses None for the launch profile, but _own_profile_read requires an explicit path.
 		return Path(server._launch_home()) if resolved is None else resolved
 
 	def admitted(sid, session, parent, key):
@@ -703,10 +644,9 @@ def standalone_runtime(request, profile, actor):
 			turn_starts[(sid, key)] = runtime_turn_started_at(session)
 			compressing[(sid, key)] = bool(session.get("_manual_compress_active"))
 			compacting[(sid, key)] = runtime_compacting(session, parent)
-		# The native mapper can read titles from SQLite. It must run outside
-		# the global registry lock, just like catalog/default-route/lineage IO.
+		# The native mapper can read titles from SQLite; do not hold the global registry lock across it.
 		item = server._session_live_item(sid, session, current)
-		# The native predicate refreshes detached processes and takes registry locks of its own.
+		# The predicate refreshes detached processes under its own registry locks.
 		awaiting[(sid, key)] = runtime_awaits_processes(session)
 		with server._sessions_lock:
 			if (not admitted(sid, session, parent, key) or item["session_key"] != key
@@ -716,8 +656,6 @@ def standalone_runtime(request, profile, actor):
 		parents[(item["id"], key)] = (session, parent)
 		return item
 
-	# Adapt only the native launch sentinel; capture metadata during the same
-	# exact-home native mapping, never walk another registry.
 	scoped_server = SimpleNamespace(_profile_home=profile_home, _launch_home=server._launch_home,
 		_sessions_lock=server._sessions_lock, _sessions=server._sessions, _session_live_item=live_item)
 	snapshot = _own_profile_read(scoped_server, {"jsonrpc": "2.0", "id": "hermes-t3sidebar-runtime",
@@ -728,7 +666,6 @@ def standalone_runtime(request, profile, actor):
 	forget_compressions(home, {row["id"] for row in rows})
 	if not rows:
 		return {"sessions": []}
-	# Persisted source facts win; native empty drafts have no DB row yet, so retain their source captured during the same exact-home native mapping.
 	db = open_session_db(profile)
 	try:
 		if Path(db.db_path).resolve().parent != home:
@@ -743,6 +680,7 @@ def standalone_runtime(request, profile, actor):
 			identity = (row["id"], row["session_key"])
 			captured = facts[identity]
 			record = stored.get(row["session_key"])
+			# Unsent drafts have no stored source; their provenance comes from the admitted native snapshot.
 			source = record.get("source") if record is not None else captured.get("source")
 			if not isinstance(source, str) or not source.strip():
 				raise HTTPException(503, "standalone_session_source_unavailable")
@@ -753,9 +691,6 @@ def standalone_runtime(request, profile, actor):
 				row.get("message_count") if captured["history_known"] else None,
 				record.get("message_count") if record else None)
 			metadata = runtime_display_metadata(server, captured, projects, owners)
-			# Native legacy previews may contain pending prompts. Runtime needs
-			# liveness/identity only; do not return that text or any extra fields.
-			# Compaction is transparent: a turn's own compaction keeps its native start, and a manual one counts from when it was first seen. Called even under a native turn, so a compaction that ends meanwhile is forgotten.
 			compaction_started_at = runtime_compression_started_at(
 				home, row["id"], parents[identity][0], compressing.get(identity, False))
 			item["turn_started_at"] = turn_starts.get(identity) or compaction_started_at
@@ -763,13 +698,12 @@ def standalone_runtime(request, profile, actor):
 			item["compacting"] = compacting.get(identity, False)
 			item["running_subagents"] = standalone_subagent_count(server, row,
 				parents[identity], db, home)
-			# All catalog/default-route/lineage IO ran outside the registry lock.
-			# An object/owner/identity change cannot publish stale workspace picks.
 			session, parent = parents[identity]
 			with server._sessions_lock:
 				valid = (admitted(row["id"], session, parent, row["session_key"])
 					and runtime_session_facts(session) == captured)
 			item.update(metadata if valid else {"cwd": None, "project": None, "provider": None})
+			# Native legacy previews can include unsent prompts.
 			visible.append({**item, "preview": "", "source": source.strip().lower()})
 		return {"sessions": visible}
 	finally:
@@ -777,7 +711,6 @@ def standalone_runtime(request, profile, actor):
 
 
 def authority_runtime_rows(db_path, rows):
-	"""Read only the admitted authority's store, never another runtime registry."""
 	INTERNAL_LISTING_SOURCES = usage_history.internal_listing_sources()
 
 	with_db = native_store.NativeStore(db_path)
@@ -808,16 +741,12 @@ RUNTIME_FIELDS = frozenset({"id", "session_key", "status", "current", "last_acti
 
 
 def authority_activity(authority, ref, owed, db_path):
-	"""``(awaiting_processes, compacting)`` of one in-process authority session; None for what is unknown.
-
-	The session's agent is looked up like native ``process.list``: in a worker thread, under its event lock. Call it only after the native subagent read admitted the session, which also refuses a managed worker, whose agent lives in another interpreter. ``owed`` is what the gateway still owes (``gateway_processes``), or None when unknown. A process belongs to the session as native ``process.list`` decides it, by its route key and its spawning owner: the route keeps another profile's identical session id out. Keys are the route and the current physical id, owners the task ids the live agent spawned under and the current physical id; when none of these matches, the compression lineage of that id is added to both, as native ``_ownership`` does since Hermes 0.23.6: a process keeps the stored id it was spawned under, so it outlives both a rotating compression and the eviction of the agent that remembered its owner, while reset and branch predecessors stay out. The lineage is read only then, because an owed process is rare and most rows match or owe nothing.
-	"""
+	"""Call only after an admitted native subagent read; that read rejects stale routes and managed workers in other interpreters."""
 	from gateway.session_ancillary import locked_projection, physical_target
 
 	def owners():
 		live, target = authority.sessions[ref.session_id], physical_target(authority, ref)
 		agent = authority.agent(ref)
-		# A cached agent of another conversation must not lend its processes or activity.
 		if agent is not None and getattr(agent, "session_id", None) != target:
 			return None
 		return {live.route, target}, {*getattr(agent, "_process_owner_task_ids", ()), target} - {None, ""}, target, agent
@@ -832,6 +761,7 @@ def authority_activity(authority, ref, owed, db_path):
 	def owns():
 		return any(key in keys and owner in ids for key, owner in owed)
 
+	# Processes retain their spawning ID after rotating compaction; only query lineage for an owed process that misses the cheap match.
 	if owed and not owns():
 		with native_store.NativeStore(db_path) as db:
 			lineage = set(db.compression_lineage(target))
@@ -840,8 +770,7 @@ def authority_activity(authority, ref, owed, db_path):
 
 
 async def native_runtime(request, profile):
-	# Hosted admission carries no parent actor/authority or same-process chats.
-	# Do not invent a principal or probe private loopbacks from the plugin host.
+	# A hosted plugin receives admission, not the parent actor or its live session state.
 	if getattr(request.state, "hosted_http_authenticated", False) is True:
 		raise HTTPException(503, "session_authority_unavailable")
 	from hermes_cli.web_server_sessions import _session_mutation_context
@@ -850,34 +779,30 @@ async def native_runtime(request, profile):
 
 	authority, actor = _session_mutation_context(request, profile)
 	if authority is None:
-		# Copy the profile context into the worker; no new registry, loop or DB
-		# authority is created. Native mapper/lineage waits must not stall HTTP.
+		# to_thread preserves the profile context while keeping native mapper and lineage I/O off the event loop.
 		return await asyncio.to_thread(standalone_runtime, request, profile, actor)
 	from hermes_constants import get_hermes_home
 
 	home = get_hermes_home().resolve()
 	db_path = authority_store_path(authority)
-	# The authority's store is checked before the actor's capability: a foreign authority is a profile mismatch whatever the actor may do.
 	if authority.profile_id != str(home) or db_path is None or db_path.parent != home:
 		raise HTTPException(403, "profile_mismatch")
 	require_actor(request, actor, home, "session:read", missing=(403, "profile_mismatch"))
-	# Narrow the native actor instead of naming its class, which Hermes renamed (Principal -> SessionActor) without an alias.
+	# Copy the actor without depending on its concrete class name, which varies across Hermes versions.
 	reader = dataclasses.replace(actor, capabilities=frozenset({"session:read"}))
 	connection = SimpleNamespace(authority=authority, actor=reader)
 	value = await active_list(connection, None, {})
 	value["sessions"] = await asyncio.to_thread(authority_runtime_rows, db_path, value["sessions"])
 	try:
-		# On the loop, which owns the gateway's watcher set.
+		# The gateway's watcher set belongs to the event loop.
 		owed = gateway_processes.owed_processes(authority.runner)
 	except Exception as exc:
-		# Unknown, never idle.
 		owed = None
 		log.debug("Gateway process watchers unavailable (%s)", type(exc).__name__)
-	# One row after another, deliberately: the worker thread asyncio.to_thread starts for a read cannot be cancelled, so concurrent rows would need a drain that also survives a later cancellation of the request. Two such designs failed review, the gain was only measured with a 50 ms stub read, and each request held up to four executor threads.
+	# Worker reads outlive cancellation; parallel rows would need cancellation-safe draining and tie up more executor threads per request.
 	for row in value["sessions"]:
-		# Unknown until read below; unknown never means idle.
 		row["running_subagents"] = row["awaiting_processes"] = row["compacting"] = None
-		# Authority rows carry no turn start; Desktop falls back to the hook-recorded open turn.
+		# Authority rows omit the turn start; Desktop uses the hook-recorded time.
 		row["turn_started_at"] = None
 		try:
 			from gateway.session_ancillary import read
@@ -885,12 +810,8 @@ async def native_runtime(request, profile):
 			ref = SessionRef(reader.profile_id, row["id"])
 			projection = await read(connection, ref, {"session_id": row["id"], "profile": profile}, kind="subagents")
 			row["running_subagents"] = running_subagent_count(projection.get("subagents"))
-			# Only after the native read authorized this session for the reader and refused a stale route or a managed worker (see authority_activity).
 			row["awaiting_processes"], row["compacting"] = await asyncio.to_thread(authority_activity, authority, ref, owed, db_path)
 		except Exception as exc:
-			# Unsupported worker projections, stale generations, missing seams or
-			# authority failures cannot turn unknown into idle or retain an old count.
-			# Cancellation (BaseException) still cancels the request.
 			log.debug("Runtime projection unavailable (%s)", type(exc).__name__)
 	return value
 
@@ -900,7 +821,6 @@ LIST_FIELDS = frozenset({"id", "source", "archived", "resolved_id", "title", "pr
 
 
 def card_projects(store_path):
-	"""Read the catalog beside this session store once, without opening the store, schema initialization or home lookup."""
 	if store_path is None:
 		return []
 	path = Path(store_path).resolve().parent / "projects.db"
@@ -909,7 +829,6 @@ def card_projects(store_path):
 	try:
 		from hermes_cli.projects_db import list_projects
 	except ImportError:
-		# A core without this helper still lists every chat, just without registered projects.
 		return []
 	try:
 		connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
@@ -919,28 +838,24 @@ def card_projects(store_path):
 		finally:
 			connection.close()
 	except sqlite3.Error:
-		# Missing/legacy/unreadable catalogs must not trigger migrations or hide chats.
+		# Sidebar reads must not migrate a legacy project catalog.
 		return []
 
 
 def project_owners(projects):
-	"""Every registered folder with its project, longest first, so the first owner of a path is the one project_for_path picks; prepare it once per request."""
-	# A stable sort keeps catalog order among equally long folders, as max() did.
+	# Cache native longest-folder precedence once per request; stable ties match project_for_path.
 	return sorted(((folder.path, project) for project in projects for folder in project.folders), key=lambda owner: -len(owner[0]))
 
 
 def card_project(cwd, projects, owners=None):
-	"""``owners``, when given, is project_owners(projects) prepared by the caller for many cards."""
 	if not isinstance(cwd, str) or not cwd.strip():
 		return {"id": "__no_project__", "name": "Home", "icon": None, "color": None, "cwd": None, "is_home": True}
 	try:
 		from hermes_cli.projects_db import _normalize_path
 	except ImportError:
-		# Without Hermes's own normalizer no folder can be proven to own this one: show it unregistered rather than guess.
 		target = cwd.strip()
 		return {"id": target, "name": Path(target).name or target, "icon": None, "color": None, "cwd": target}
 	target = _normalize_path(cwd)
-	# Match project_for_path's longest owning folder, including secondary folders, and its descendant test: either the OS separator or "/".
 	for folder, project in (project_owners(projects) if owners is None else owners):
 		if target == folder or any(target.startswith(folder.rstrip("/\\") + separator) for separator in (os.sep, "/")):
 			return {"id": project.id, "name": project.name, "icon": project.icon, "color": project.color, "cwd": folder}
@@ -971,26 +886,22 @@ def card_provider(config):
 
 
 def card_billing_providers(db, session_ids):
-	"""Read main-loop route evidence, never auxiliary model usage."""
 	result = {}
 	try:
-		# One JSON parameter, as in card_subagent_usage, has no bound-variable limit to batch around.
+		# An empty task denotes main-loop usage; json_each avoids SQLite's bind-variable limit here and in the subtree queries.
 		rows = db.connection.execute("SELECT DISTINCT session_id, billing_provider FROM session_model_usage WHERE task = '' AND session_id IN (SELECT value FROM json_each(?))",
 			(json.dumps(sorted(session_ids)),))
 		for sid, value in rows:
 			if provider := provider_name(value):
 				result.setdefault(sid, set()).add(provider)
 	except sqlite3.Error:
-		# Older stores may have no task-attributed usage table; unknown is safer than a guess.
+		# Older Hermes stores may lack task-attributed usage.
 		return {}
 	return result
 
 
 def card_subagent_usage(db, seed_ids):
-	"""Delegated subagent sessions below each seed, with their stored token counters: {seed: {child_id: (input, output)}}.
-
-	Mirrors native cascade deletion (`_collect_delegate_child_ids`): a delegate's row names its spawning session in `parent_session_id` and carries the `_delegate_from` marker, which nested delegates and a subagent's own compression continuations (they inherit `model_config` verbatim) also carry, so following only marked children of a seed reaches every subagent segment without entering the conversation's branch/reset forks. One recursive read per batch walks the parent index instead of scanning each card's marker.
-	"""
+	"""Walk marked child edges in one indexed batch rather than searching model configuration for each card."""
 	if not seed_ids:
 		return {}
 	result = {}
@@ -1008,13 +919,11 @@ def card_subagent_usage(db, seed_ids):
 		for seed, sid, inp, out in rows:
 			result.setdefault(seed, {})[sid] = (inp, out)
 	except sqlite3.Error:
-		# Legacy stores without the marker column keep the conversation's own counts rather than failing the listing.
 		return {}
 	return result
 
 
 def card_rows(db, rows):
-	"""Allowlisted card metadata; usage is summed once per native compression segment and delegated subagent session."""
 	rows = list(rows)
 	segment_ids = {sid for row in rows if row.get("_lineage_ids")
 		for sid in [row["id"], *row["_lineage_ids"]]}
@@ -1022,7 +931,6 @@ def card_rows(db, rows):
 	subagents = card_subagent_usage(db, {row["id"] for row in rows} | segment_ids)
 	tips = [segments.get(row["id"], {}) if row.get("_lineage_ids") else row for row in rows]
 	providers = [card_provider(tip.get("model_config")) for tip in tips]
-	# Explicit tip configuration wins over historical billing evidence; unresolved cards still need their complete lineage to detect conflicts.
 	billing_ids = {sid for row, provider in zip(rows, providers) if provider is None
 		for sid in [row["id"], *(row.get("_lineage_ids") or [])]}
 	billing = card_billing_providers(db, billing_ids) if billing_ids else {}
@@ -1034,7 +942,6 @@ def card_rows(db, rows):
 		chain_ids = set(chain)
 		compressed = bool(row.get("_lineage_ids"))
 		usage = [segments.get(sid, {}) for sid in chain] if compressed else [row]
-		# A subagent reached from several segments of this conversation counts once.
 		children = {sid: counts for seed in chain for sid, counts in subagents.get(seed, {}).items() if sid not in chain_ids}
 		if provider is None:
 			candidates = set().union(*(billing.get(sid, set()) for sid in chain))
@@ -1055,38 +962,28 @@ def card_rows(db, rows):
 
 
 def row_aliases(row):
-	"""Every id a native listing row stands for: its own, its compression root and its lineage segments (absent ones as None)."""
 	return (row["id"], row.get("_lineage_root_id"), *(row.get("_lineage_ids") or []))
 
 
 def native_listing(db, offset, limit, organized_ids, archived_only, excluded, trust_exhaustion):
-	"""The native page plus organized conversations outside it, keyed by compression root, and whether a short page's exhaustion stood in for an exact-ID search; with ``trust_exhaustion`` false it never does. The caller proves that its reads saw one generation."""
 	page = db.list_sessions_rich(limit=limit, offset=offset, include_archived=False, archived_only=archived_only, include_hidden=False, exclude_sources=excluded)
 	rows = {row.get("_lineage_root_id") or row["id"]: row for row in page}
-	# Organization may be stored under any native compression/reset alias,
-	# not only the root used to deduplicate output. Cover newly backfilled
-	# aliases too, so multiple organized segments do not repeat rich queries.
+	# Organization can be saved under any native compression or reset alias, not just the listing's root.
 	covered = {sid for row in page for sid in row_aliases(row) if sid}
 	relied = False
 	if offset == 0 and not archived_only:
 		pending = set(organized_ids) - covered
-		# Native visibility/reset filtering happens before LIMIT and compression projection preserves row count, so a short initial page is complete.
+		# A short native page proves exhaustion because visibility and reset filters precede LIMIT and compression projection preserves row count.
 		lookahead_matches, exhausted = {}, trust_exhaustion and len(page) < limit
-		# Many retained archive/deleted IDs otherwise cause one full native
-		# rich search each. Inspect ONE additional native page, not an
-		# unbounded history scan or a raw-ID visibility approximation.
+		# One bounded native lookahead avoids a rich search per archived or deleted ID without approximating native visibility.
 		if len(page) == limit and len(pending) >= 32:
 			lookahead = db.list_sessions_rich(limit=500, offset=limit, include_archived=False, include_hidden=False, exclude_sources=excluded)
 			lookahead_matches = {sid: row for row in lookahead for sid in row_aliases(row) if sid in pending}
-			# A short page exhausts this same native filtered listing. Full
-			# pages retain exact-ID recovery beyond the bounded lookahead.
 			exhausted = trust_exhaustion and len(lookahead) < 500
 		for sid in organized_ids:
 			if sid in covered:
 				continue
-			# Preserve organized-ID insertion order for both lookup paths.
-			# id_query is a substring query. Page its matches until the exact
-			# alias is found; never silently lose a short/colliding stored ID.
+			# Native id_query can return pages of substring collisions before the exact alias.
 			match_offset = 0
 			while True:
 				if sid in lookahead_matches:
@@ -1112,11 +1009,9 @@ def native_listing(db, offset, limit, organized_ids, archived_only, excluded, tr
 def native_sessions(profile, offset, limit, organized_ids, archived_only=False):
 	excluded = [*usage_history.internal_listing_sources(), "cron"]
 
-	# The read-only store never migrates or repairs. Native rich projection
-	# owns compression roots, project/branch inheritance and visibility.
 	db = open_session_db(profile)
 	try:
-		# A short page's exhaustion stands in for exact-ID searches only when admission, lookahead and backfill saw one generation, so a concurrent archive/reset cannot invalidate it halfway through the response. The snapshot proves that afterwards (with or without one read transaction); when it fails, the listing is read again with exact-ID recovery.
+		# Short-page exhaustion is safe only within one store generation; a concurrent archive or reset can shift results across page boundaries.
 		for trust_exhaustion in (True, False):
 			with db.read_snapshot() as check:
 				page, rows, relied = native_listing(db, offset, limit, organized_ids, archived_only, excluded, trust_exhaustion)
@@ -1133,8 +1028,6 @@ def native_archives(profile, offset, limit):
 
 
 def native_archive(profile, session_id):
-	"""Read an exact stored ID, never a title/key/substring or lineage alias."""
-
 	db = open_session_db(profile)
 	try:
 		archived = db.session_archived(session_id)
@@ -1146,8 +1039,6 @@ def native_archive(profile, session_id):
 
 
 def native_workspace(profile, session_id):
-	"""Exact stored segment facts after a native move; no resume/title/alias resolution."""
-
 	db = open_session_db(profile)
 	try:
 		row = db.get_session(session_id)
@@ -1159,31 +1050,28 @@ def native_workspace(profile, session_id):
 		db.close()
 
 
-# A compaction handoff summary. Older stores wrote it without the `_compressed_summary` flag, so the native headers (agent/context_compressor.py SUMMARY_PREFIX and _MERGED_PRIOR_CONTEXT_HEADER) identify it too.
+# Legacy compaction summaries may have only a native header, not the _compressed_summary flag.
 COMPACTION_SUMMARY_SQL = "(_compressed_summary = 1 OR substr(content, 1, 19) = '[CONTEXT COMPACTION' OR substr(content, 1, 15) = '[PRIOR CONTEXT ')"
-# Ends recorded when Hermes reaped a run left behind by a restart: the time is the cleanup's, not the subagent's.
+# Reaped end timestamps record orphan cleanup, not when the subagent stopped.
 REAPED_END_REASONS = ("startup_orphan_reap", "ws_orphan_reap")
 
 
 def tokens_sum(rows):
-	"""Sum of input and output tokens, or None when any counter is unknown."""
 	values = [value for row in rows for value in (row["input_tokens"], row["output_tokens"])]
 	return sum(values) if all(type(value) is int and value >= 0 for value in values) else None
 
 
 def session_stats(db, session_id):
-	"""The session menu's figures for a conversation's stored segments and its delegated subagents, and nothing else."""
 	connection = db.connection
 	if not db.session_exists(session_id):
 		raise HTTPException(404, "session_not_found")
 	chain = list(dict.fromkeys(db.compression_lineage(session_id) or [session_id]))
-	# A private cursor, so the native connection keeps its own row factory.
 	cursor = connection.cursor()
 	cursor.row_factory = sqlite3.Row
 	read = lambda sql, *params: cursor.execute(sql, params).fetchall()
 	marks = json.dumps(chain)
 	main = read("SELECT input_tokens, output_tokens FROM sessions WHERE id IN (SELECT value FROM json_each(?))", marks)
-	# Same walk as card_subagent_usage, which the card's token total uses.
+	# Keep this traversal in sync with card_subagent_usage so the card and stats agree.
 	subagents = read("""
 		WITH RECURSIVE tree(id) AS (
 			SELECT value FROM json_each(?)
@@ -1198,32 +1086,31 @@ def session_stats(db, session_id):
 		FROM tree JOIN sessions s ON s.id = tree.id LEFT JOIN sessions parent ON parent.id = s.parent_session_id
 		WHERE tree.id NOT IN (SELECT value FROM json_each(?))
 	""", marks, marks)
-	# A subagent's compression continuation inherits the marker, still naming the original spawner rather than its compressed parent (the native fork rule, persistence/sqlite/conversation/_store/messages.py _is_explicit_fork_child_row). It is the same run: it extends that run instead of counting as another.
+	# Hermes copies _delegate_from on compaction, so it still points to the original spawner rather than the continuation's parent.
 	rows = {row["id"]: row for row in subagents}
 	spans = {}
 	for row in subagents:
 		run = row
 		while run["continuation"] and run["parent_session_id"] in rows:
 			run = rows[run["parent_session_id"]]
-		# A run reaped after a restart, or never ended, stops at its last message: the reaping time is the cleanup's.
 		end = row["ended_at"] if row["ended_at"] is not None and row["end_reason"] not in REAPED_END_REASONS else row["last_message"]
 		start, stop = spans.get(run["id"], (run["started_at"], run["started_at"]))
 		spans[run["id"]] = (start, max(stop, end or start))
-	# Most subagents running at once: ends sort before starts at equal times.
+	# Treat spans as half-open: a finish and start at the same instant do not overlap.
 	running = simultaneous = 0
 	for _, step in sorted([(start, 1) for start, _ in spans.values()] + [(stop, -1) for _, stop in spans.values()]):
 		running += step
 		simultaneous = max(simultaneous, running)
 	tree = json.dumps(chain + list(rows))
 	hermes = read("SELECT sum(input_tokens + output_tokens) AS total FROM session_model_usage WHERE task != '' AND session_id IN (SELECT value FROM json_each(?))", tree)[0]["total"]
-	# Messages a person typed: plain ones, mid-turn steers and skill invocations. Hidden prompts, subagent and background-process results, notifications, model switches and auto-continues are written by Hermes.
+	# Hermes stores synthetic notices in user-role rows; role alone does not identify a human message.
 	human = f"role = 'user' AND (display_kind IS NULL OR display_kind IN ('steer', 'skill_invocation')) AND NOT {COMPACTION_SUMMARY_SQL}"
 	counts = read(f"""
 		SELECT sum({human}) AS messages, sum(role = 'assistant') AS model_calls, sum(role = 'tool') AS tool_calls,
 			count(DISTINCT CASE WHEN {COMPACTION_SUMMARY_SQL} THEN session_id || ':' || CAST(timestamp AS INTEGER) END) AS summaries
 		FROM messages WHERE session_id IN (SELECT value FROM json_each(?))
 	""", marks)[0]
-	# Working time: from each human message to the last message before the next one, in time order (row ids are not chronological across compaction).
+	# Message row IDs are not chronological across compaction.
 	working = 0.0
 	start = last = None
 	for timestamp, is_human in read(f"SELECT timestamp, {human} FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY timestamp, id", marks):
@@ -1237,12 +1124,11 @@ def session_stats(db, session_id):
 	return {"tokens": {"main": tokens_sum(main), "subagents": tokens_sum(subagents), "hermes": hermes or 0},
 		"subagents": {"count": len(spans), "simultaneous": simultaneous},
 		"working_seconds": round(working), "messages": counts["messages"] or 0, "model_calls": counts["model_calls"] or 0, "tool_calls": counts["tool_calls"] or 0,
-		# Older stores compacted into new segments; each boundary is a compression even where no summary row survives.
+		# Legacy rotating compactions can leave a segment boundary without a summary row.
 		"compressions": max(counts["summaries"], len(chain) - 1)}
 
 
 def native_session_stats(profile, session_id):
-	"""Exact stored session id, read-only; no resume/title/alias resolution."""
 	db = open_session_db(profile)
 	try:
 		return {"id": session_id, **session_stats(db, session_id)}
@@ -1251,10 +1137,7 @@ def native_session_stats(profile, session_id):
 
 
 def native_control_guard(request, profile, unavailable):
-	"""Require a real native actor with session control over exactly this served home.
-
-	Hosted admission is not an actor; those topologies must use core HTTP itself.
-	"""
+	# The presence of hosted_http_authenticated, even False, means core did not pass through the actor.
 	if getattr(request.state, "hosted_http_authenticated", None) is not None:
 		raise HTTPException(503, unavailable)
 	from hermes_constants import get_hermes_home
@@ -1271,7 +1154,6 @@ def native_control_guard(request, profile, unavailable):
 
 
 def native_title(profile, session_id):
-	"""Exact read-only stored title; never resolve titles, prefixes or aliases."""
 
 	db = open_session_db(profile)
 	try:
@@ -1281,13 +1163,11 @@ def native_title(profile, session_id):
 
 
 def native_delete_snapshot(profile, session_id):
-	"""Exact read-only CAS counters/absence; never resolve titles, prefixes or aliases."""
 
 	return native_delete_snapshots(profile, [session_id])[0]
 
 
 def native_delete_snapshots(profile, session_ids):
-	"""native_delete_snapshot of each id, in order, through one opening of the store."""
 
 	db = open_session_db(profile)
 	try:
@@ -1303,20 +1183,14 @@ def native_delete_snapshots(profile, session_ids):
 
 
 async def native_delete(request, profile, session_id, body):
-	"""Delegate to core HTTP deletion, never legacy RPC or a second native writer.
-
-	Core owns actor/history authorization, exact receipts, revision/generation,
-	busy/lease/worker/lineage guards, owner forwarding and artifact cleanup.
-	Hosted admission is not an actor; those topologies must use core HTTP itself.
-	"""
+	"""A direct store delete would bypass core's authorization, lease guards, cleanup and idempotency receipts."""
 	native_control_guard(request, profile, "native_delete_context_unavailable")
 	from hermes_cli.web_routers.sessions import delete_session_endpoint
 
 	result = await delete_session_endpoint(session_id=session_id, request=request, profile=profile,
 		request_id=body.request_id, expected_revision=body.expected_revision,
 		expected_generation=body.expected_generation)
-	# Never equate a refreshed page/event with deletion. Validate the exact native
-	# receipt, then independently read every returned ID in this same profile.
+	# A listing can omit surviving sessions; only verified absence permits cleanup of plugin metadata.
 	absent = isinstance(result, dict) and result.get("already_absent") is True
 	if not isinstance(result, dict) or result.get("ok") is not True:
 		raise HTTPException(503, "native_delete_receipt_invalid")
@@ -1336,7 +1210,6 @@ async def native_delete(request, profile, session_id, body):
 	if ([snapshot["session_id"] for snapshot in snapshots] != deleted_ids
 		or any(snapshot["exists"] is not False for snapshot in snapshots)):
 		raise HTTPException(503, "native_delete_verification_failed")
-	# Allowlist the response: no native session payloads/configuration escape.
 	value = {"ok": True, "profile": profile, "session_id": session_id,
 		"request_id": body.request_id, "operation": "delete", "deleted_ids": deleted_ids,
 		"already_absent": absent, "verified_absent": True}
@@ -1346,7 +1219,6 @@ async def native_delete(request, profile, session_id, body):
 
 
 def native_drafts(profile, drafts):
-	"""Attach each existing draft's project the way session cards get theirs; drafts stay listed when Hermes's catalog cannot be read."""
 	if not any(draft["text"] is not None and draft["cwd"] for draft in drafts):
 		return [{**draft, "project": None} for draft in drafts]
 	try:
@@ -1358,10 +1230,7 @@ def native_drafts(profile, drafts):
 
 
 async def native_sidebar_edit(request, profile, session_id, kind, **fields):
-	"""Apply a sidebar edit (title, archive) through core's authenticated HTTP ``PATCH /api/sessions/{id}``, as the native sidebar does.
-
-	Desktop's gateway protocol sends ``session.title``/``session.archive`` RPCs only at a revision it learned by opening the session, so they fail for any session this window has not opened. The stored revision is the one that HTTP edit is fenced on. A value-setting edit is idempotent, so a fresh request fenced on the current revision is safe to retry after an ambiguous failure; core still enforces owner and busy guards.
-	"""
+	"""Desktop's title/archive RPCs require a revision learned by opening the session; HTTP accepts the stored revision. Unlike delete, a value-setting edit can retry with a fresh request against the current revision."""
 	native_control_guard(request, profile, f"native_{kind}_context_unavailable")
 	from hermes_cli.web_models import SessionRename
 	from hermes_cli.web_routers.sessions import rename_session_endpoint
@@ -1375,8 +1244,7 @@ async def native_sidebar_edit(request, profile, session_id, kind, **fields):
 
 
 async def native_set_archived(request, profile, session_id, body):
-	"""Archive or unarchive stored history, verified by reading the stored flag back."""
-	# Native archiving also releases the durable keep, as Desktop's own sidebar sends it.
+	# Match Desktop: archive releases the native keep flag.
 	fields = {"archived": True, "pinned": False} if body.archived else {"archived": False}
 	result = await native_sidebar_edit(request, profile, session_id, "archive", **fields)
 	if not isinstance(result, dict) or result.get("ok") is not True or result.get("session_id") != session_id:
@@ -1388,11 +1256,10 @@ async def native_set_archived(request, profile, session_id, body):
 
 
 async def native_rename(request, profile, session_id, body):
-	"""Rename stored history, verified by reading the stored title back."""
 	result = await native_sidebar_edit(request, profile, session_id, "rename", title=body.title)
 	if not isinstance(result, dict) or result.get("ok") is not True or not isinstance(result.get("title"), str) or not result["title"]:
 		raise HTTPException(503, "native_rename_receipt_invalid")
-	# Core sanitizes titles (whitespace collapse), so verify the stored value against the receipt.
+	# Core normalizes title whitespace, so the receipt, not the input, is the expected stored value.
 	title = await asyncio.to_thread(native_title, profile, session_id)
 	if title != result["title"]:
 		raise HTTPException(503, "native_rename_verification_failed")
@@ -1400,13 +1267,11 @@ async def native_rename(request, profile, session_id, body):
 
 
 async def no_store(response: Response):
-	"""Every route's dependency: answers are live, per-profile state. FastAPI merges the headers of this response into each successful answer, exactly as the routes' own Response parameter did; an error it raises carries its own headers. Asynchronous, so setting a header never waits for a worker thread."""
+	"""FastAPI merges dependency headers on successful responses only; exceptions carry their own headers."""
 	response.headers["Cache-Control"] = "no-store"
 
 
 class unavailable:
-	"""A route body's failure mapping: an HTTPException passes through, any other Exception becomes 503 ``code``, and cancellation (a BaseException) propagates."""
-
 	def __init__(self, code):
 		self.code = code
 
@@ -1420,12 +1285,9 @@ class unavailable:
 
 
 def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None) -> APIRouter:
-	"""Inject a temporary path and clock for tests; production accepts neither over HTTP.
-
-	``limits_sampler`` is a zero-argument starter returning the running sampler. Only the module-level production router passes one, so routers built by tests never sample live provider limits. ``limits_redeemer`` replaces the banked-reset redemption and ``anthropic_redeemer`` the Anthropic reset claim, so tests never reach Codex or Anthropic.
-	"""
+	"""A test database does not sandbox provider calls; inject redeemers when exercising resets in tests."""
 	api = APIRouter(dependencies=[Depends(no_store)])
-	# Exposed so tests can assert which router samples without starting it.
+	# Tests inspect this without starting a credential-bearing sampler.
 	api.t3sidebar_limits_sampler = limits_sampler
 
 	def store():
@@ -1440,15 +1302,13 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		try:
 			return limits_sampler()
 		except Exception as exc:
-			# Sampling is best-effort telemetry; it must never fail the sidebar request that happened to start it.
 			log.debug("Limits sampler unavailable (%s)", type(exc).__name__)
 			return None
 
 	def listing_profile(request, allowed=()):
 		if set(request.query_params) - {"profile", *allowed}:
 			raise HTTPException(422, "Only current-profile listing parameters are accepted")
-		# Desktop appends its route's profile at the transport layer. The host
-		# mount has already established home; this is an assertion, not a selector.
+		# Desktop injects profile at the transport layer even when the plugin does not request it.
 		profile = (profile_reader or served_profile)()
 		if any(value != profile for value in request.query_params.getlist("profile")):
 			raise HTTPException(422, "Only current-profile listing parameters are accepted")
@@ -1462,7 +1322,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	async def get_runtime(request: Request):
 		with unavailable("native_runtime_unavailable"):
 			profile = listing_profile(request)
-			# Desktop polls this route constantly, so the sampler starts with the first connected client after a backend restart and then keeps sampling while Desktop is closed.
+			# Routine Desktop polls start sampling even if the Limits page is never opened.
 			sampler()
 			value = await (runtime_reader or native_runtime)(request, profile)
 			return {**value, "profile": profile}
@@ -1518,18 +1378,16 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 
 	@api.post("/sessions/{session_id}/delete")
 	async def delete_session(session_id: SessionId, body: SessionDelete, request: Request):
-		# Ambiguous failures must retain the original request for exact retry.
 		with unavailable("native_delete_unavailable"):
 			profile = listing_profile(request)
 			value = await native_delete(request, profile, session_id, body)
 		try:
-			# A deleted session's draft would otherwise come back as a card that reopens it in a new session.
+			# A lingering draft would reopen the deleted conversation as a new session.
 			await asyncio.to_thread(drafts().delete, value["deleted_ids"])
 		except Exception as exc:
-			# The verified deletion is still reported as such; the drafts left behind are only logged.
 			log.warning("Drafts of deleted sessions were not cleared (%s)", type(exc).__name__)
 		try:
-			# Otherwise read on every state poll, and kept as organised ids to backfill, for good.
+			# Lingering organization would trigger backfill searches on every first-page poll.
 			await asyncio.to_thread(store().forget, value["deleted_ids"])
 		except Exception as exc:
 			log.warning("Metadata of deleted sessions was not cleared (%s)", type(exc).__name__)
@@ -1537,7 +1395,6 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 
 	@api.post("/drafts/sync")
 	def sync_drafts(body: DraftSync, request: Request):
-		# One call per client every sync slot: its changes go up, everything changed since its cursor comes back.
 		with unavailable("drafts_sync_failed"):
 			profile = listing_profile(request)
 			value = drafts().sync(body.since, [change.model_dump(exclude_none=True) for change in body.changes], body.sent_at)
@@ -1571,7 +1428,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		profile = listing_profile(request, ("days", "tz"))
 		db_path = history_db_path if history_db_path is not None else default_history_db_path(profile)
 		try:
-			# The first cold read takes about a second on a large store and Hermes pricing may load its catalog; keep it off the event loop.
+			# A cold history read can take about a second on large stores and can load Hermes's pricing catalog.
 			value = await asyncio.to_thread(usage_history.history_payload, db_path, days=days, tz=tz, now=clock())
 		except ValueError as exc:
 			raise HTTPException(422, str(exc)) from exc
@@ -1594,18 +1451,18 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 
 	@api.post("/usage/limits/collect")
 	async def collect_usage_limits(request: Request, response: Response):
-		# The page's Refresh: read every provider now, through the sampler, whose cooldown (shared by every client) refuses a collection started too soon after the previous one.
+		# The sampler shares its cooldown across clients.
 		profile = listing_profile(request)
 		running = sampler()
 		if running is None:
 			raise HTTPException(503, "limits_sampler_unavailable")
 		try:
-			# Only the request that starts the collection takes a worker thread for its blocking provider reads; the others wait on the event loop.
+			# The sampler shares the in-flight collection without tying up one worker per caller.
 			value = await running.collect_now_async()
 		except Exception as exc:
 			raise HTTPException(503, "limits_collect_unavailable") from exc
 		if value.get("status") == "collected" and value.get("error"):
-			# The whole collection failed (collector or store); accounts that merely failed to read are recorded per account and are not this.
+			# The top-level error means collection failed, not that an individual account read failed.
 			raise HTTPException(503, "limits_collect_failed")
 		if value.get("status") == "cooldown":
 			wait = (value.get("next_collect_at") or 0) - (value.get("generated_at") or 0)
@@ -1619,10 +1476,8 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			raise HTTPException(422, "grant_mismatch")
 		try:
 			if body.provider == "anthropic":
-				# A profile read and the claim, both blocking HTTP calls to Anthropic.
 				value = await asyncio.to_thread(anthropic_redeemer or (lambda account, grant: banked_reset.redeem_anthropic(account, grant, limits=usage_limits)), body.account, body.grant)
 			else:
-				# Hermes's redemption makes two blocking HTTP calls to Codex.
 				value = await asyncio.to_thread(limits_redeemer or (lambda account: banked_reset.redeem(account, limits=usage_limits)), body.account)
 		except LookupError as exc:
 			raise HTTPException(404, "account_not_found") from exc
@@ -1633,7 +1488,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		running = sampler()
 		if value.get("status") in (banked_reset.ANTHROPIC_REDEEMED if body.provider == "anthropic" else banked_reset.REDEEMED) and running is not None:
 			try:
-				# Record the account's new reading now, so the page's next read shows the reset instead of waiting for the five-minute tick.
+				# Refresh after redemption so the next page read does not wait for the sampler's tick.
 				await asyncio.to_thread(running.run_once)
 			except Exception:
 				pass

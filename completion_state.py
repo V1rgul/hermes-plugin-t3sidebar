@@ -1,7 +1,4 @@
-"""Plugin-owned completion markers, durable content-free delivery receipts and current turn start times.
-
-Only an authenticated lifecycle caller may record a completion. This module knows nothing about native session databases, HTTP, prompts or model output.
-"""
+"""Only a trusted lifecycle caller may record a completion; the store cannot authenticate turn outcomes."""
 
 import math
 from pathlib import Path
@@ -26,7 +23,6 @@ def validate_done_token(value):
 
 
 class CompletionStore:
-	"""Serialize producers with API writers in the profile's plugin SQLite file."""
 
 	def __init__(self, path, clock=time.time):
 		self.path = Path(path)
@@ -49,7 +45,7 @@ class CompletionStore:
 				PRIMARY KEY (session_id, turn_id)
 			)
 		""")
-		# Latest human turn per conversation root. started_at is when the user's work began, kept across automatic wake-ups. It outlives the turn (ended_at) so a parent kept Working by its subagents still has a start to count from; pending records that the turn ended with background work that will wake the conversation again.
+		# `started_at` is the work-episode origin, not the current turn's start; a parent waiting on children still needs it after `ended_at`.
 		connection.execute("""
 			CREATE TABLE IF NOT EXISTS session_runs (
 				session_id TEXT PRIMARY KEY,
@@ -61,12 +57,10 @@ class CompletionStore:
 		""")
 		if "pending" not in {row[1] for row in connection.execute("PRAGMA table_info(session_runs)")}:
 			connection.execute("ALTER TABLE session_runs ADD COLUMN pending INTEGER NOT NULL DEFAULT 0 CHECK (pending IN (0, 1))")
-		# A turn's end names only its turn, and every end hook looks it up under the writer lock.
 		connection.execute("CREATE INDEX IF NOT EXISTS session_runs_turn ON session_runs (turn_id)")
 
 	@staticmethod
 	def read(connection):
-		"""Read markers only, using the caller's existing transaction/snapshot."""
 		return {
 			sid: {"done_at": done_at, "done_token": token}
 			for sid, done_at, token in connection.execute(
@@ -76,7 +70,6 @@ class CompletionStore:
 
 	@staticmethod
 	def read_runs(connection):
-		"""Turn start/end times only; turn identities stay backend-private."""
 		return {
 			sid: {"started_at": started_at, "ended_at": ended_at, "pending": bool(pending)}
 			for sid, started_at, ended_at, pending in connection.execute(
@@ -100,11 +93,7 @@ class CompletionStore:
 			connection.close()
 
 	def begin_run(self, session_id, turn_id, started_at, heartbeat_fired_at=None):
-		"""A newer turn replaces the conversation's previous turn, and restarts the work time unless it is a wake-up.
-
-		A wake-up follows a turn that ended with background work pending, or a heartbeat fired since that turn ended.
-		A previous turn that never ended (its runtime skipped the end hook) is no evidence of either.
-		"""
+		"""A runtime that skipped the end hook provides no evidence the next turn is a wake-up."""
 		validate_session_id(session_id)
 		validate_done_token(turn_id)
 		if type(started_at) is not float or not math.isfinite(started_at) or started_at <= 0:
@@ -120,7 +109,6 @@ class CompletionStore:
 		""", (session_id, started_at, turn_id, heartbeat_fired_at))
 
 	def end_run(self, turn_id, pending=False):
-		"""End only this exact turn, so a racing next turn stays open; return whether it was open."""
 		validate_done_token(turn_id)
 		if type(pending) is not bool:
 			raise ValueError("pending must be a bool")
@@ -132,7 +120,7 @@ class CompletionStore:
 
 	@staticmethod
 	def acknowledge(connection, session_id, done_token):
-		"""Exact generation CAS; never delete the durable delivery receipt."""
+		"""Keep the delivery receipt after acknowledgement so a replay cannot resurrect the marker."""
 		validate_session_id(session_id)
 		validate_done_token(done_token)
 		return connection.execute(
@@ -141,11 +129,7 @@ class CompletionStore:
 		).rowcount == 1
 
 	def record(self, session_id, turn_id, current_only=False):
-		"""Record once per turn, even after acknowledgement; return whether new.
-
-		A new turn supersedes the current marker. Replayed old turns cannot overwrite newer markers or resurrect an acknowledged completion.
-		current_only states that this turn's start was recorded for session_id: if another turn has replaced it there since, that turn started later and this late one records nothing.
-		"""
+		"""Set `current_only` only if this turn's start was recorded, so a later start in another process can reject this late end."""
 		validate_session_id(session_id)
 		validate_done_token(turn_id)
 		self.path.parent.mkdir(parents=True, exist_ok=True)

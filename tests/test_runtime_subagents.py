@@ -1,4 +1,3 @@
-"""Read-only ancillary counts: native roster/route guard, synthetic authority and children."""
 import asyncio
 from contextlib import closing
 from pathlib import Path
@@ -32,7 +31,7 @@ class AuthoritySubagents(unittest.TestCase):
 		self.addCleanup(reset_hermes_home_override, token)
 		with closing(native_fixture(self.home / "state.db")) as db:
 			db.create_session("durable", "cli")
-		# The authority and its agents hold the profile's store as a storage interface handle, as Hermes builds them.
+		# Hermes binds the authority and its agents to a storage-interface handle.
 		self.db = open_persistence(profile_scope(home=self.home), eager=True)
 		self.addCleanup(self.db.close)
 		self.parent = SimpleNamespace(session_id="durable", _session_db=self.db)
@@ -41,7 +40,7 @@ class AuthoritySubagents(unittest.TestCase):
 			event_stream=SimpleNamespace(lock=RLock()))
 		self.entry = SimpleNamespace(session_id="durable")
 		store = SimpleNamespace(_lock=RLock(), _entries={"runtime-route": self.entry})
-		# The gateway's live notify watchers (process ids), as GatewayRunner keeps them.
+		# GatewayRunner indexes its live notify watchers by process ID.
 		self.watchers = set()
 		self.authority = SimpleNamespace(profile_id=str(self.home), sessions={"durable": self.live},
 			persistence=self.db, runner=SimpleNamespace(session_store=store, _live_process_watchers=self.watchers), agent=lambda ref: self.parent,
@@ -56,7 +55,6 @@ class AuthoritySubagents(unittest.TestCase):
 		self.start_patch(patch.object(registry, "_active_subagents_lock", RLock()))
 		self.start_patch(patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(self.authority, self.actor)))
 		self.start_patch(patch("gateway.session_active_list.active_list", self.active_list))
-		# No local receipts/config or worker construction: the synthetic source is in process.
 		self.start_patch(patch("gateway.session_managed_worker.managed_policy", return_value=None))
 		self.start_patch(patch("hermes_cli.profiles.profile_matches_home", side_effect=lambda name, home: name == "exact-profile" and home == self.home))
 
@@ -158,11 +156,9 @@ class AuthoritySubagents(unittest.TestCase):
 				with self.assertRaises(type(error)) as raised:
 					self.runtime()
 				self.assertIs(raised.exception, error)
-				# The row before finished; the fatal row ends the request, so the row after it is never read.
 				self.assertEqual(events, [("read", ids[0]), ("activity", ids[0]), ("read", ids[1])])
 
 	def drafts(self, count):
-		# Live rows without stored history: the authority lists them and each gets its own native read.
 		self.rows[:] = [{"id": f"live-{index}", "session_key": f"live-{index}", "status": "idle", "source": "desktop", "message_count": 0} for index in range(count)]
 		return [row["id"] for row in self.rows]
 
@@ -172,13 +168,11 @@ class AuthoritySubagents(unittest.TestCase):
 
 		async def read(connection, ref, params, *, kind):
 			index = int(ref.session_id.rsplit("-", 1)[1])
-			# Uneven delays, which would interleave rows read concurrently; odd rows are refused.
 			await asyncio.sleep(0.01 * (6 - index))
 			if index % 2:
 				events.append(("refused", ref.session_id))
 				raise AuthorityRefusal("permission_denied")
 			events.append(("admitted", ref.session_id))
-			# A count per row (0, 2, 4) so no admitted row can pass with another row's count.
 			return {"subagents": [{"status": "running"}] * index}
 
 		def authority_activity(authority, ref, owed, db_path):
@@ -195,7 +189,7 @@ class AuthoritySubagents(unittest.TestCase):
 			self.assertLess(events.index(("admitted", sid)), events.index(("activity", sid)))
 
 	def test_rows_are_read_one_after_another(self):
-		# Decided, not accidental: concurrent rows were withdrawn because the worker thread of a row's read cannot be cancelled.
+		# Concurrent row offloads are unsafe: a worker thread cannot be cancelled when another row raises.
 		ids = self.drafts(3)
 		events = []
 
@@ -219,7 +213,6 @@ class AuthoritySubagents(unittest.TestCase):
 		self.assertEqual(events, [(kind, sid) for sid in ids for kind in ("read", "activity", "returned")])
 
 	def in_flight_reads(self, cancel_from):
-		"""Rows whose reads hang until cancelled; ``cancel_from`` row's own read raises CancelledError instead."""
 		started, pending = [], set()
 
 		async def read(connection, ref, params, *, kind):
@@ -275,7 +268,7 @@ class AuthoritySubagents(unittest.TestCase):
 		self.assertEqual((self.home / "state.db").read_bytes(), before)
 
 	def test_runtime_route_serves_authority_rows_and_drops_natively_deleted_ids(self):
-		# On Hermes 0.23.3 the retired legacy retirement module made every authority-backed /runtime poll a 503 native_runtime_unavailable; the route itself is exercised here, not only its reader.
+		# On Hermes 0.23.3, the retired module broke authority-backed runtime polls at the HTTP route.
 		with closing(NativeWriter(self.home / "state.db")) as db:
 			db.create_session("deleted", "desktop")
 			self.assertTrue(db.delete_session("deleted"))
@@ -361,7 +354,6 @@ class AuthoritySubagents(unittest.TestCase):
 		return row["awaiting_processes"], row["compacting"]
 
 	def process(self, name, owner, *, route="runtime-route", watched=True, **fields):
-		# A notify process as the gateway tracks it: registered in the registry and, while its completion is owed, in the runner's live watcher set.
 		process = ProcessSession(id=name, command="private-" + name, owner_task_id=owner, session_key=route, started_at=1, notify_on_complete=True, **fields)
 		self.processes[name] = process
 		if watched:
@@ -369,7 +361,6 @@ class AuthoritySubagents(unittest.TestCase):
 		return process
 
 	def point_at(self, sid):
-		# The live conversation now runs as sid on the same route, its agent evicted.
 		self.rows[:] = [{"id": sid, "session_key": sid, "status": "idle", "source": "cli"}]
 		self.authority.sessions = {sid: self.live}
 		self.entry.session_id = sid
@@ -379,27 +370,24 @@ class AuthoritySubagents(unittest.TestCase):
 	def test_owed_completions_follow_the_gateway_process_watchers(self):
 		self.parent._process_owner_task_ids = {"pre-compression-task"}
 		self.assertEqual(self.activity(), (False, False))
-		# A completion already delivered (or never watched) is owed nothing, running or not.
 		build = self.process("proc_build", "durable", watched=False)
 		self.assertEqual(self.activity(), (False, False))
 		self.watchers.add("proc_build")
 		self.assertEqual(self.activity(), (True, False))
 		self.assertNotIn("private-", str(self.runtime()))
-		# Exited, its follow-up turn not admitted yet: the watcher still owes it.
 		build.exited = True
 		build._completion_event.set()
 		self.assertEqual(self.activity(), (True, False))
 		self.watchers.discard("proc_build")
 		self.assertEqual(self.activity(), (False, False))
-		# Owned through a task id the live agent recorded before compression rotated its session id.
+		# Task ownership survives a compression-driven session ID rotation.
 		self.process("proc_rotated", "pre-compression-task")
 		self.assertEqual(self.activity(), (True, False))
 		self.watchers.discard("proc_rotated")
-		# Another owner, or the same session id on another profile's route, lends nothing.
 		self.process("proc_other", "someone-else")
 		self.process("proc_foreign", "durable", route="other-profile-route")
 		self.assertEqual(self.activity(), (False, False))
-		# A watch-only process delivers a turn only on a match: the gateway arms no watcher for it.
+		# The gateway does not arm a completion watcher for watch-only processes.
 		self.processes["proc_tail"] = ProcessSession(id="proc_tail", command="tail", owner_task_id="durable", session_key="runtime-route", started_at=1, watch_patterns=["ERROR"])
 		self.assertEqual(self.activity(), (False, False))
 
@@ -417,7 +405,7 @@ class AuthoritySubagents(unittest.TestCase):
 		self.assertEqual(self.activity(), (False, False))
 
 	def test_process_keyed_by_a_compressed_stored_id_stays_owned_but_not_after_a_reset(self):
-		# Native process.list (Hermes 0.23.6) admits the lineage as routing keys too: a process keeps the stored id it was spawned under.
+		# Hermes 0.23.6 process.list accepts lineage routing keys because a process retains its spawn session ID.
 		from persistence.conversation.sessions import SessionLineageKind
 
 		with closing(NativeWriter(self.home / "state.db")) as db:

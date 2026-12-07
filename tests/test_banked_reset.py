@@ -1,4 +1,3 @@
-"""Banked reset redemption: fake Hermes symbols and pool, no network or live auth."""
 
 import importlib.util
 from pathlib import Path
@@ -11,7 +10,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-# A module reference, not imported names: discovery would otherwise run the collector tests twice.
+# Import the module, not its TestCase classes, so unittest discovery does not run them twice.
 import test_usage_limits as collector_tests  # noqa: E402
 
 limits = collector_tests.limits
@@ -53,12 +52,10 @@ class RedeemTests(unittest.TestCase):
 	def test_redeems_with_the_entrys_own_credential_and_makes_only_that_accounts_credits_due(self):
 		limits._CREDITS_READ.update({("home", "openai-codex", "7ad3ca"): 1.0, ("home", "openai-codex", "7c202b"): 1.0})
 		outcome = self.redeem("7ad3ca")
-		# Status and counts only: Hermes's message can carry exception text with URLs or tokens.
+		# Hermes's message may include private URLs or tokens.
 		self.assertEqual(outcome, {"status": "reset", "available_count": 1, "windows_reset": 2})
 		self.assertEqual(self.calls[0], ("redeem", {"base_url": ROUTE, "api_key": "tok-b", "force": True}))
-		# Nothing else is fetched here: the route's next collection reads the account's usage.
 		self.assertEqual(len(self.calls), 1)
-		# The redeemed account's credit list is due again; the other account keeps its hourly throttle.
 		self.assertEqual(set(limits._CREDITS_READ), {("home", "openai-codex", "7c202b")})
 
 	def test_outcomes_that_spend_nothing_reread_nothing(self):
@@ -102,7 +99,6 @@ ORG = "11111111-2222-3333-4444-555555555555"
 
 
 class FakeAnthropic:
-	"""Answers the profile read and the reset claim; records every request."""
 
 	def __init__(self, answers, profile=200):
 		self.answers, self.profile, self.requests = list(answers), profile, []
@@ -144,7 +140,7 @@ class AnthropicRedeemTests(unittest.TestCase):
 		self.assertEqual(self.redeem("a00001", "grant_fable_1", client), {"status": "reset", "resets_left": 0})
 		(profile, claim) = client.requests
 		self.assertEqual(profile[1], "https://api.anthropic.com/api/oauth/profile")
-		# Only the claim needs the CLI identity; the profile read is named as Hermes's Anthropic reads are.
+		# Anthropic requires the CLI identity for the claim, not the profile read.
 		self.assertEqual(profile[2]["User-Agent"], "claude-code/2.1.0")
 		self.assertEqual(claim[1], f"https://api.anthropic.com/api/organizations/{ORG}/reset_rate_limits")
 		self.assertEqual((claim[2]["Authorization"], claim[2]["User-Agent"], claim[2]["anthropic-beta"]), ("Bearer tok-a", "claude-cli/2.1.318 (external, cli)", "oauth-2025-04-20"))
@@ -154,12 +150,10 @@ class AnthropicRedeemTests(unittest.TestCase):
 	def test_an_unanswered_claim_is_retried_with_the_same_request_id(self):
 		client = FakeAnthropic([OSError("connection reset"), (200, {"result": "unavailable"}), (200, {"result": "already_used", "resets_left": 0})])
 		self.assertEqual(self.redeem("a00001", "grant_fable_1", client)["status"], "unknown")
-		# Anthropic's own `unavailable` is unconfirmed too.
 		self.assertEqual(self.redeem("a00001", "grant_fable_1", client)["status"], "unknown")
 		self.assertEqual(self.redeem("a00001", "grant_fable_1", client), {"status": "already_used", "resets_left": 0})
 		ids = [request[3]["request_id"] for request in client.requests if request[0] == "POST"]
 		self.assertEqual((len(ids), len(set(ids))), (3, 1))
-		# Another reset of the same account gets its own id.
 		other = FakeAnthropic([(200, {"result": "reset"})])
 		self.redeem("a00001", "grant_session", other)
 		self.assertNotEqual(other.requests[-1][3]["request_id"], ids[0])

@@ -1,4 +1,3 @@
-"""Limits store and credit throttle housekeeping: scratch SQLite, fake collectors and clocks, no network or live auth."""
 
 from contextlib import closing
 from pathlib import Path
@@ -35,7 +34,6 @@ class CreditRetention(unittest.TestCase):
 		self.store.record([{"provider": "openai-codex", "error": None, "accounts": [
 			sampled("kept", NOW, credits=[CREDIT]), sampled("removed", NOW, credits=[CREDIT])]}], checked_at=NOW)
 		later = NOW + limits.RETENTION_S - 60
-		# While its samples are retained a removed account still shows, with its credits.
 		self.store.record([{"provider": "openai-codex", "error": None, "accounts": [sampled("kept", later)]}], checked_at=later)
 		self.assertEqual(self.credit_keys(), [("openai-codex", "kept"), ("openai-codex", "removed")])
 		gone = NOW + limits.RETENTION_S + 60

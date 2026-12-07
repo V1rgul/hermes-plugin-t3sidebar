@@ -38,7 +38,6 @@ test('a preference change that cannot be stored leaves storage, the shared copy 
   mock.control.storageWriteError = false;
   assert.deepEqual(state(), { stored: 'provider', published: 'provider', selected: ['Provider', 'Stacked'] }, 'an unsaved choice is neither published nor shown');
   assert.equal(JSON.stringify(mock.queryClient.getQueryData(QUERY)), JSON.stringify(mock.ctx.storage.get(KEY, null)), 'the shared copy is the stored value');
-  // Once storage accepts writes again, the same choice applies everywhere.
   await pick('Model');
   assert.deepEqual(state(), { stored: 'model', published: 'model', selected: ['Model', 'Stacked'] });
 });

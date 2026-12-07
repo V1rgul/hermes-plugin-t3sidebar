@@ -1,4 +1,3 @@
-// Classification and project-picker preparation do not repeat per-card or per-folder work; the picker's output is compared with the former implementation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildSections, isEmptySession, projectChoiceGroups, projectDisplayPath } from '../desktop/plugin.js';
@@ -6,7 +5,7 @@ import { buildSections, isEmptySession, projectChoiceGroups, projectDisplayPath 
 test('classification derives each card\'s aliases once, including the empty-session check', () => {
 	let reads = 0;
 	const row = { id: 'tip', resolved_id: 'tip', message_count: 0, source: 'desktop' };
-	// Not enumerable, so the card copy does not read it: every read is an alias derivation.
+	// A non-enumerable getter counts alias derivation without also counting card copies.
 	Object.defineProperty(row, '_lineage_ids', { enumerable: false, get() { reads++; return ['tip']; } });
 	const result = buildSections([row], { version: 1, sessions: {} }, []);
 	assert.equal(result.active[0].newSession, true);
@@ -25,7 +24,6 @@ test('the empty-session check gives the same answer with or without the derived 
 	}
 });
 
-// The former preparation, kept only as the reference for its output.
 function referenceGroups(entries, query = '', home) {
 	const groups = new Map(), text = new Map();
 	for (const choice of entries) {
@@ -60,7 +58,6 @@ test('project groups keep the former output, order and first-seen choice objects
 	for (const entries of cases) for (const query of ['', 'a', 'HOME', '~/b', 'zz']) for (const home of [undefined, '/home/u', 'C:\\Users\\u']) {
 		const expected = referenceGroups(entries, query, home), actual = projectChoiceGroups(entries, query, home);
 		assert.deepEqual(actual, expected);
-		// The same objects, not equal copies: identities are the input positions.
 		const positions = groups => groups.map(group => group.choices.map(choice => entries.indexOf(choice)));
 		assert.deepEqual(positions(actual), positions(expected));
 	}

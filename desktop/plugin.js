@@ -1,4 +1,3 @@
-// hermes-t3sidebar — independent T3-inspired session browser; plain disk-plugin ESM.
 import * as sdk from '@hermes/plugin-sdk';
 import { cloneElement, createContext, createElement as h, Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useContext, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
@@ -10,31 +9,27 @@ const EMPTY_ROWS = [];
 const DEFAULT_META = { state: 'active', pinned: false };
 const ARCHIVE_FIRST_PAGE_SIZE = 100;
 const HISTORY_PAGE_SIZE = 500;
-// Drafts sync with one call per interval, both ways; the backend caps an edit's reported age to the same slot.
+// Keep this interval aligned with the backend's cap on reported edit age (SYNC_SLOT_SECONDS).
 const DRAFT_SYNC_MS = 30_000;
-// How often the focused composer is compared with the draft state, locally: no request, only what the next sync sends.
 const DRAFT_FOCUS_MS = 2000;
-// Received drafts a client keeps; deletion markers, the oldest first, are forgotten beyond it.
 const DRAFT_STATE_LIMIT = 500;
-// Characters of a draft shown in its session's action menu; the line fades out long before this.
 const DRAFT_PREVIEW_LENGTH = 200;
-// The companion's request limits: DraftSync.changes in dashboard/plugin_api.py, and session_drafts.MAX_TEXT_LENGTH, which counts code points.
+// Match the companion's request limits; Python counts text in code points, not UTF-16 code units.
 const DRAFT_SYNC_BATCH = 200;
 const DRAFT_TEXT_LIMIT = 200_000;
 const draftFits = text => text.length <= DRAFT_TEXT_LIMIT || [...text].length <= DRAFT_TEXT_LIMIT;
 export const draftSyncKey = scope => ['hermes-t3sidebar-draft-sync', scope.connectionId, scope.profile, scope.epoch];
 const ARCHIVE_TAIL_STALE_MS = 30000;
 const HISTORY_PAGE_GC_MS = 300000;
-// Snapshot reads a delete sends at once to verify the sessions it removed (compression segments and delegated children).
 const DELETE_VERIFY_CHUNK = 8;
 const tokenFormatter = Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 0 });
 const millionTokenFormatter = Intl.NumberFormat('en', { useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 1 });
 const shortDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'short' });
 const shortTime = new Intl.DateTimeFormat(undefined, { timeStyle: 'short' });
-// Snooze day buttons: a short weekday then the day number under each word (Sat 14 in every locale, where en-US alone would write 14 Sat), the full date in the tooltip.
 const shortWeekday = new Intl.DateTimeFormat(undefined, { weekday: 'short' });
-// The Snooze menu's hour buttons reveal their wake time beside +Nh, where a 12-hour "10:38 PM" does not fit: they use the 24-hour clock, like the preset time under the calendar.
+// A 12-hour wake time with AM/PM does not fit beside the snooze offset.
 const hourTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+// Keep the weekday first even where Intl would put the day number first.
 const dayLabel = { format: date => `${shortWeekday.format(date)} ${date.getDate()}` };
 const longDay = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
 const SNOOZE_TIME_KEY = ['hermes-t3sidebar-preferences', 'snooze-time'];
@@ -46,7 +41,6 @@ function readSnoozeTime(ctx) {
 function useSnoozeTime(ctx) {
   return useQuery({ queryKey: SNOOZE_TIME_KEY, queryFn: () => readSnoozeTime(ctx), initialData: () => readSnoozeTime(ctx), staleTime: Infinity }).data;
 }
-// Opt-in detailed Working badge (solid/dashed ring and +N subagents). Off keeps the plain dashed circle and time.
 const WORKING_DETAILS_KEY = ['hermes-t3sidebar-preferences', 'working-details'];
 function readWorkingDetails(ctx) {
   try { return ctx.storage.get('working-details', false) === true; } catch (_) { return false; }
@@ -54,7 +48,6 @@ function readWorkingDetails(ctx) {
 function useWorkingDetails(ctx) {
   return useQuery({ queryKey: WORKING_DETAILS_KEY, queryFn: () => readWorkingDetails(ctx), initialData: () => readWorkingDetails(ctx), staleTime: Infinity }).data;
 }
-// Pinned card height in text lines: 2 keeps the ordinary card, 1 puts the title beside its metadata to save vertical space.
 const PINNED_LINES_KEY = ['hermes-t3sidebar-preferences', 'pinned-lines'];
 function readPinnedLines(ctx) {
   try { return ctx.storage.get('pinned-lines', 2) === 1 ? 1 : 2; } catch (_) { return 2; }
@@ -69,7 +62,7 @@ function readShowTokens(ctx) {
 function useShowTokens(ctx) {
   return useQuery({ queryKey: SHOW_TOKENS_KEY, queryFn: () => readShowTokens(ctx), initialData: () => readShowTokens(ctx), staleTime: Infinity }).data;
 }
-// Desktop's own completion sound plays on every turn end, including one that leaves subagents or an awaited background command running, and plugins can neither add a sound to that setting, hold it back nor change it (host.settings does not expose it). This sound follows the Done and Input badges instead; off by default so it never doubles Desktop's cue unasked. Its choices are T3 Code's sound and Desktop's own presets, ported below.
+// Desktop can chime at turn end while background work is still pending, and the SDK cannot override that cue; default off to avoid an unsolicited second sound.
 const COMPLETION_SOUND_KEY = ['hermes-t3sidebar-preferences', 'completion-sound'];
 const validCompletionSound = value => value === 'none' || value === 't3' || /^hermes-(?:[1-9]|1[0-4])$/.test(value);
 function readCompletionSound(ctx) {
@@ -78,9 +71,8 @@ function readCompletionSound(ctx) {
 function useCompletionSound(ctx) {
   return useQuery({ queryKey: COMPLETION_SOUND_KEY, queryFn: () => readCompletionSound(ctx), initialData: () => readCompletionSound(ctx), staleTime: Infinity }).data;
 }
-// Desktop's own Completion Sound row (Settings → Notifications → Sounds), which the user switches there.
 const NATIVE_SOUND_SETTING = '/settings?tab=notifications&page=sounds&setting=completionSound';
-// Desktop's sound and mute preferences, read from the keys its own stores persist (store/completion-sound.ts, store/haptics.ts); read only, never written. Null when the keys are unreadable or unknown, so a renamed key shows an unknown state rather than a wrong one.
+// These private Desktop preferences belong to store/completion-sound.ts and store/haptics.ts; do not write them here.
 export function readNativeSound(storage = globalThis.localStorage) {
   try {
     const muted = storage.getItem('hermes.desktop.hapticsMuted'), stored = storage.getItem('hermes.desktop.completionSoundVariantId');
@@ -153,13 +145,10 @@ export const HERMES_SOUNDS = [null,
   { name: 'Sonar ping', play: (ac, m, t) => { toneVoice(ac, m, t, { freq: A2, dur: 0.95, gain: 0.036, attack: 0.008 }); toneVoice(ac, m, t + 0.42, { freq: A3, dur: 0.55, gain: 0.014, attack: 0.01 }); airPuff(ac, m, t, { freq: 600, gain: 0.005, decay: 0.2, q: 0.5 }); } },
   { name: 'Music box', play: (ac, m, t) => [E6, C6, G5, E5].forEach((freq, i) => pluckVoice(ac, m, t + i * 0.09, { freqFrom: freq, freqTo: freq * 0.998, gain: 0.02 - i * 0.002, decay: 0.2, glide: 0.06 })) }
 ];
-// The plugin's choices: None, T3 Code's sound, then Desktop's presets by their Desktop names.
 export const COMPLETION_SOUNDS = [{ id: 'none', label: 'None' }, { id: 't3', label: 'T3 Code', plugin: true },
   ...HERMES_SOUNDS.flatMap((sound, id) => sound ? [{ id: `hermes-${id}`, label: sound.name }] : [])];
-// One lazily created AudioContext, only once a sound is wanted. Browsers keep it suspended until a gesture, so a gesture also resumes it and decodes T3's sound ahead of the first cue.
 export function createSoundPlayer(win = globalThis.window, data = T3_COMPLETION_MP3) {
   let context = null, buffer = null, playingUntil = 0, reverb = null, playing = false, ended = null, queued = Promise.resolve(), generation = 0;
-  // The settings page disables its play buttons while a sound plays, since a preview started meanwhile is dropped (see play).
   const listeners = new Set();
   const setPlaying = value => { if (playing !== value) { playing = value; listeners.forEach(listener => listener()); } };
   const audio = () => {
@@ -171,7 +160,6 @@ export function createSoundPlayer(win = globalThis.window, data = T3_COMPLETION_
   };
   const decoded = ac => buffer ??= Promise.resolve().then(() => ac.decodeAudioData(Uint8Array.from(win.atob(data), char => char.charCodeAt(0)).buffer))
     .catch(error => { buffer = null; throw error; });
-  // Desktop's chain: voices → master → low-pass → dry + a short generated room reverb → out. Returns how long the preset lasts: until its last voice stops, which the voices schedule themselves, reverb tail excluded.
   function synth(ac, sound) {
     if (!reverb) {
       const length = Math.floor(ac.sampleRate * 1.6);
@@ -189,7 +177,6 @@ export function createSoundPlayer(win = globalThis.window, data = T3_COMPLETION_
     sound.play(voices, master, now + 0.01);
     return end - now;
   }
-  // Starts the sound unless one still plays: two sounds at once would blur into one.
   async function play(choice) {
     const hermes = /^hermes-(\d+)$/.exec(choice)?.[1], preset = hermes && HERMES_SOUNDS[Number(hermes)];
     if (choice !== 't3' && !preset) return false;
@@ -214,7 +201,7 @@ export function createSoundPlayer(win = globalThis.window, data = T3_COMPLETION_
     playing: () => playing,
     unlock() { const ac = audio(); if (ac) void decoded(ac).catch(() => {}); },
     play,
-    // Notifications are never dropped: each waits for the sound before it, so sessions settling together give one sound each, in turn. A preview starting in the gap pushes the next one back again; the timer can also fire just before the audio clock, hence the retries.
+    // Keep simultaneous completions audible separately; retry if a preview wins the slot or the timer fires early relative to the audio clock.
     queue(choice) {
       const owner = generation;
       const next = async () => { for (let tries = 0; tries < 8 && owner === generation; tries++) { if (busy()) await wait(); if (owner !== generation || await play(choice) || !busy()) return; } };
@@ -224,38 +211,34 @@ export function createSoundPlayer(win = globalThis.window, data = T3_COMPLETION_
     dispose() { generation++; const ac = context; context = null; buffer = null; reverb = null; playingUntil = 0; win?.clearTimeout(ended); ended = null; setPlaying(false); listeners.clear(); void ac?.close?.().catch(() => {}); }
   };
 }
-// The sound follows the cards' own Done and Input badges (cardStatus): it plays when a card newly shows Input, or when a new completion marker reaches a card that no Working status outranks, once for each such card. Done comes from the backend's completion markers, recorded only for a turn that leaves nothing to report back, so a turn ending while subagents or a notifying background command still run gives none. A marker that arrives while the card still reads Working waits for it to stop, even if the open session acknowledges it meanwhile, which hides its badge. The first snapshot and cards that only appear later (older history) set the baseline without a sound.
+// A completion marker can arrive before the list or runtime snapshot catches up; hold it even if the open session acknowledges it in the meantime.
 const HELD_MARKER_LIMIT = 200;
 export function attentionCue(state, sections, completions) {
   const rows = new Map(SECTIONS.flatMap(section => sections[section] || EMPTY_ROWS).map(row => [row.key, row]));
   const status = new Map([...rows].map(([key, row]) => [key, cardStatus(row, false)]));
   const input = new Set([...status].filter(([, value]) => value === 'input').map(([key]) => key));
   const markers = new Map(Object.entries(completions || {}).filter(([, marker]) => marker?.done_token).map(([key, marker]) => [`${key}\n${marker.done_token}`, key]));
-  // Native unread has no marker identity: it counts only for cards already listed.
+  // Desktop's native unread flag has no completion identity.
   const unread = new Set([...rows.values()].filter(row => status.get(row.key) === 'done' && !row.completion?.done_token).map(row => `${row.key}\nunread`));
   if (!state.seen) { Object.assign(state, { seen: new Set([...markers.keys(), ...unread]), held: new Map(), input, keys: new Set(rows.keys()) }); return 0; }
-  // One cue per card: a card that ends on a question and releases its completion in the same poll counts once.
   const cues = new Set([...input].filter(key => state.keys.has(key) && !state.input.has(key)));
   for (const id of unread) { const key = id.slice(0, id.lastIndexOf('\n')); if (!state.seen.has(id) && state.keys.has(key)) cues.add(key); }
   for (const [id, key] of markers) if (!state.seen.has(id)) { state.held.delete(key); state.held.set(key, id); }
   for (const [key] of state.held) {
     const value = status.get(key);
-    // Not listed yet (a session newer than the list), or still Working: keep waiting.
     if (value === undefined || value === 'working') continue;
     state.held.delete(key);
     cues.add(key);
   }
   while (state.held.size > HELD_MARKER_LIMIT) state.held.delete(state.held.keys().next().value);
-  // A completion stays known while its marker exists, so a card that leaves Done (a new turn) and returns to it with the same marker stays silent.
   state.seen = new Set([...markers.keys(), ...unread]);
   state.input = input; state.keys = new Set(rows.keys());
   return cues.size;
 }
 const activationEpoch = sdk.atom(gatewayActivationEpoch());
-// Plugin pages currently mounted, newest last. Desktop mounts a route page in the workspace only while the router is on its path and exposes no route state to plugins, so each page publishes its own presence; the sidebar then drops the session highlight and lights the page's footer button, as the native sidebar does on its own pages.
+// Desktop exposes no router state to plugins, so route pages report their own mounts.
 const shownPages = sdk.atom([]);
 const NO_SESSION = sdk.atom(null);
-// For a Desktop without host.state.awaitingResponse.
 const NO_FLAG = sdk.atom(false);
 function useShowPage(route) {
   useLayoutEffect(() => {
@@ -263,14 +246,13 @@ function useShowPage(route) {
     return () => { const pages = [...shownPages.get()], index = pages.lastIndexOf(route); if (index >= 0) pages.splice(index, 1); shownPages.set(pages); };
   }, [route]);
 }
-// The page in front of the user, or null while a chat is: a focused session tile keeps its own chat on screen beside a page, and its runtime id then differs from the primary one (hosts without focusedSessionId count as primary).
+// A focused tile can still show its chat while the primary pane is on a plugin page.
 export function useShownPage() {
   const pages = useValue(shownPages), focused = useValue(host.state.focusedSessionId ?? NO_SESSION), primary = useValue(host.state.activeSessionId ?? NO_SESSION);
   return host.state.focusedSessionId && focused !== primary ? null : pages.at(-1) ?? null;
 }
 export const durableId = row => row._lineage_root_id || row.id;
 export const aliases = row => [...new Set([row.id, row.resolved_id, durableId(row), ...(row._lineage_ids || [])].filter(Boolean))];
-// Membership without building the alias array, for checks that run over every row.
 const hasAlias = (row, id) => !!id && (row.id === id || row.resolved_id === id || durableId(row) === id || !!row._lineage_ids?.includes(id));
 export function seconds(value) {
   if (typeof value === 'number') return value > 1e12 ? value / 1000 : value;
@@ -300,9 +282,7 @@ export function captureScope() {
 }
 // Desktop names the local connection 'local' in session owners, where a scope holds null.
 const ownsScope = (owner, scope) => owner?.connectionId === (scope.connectionId ?? 'local') && owner?.profile === scope.profile;
-// The profile a response must name: the route's target when discovery gave one, otherwise the scope's own.
 const servedProfile = (scope, route) => route?.targetProfile || scope.profile;
-// captureScope as React state: a source, profile, gateway or activation change renders again with a new scope.
 function useScope() {
   const connectionId = useValue(host.state.connectionId), profile = useValue(host.state.profile);
   useValue(host.state.gateway);
@@ -332,7 +312,7 @@ export function validState(value) {
   }
   return value;
 }
-// Elapsed Working time counts from when the user's work began: the hook keeps that start across automatic wake-ups (subagent results, background-process notices, heartbeats) while its turn is open or ended with background work pending, otherwise the native in-flight turn is the start (the backend reports a manual compaction's first observation there too). A session kept Working only by subagents or awaited background processes counts from the hook's start. The hook's open turn covers runtimes without native starts.
+// An automation wake-up can start a new native turn without starting new user work; the hook preserves the original start across that gap.
 export function workingSince(status, matches, run) {
   if (status !== 'working') return null;
   const own = matches.filter(item => item.status === 'working' || item.status === 'starting');
@@ -343,10 +323,8 @@ export function workingSince(status, matches, run) {
   return own.length && continued == null ? null : run.started_at;
 }
 export const visibleSource = row => !['cron', 'tool', 'oneshot', 'kanban', 'subagent'].includes(String(row.source || '').toLowerCase());
-// The conversation's own turn is in flight: a bare "starting" (agent rebuild on open) is not work.
+// Desktop uses bare 'starting' for an agent rebuild: it signals neither a running turn nor safe idle.
 const ownTurn = item => item.status === 'working' || item.status === 'starting' && item.turn_started_at > 0;
-// Running subagents across the card's runtimes, for display. A runtime whose count is unknown in this snapshot lends its
-// last known count (rememberSubagents); runtimes that never reported one are skipped. Null when no runtime has a count.
 function displayedSubagents(matches) {
   const counts = new Map();
   for (const item of matches) {
@@ -355,9 +333,7 @@ function displayedSubagents(matches) {
   }
   return counts.size ? [...counts.values()].reduce((sum, count) => sum + count, 0) : null;
 }
-// When a successful poll cannot read a runtime's subagents (null), keep showing that runtime's last known count instead of
-// dropping it. Display only: classification still uses the fresh value. The memory is per scope and forgets runtimes that
-// leave the snapshot. Returns the same array when nothing was filled in, so memoized classification is unaffected.
+// Remember counts for display only: stale subagent data must not keep a session Working.
 export function rememberSubagents(live, memory, scope) {
   if (memory.scope !== scope) { memory.scope = scope; memory.counts = new Map(); }
   const next = new Map();
@@ -373,7 +349,6 @@ export function rememberSubagents(live, memory, scope) {
   memory.counts = next;
   return filled ? result : live;
 }
-// Hover title for a Working card. Null when the subagent count is unknown: the badge then shows only the elapsed time.
 export function workingDetail(row) {
   if (row.working !== true) return null;
   const subagents = row.workingSubagents > 0 ? `${row.workingSubagents} subagent${row.workingSubagents > 1 ? 's' : ''} running` : null;
@@ -398,12 +373,10 @@ export function isEmptySession(row, runtimes = [], ids = aliases(row)) {
   const runtimeCounts = runtimes.map(item => item.message_count).filter(knownCount);
   const count = knownCount(row.message_count) ? row.message_count : runtimeCounts.includes(0) ? 0 : null;
   const contentful = item => typeof item.title === 'string' && item.title.trim() && !/^untitled session$/i.test(item.title.trim()) || typeof item.preview === 'string' && item.preview.trim();
-  // Missing counts are unknown history, not proof of a fresh session. Content wins
-  // over a stale zero count; runtime evidence is already source/profile-qualified.
+  // Native counts can be stale; a title or preview is stronger evidence than a zero count.
   return count === 0 && !runtimeCounts.some(value => value > 0) && ![row, ...runtimes].some(contentful);
 }
 export const sessionTitle = row => row.newSession ? 'New session' : row.title || 'Untitled session';
-// A content fingerprint: which text a composer held when it last matched a draft.
 export function draftHash(text) {
   let hash = 0x811c9dc5;
   for (let index = 0; index < text.length; index++) { hash ^= text.charCodeAt(index); hash = Math.imul(hash, 0x01000193); }
@@ -411,7 +384,6 @@ export function draftHash(text) {
 }
 const validDraft = draft => typeof draft?.session_id === 'string' && draft.session_id && (draft.text === null || typeof draft.text === 'string') &&
   Number.isSafeInteger(draft.seq) && Number.isFinite(draft.edited_at) && (draft.cwd === null || typeof draft.cwd === 'string');
-// A server draft whose session has neither stored history nor a live runtime here becomes its own card; opening it starts a session in its folder.
 export function withDraftRows(rows, drafts) {
   if (!drafts?.length) return rows;
   const known = new Set(rows.flatMap(aliases));
@@ -437,20 +409,18 @@ function matchesFilters(row, tokens, project, index) {
 export function mergeRows(rich, extra = [], live = [], extraRich = false, archives = []) {
   return overlayLive(mergeStored(rich, extra, extraRich, archives), live);
 }
-// The stored half of the merge: ordered history rows and every alias they cover. Runtime polls change far more often than history, so the
-// sidebar keeps this result while overlayLive applies each new runtime snapshot to it.
+// Runtime polls change more often than history, so cache the lineage merge independently.
 export function mergeStored(rich, extra = [], extraRich = false, archives = []) {
   const rows = new Map(), aliasIndex = new Map(), order = new Map();
   let sequence = 0;
-  // Archive feed wins over stale active pages, and remains rich/project-filterable.
+  // The archive feed can be fresher than cached active pages.
   for (const [list, limited] of [[extra, !extraRich], [rich, false], [archives, false]]) for (const row of list) {
     const key = durableId(row);
     if (!key || !visibleSource(row)) continue;
     const incoming = aliases(row);
     let previousKey = rows.has(key) ? key : undefined;
     if (previousKey === undefined) {
-      // Index aliases once; retain the original first-insertion match when an
-      // unusual overlapping lineage refers to more than one existing card.
+      // Overlapping lineages can match several cards; resolve ties in stored insertion order, not alias order.
       for (const alias of incoming) for (const candidate of aliasIndex.get(alias) || []) {
         if (previousKey === undefined || order.get(candidate) < order.get(previousKey)) previousKey = candidate;
       }
@@ -473,13 +443,11 @@ export function mergeStored(rich, extra = [], extraRich = false, archives = []) 
   const stored = [...rows.values()];
   return { rows: stored, known: new Set(stored.flatMap(aliases)) };
 }
-// The live half: runtimes lend stored rows what they lack and add live-only rows, without changing the stored result they read. A stored
-// row's key is one of its own aliases, so a live-only row never replaces one and always comes after them.
 export function overlayLive({ rows, known }, live = []) {
   const byStoredId = new Map(), liveOnly = [], added = new Set();
   for (const item of live) {
     if (!visibleSource(item) || !item.session_key) continue;
-    // Ambiguous runtimes cannot lend one another workspace/provider metadata.
+    // Duplicate runtimes may disagree on workspace or provider.
     byStoredId.set(item.session_key, byStoredId.has(item.session_key) ? null : item);
     if (known.has(item.session_key) || added.has(item.session_key)) continue;
     liveOnly.push({ ...item, id: item.session_key, _limited: !knownWorkspace(item), _liveOnly: true }); added.add(item.session_key);
@@ -487,8 +455,7 @@ export function overlayLive({ rows, known }, live = []) {
   return (liveOnly.length ? [...rows, ...liveOnly] : rows).map(row => {
     const runtime = byStoredId.get(row.resolved_id || row.id);
     if (!runtime) return row;
-    // Unknown runtime evidence must not erase stored facts. Workspace is one
-    // projection: an explicit Home object proves detachment; null alone does not.
+    // An explicit Home projection proves detachment; a null path alone does not.
     const fields = {};
     if (isEmptySession(row, [runtime]) && knownWorkspace(runtime) && runtime.project) Object.assign(fields, { cwd: runtime.cwd ?? null, project: runtime.project });
     // The first persisted prompt makes the card nonempty before usage records its provider.
@@ -515,19 +482,13 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
     if (!visibleSource(row)) continue;
     const meta = metadata.sessions[durableId(row)] || DEFAULT_META;
     const ids = aliases(row);
-    // Preserve snapshot order and repeated entries, but do not rescan every runtime per card.
     const positions = new Set();
     for (const id of ids) for (const index of runtimeIndex.get(id) || EMPTY_ROWS) positions.add(index);
     const matches = [...positions].sort((a, b) => a - b).map(index => live[index]);
-    // Waiting wins over every metadata shelf and working signal, across the entire lineage.
-    // Native "starting" means the agent is being built. Opening an old session rebuilds it with no turn, which is not work:
-    // only a prompt submitted meanwhile (an in-flight turn with its start) makes it Working. A bare "starting" card stays
-    // where it was, without a badge, and is not idle, so archive/delete/move stay refused until the build settles.
     const observed = !runtimeKnown ? 'unknown' : matches.some(i => i.status === 'waiting') ? 'waiting'
       : matches.some(i => ownTurn(i) || Number.isInteger(i.running_subagents) && i.running_subagents > 0 || i.awaiting_processes === true) ? 'working'
       : matches.some(i => !['idle', 'working', 'starting', 'waiting'].includes(i.status)) ? 'unknown' : matches.some(i => i.status === 'starting') ? 'starting' : 'idle';
-    // After a failed poll the last snapshot still places the card, so one failure does not dump every shelf into Ready,
-    // but its status is no longer confirmed: reporting unknown keeps archive/delete/move refused until a poll succeeds.
+    // A failed poll should neither reshuffle shelves nor authorize actions based on stale runtime state.
     const status = runtimeStale ? 'unknown' : observed;
     const woke = Number.isFinite(meta.woke_at) && meta.woke_at > 0 || meta.state === 'snoozed' && meta.wake_at <= now;
     const section = observed === 'waiting' ? 'active'
@@ -537,14 +498,10 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
       : meta.pinned ? 'pinned'
       : observed === 'working' ? 'working' : 'active';
     const newSession = isEmptySession(row, runtimeKnown ? matches : [], ids);
-    // A draft saved on the server, typed here or on another client: it keeps an empty session's card and tints any card.
     const drafted = !!draftIds?.size && ids.some(id => draftIds.has(id));
     if ((tokens.length || project !== '*') && !matchesFilters({ ...row, newSession }, tokens, project)) continue;
     // Runtime last_active is also a resume/reattach clock, not conversation progress.
     const activity = seconds(row.last_active || row.updated_at || row.started_at || row.created_at);
-    // The Working badge follows the last snapshot even after a failed poll (status is then unknown, for action safety):
-    // a solid ring when the conversation's own turn runs, dashed when only subagents or a background command keep it busy,
-    // and the running subagent count. Primitive fields keep card memoization exact.
     const working = observed === 'working';
     result[section].push({ ...row, key: durableId(row), meta, completion: metadata.completions?.[durableId(row)] || null, runStartedAt: workingSince(observed, matches, metadata.runs?.[durableId(row)]), section, status, woke, newSession, drafted,
       activity,
@@ -553,9 +510,7 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
   }
   for (const section of SECTIONS) result[section].sort((a, b) => {
     if (section === 'active' && (a.status === 'waiting') !== (b.status === 'waiting')) return a.status === 'waiting' ? -1 : 1;
-    // Every shelf puts the most recent first: Working by its turn start (shortest elapsed time on top; activity moves on every
-    // message, which made cards jump), falling back to activity when the start is unknown; Snoozed by the nearest wake time;
-    // the others by last activity (native history has no archive timestamp).
+    // Turn-start order stops messages from moving Working cards; native history supplies no archive timestamp.
     const delta = section === 'snoozed' ? a.meta.wake_at - b.meta.wake_at
       : section === 'working' ? (b.runStartedAt ?? b.activity) - (a.runStartedAt ?? a.activity) : b.activity - a.activity;
     return delta || a.key.localeCompare(b.key);
@@ -570,19 +525,16 @@ export function snoozeRemaining(wakeAt, now = Date.now() / 1000) {
 }
 export function snoozePreciseRemaining(wakeAt, now = Date.now() / 1000) {
   const minutes = Math.max(0, Math.ceil((wakeAt - now) / 60));
-  // Leading zero units are dropped (12h 14min, not 0d 12h 14min); minutes always remain, and inner zeros keep their place.
   const units = [[Math.floor(minutes / 1440), 'd'], [Math.floor(minutes / 60) % 24, 'h'], [minutes % 60, 'min']];
   const first = units.findIndex(([value], index) => value > 0 || index === units.length - 1);
   return `${units.slice(first).map(([value, unit]) => `${value}${unit}`).join(' ')} left`;
 }
-// The snooze menu's two rows: hours from now, then days at the configured preset time.
 export function snoozePresets(now = Date.now(), presetTime = '09:00') {
   const [hour, minute] = (validSnoozeTime(presetTime) ? presetTime : '09:00').split(':').map(Number);
   const labelTime = `${hour}:${String(minute).padStart(2, '0')}`;
   // Calendar arithmetic preserves the configured local time across daylight-saving changes.
   const day = offset => { const date = new Date(now); date.setDate(date.getDate() + offset); date.setHours(hour, minute, 0, 0); return date; };
   const preset = (label, name, offset, span = 1) => { const date = day(offset); return { label, name, span, date, wake_at: Math.floor(date.getTime() / 1000) }; };
-  // Monday is the next Monday, never today. On a Sunday it is also +1 day, on a Monday also +1 week: the two choices then merge into one button spanning both columns.
   const mondayOffset = (8 - new Date(now).getDay()) % 7 || 7;
   const days = mondayOffset === 1 ? [preset('+1 day = Monday', 'Tomorrow, Monday', 1, 2), preset('+1 week', 'In 1 week', 7)]
     : mondayOffset === 7 ? [preset('+1 day', 'Tomorrow', 1), preset('Monday = +1 week', 'Monday, in 1 week', 7, 2)]
@@ -608,22 +560,16 @@ export function verifyAction(state, id, payload) {
   if (!expected) throw new Error('The server did not confirm this change. Refresh and retry.');
   return state;
 }
-// A read overlapping a plugin write is discarded so it cannot publish pre-write data. That is not a failure:
-// the query retries after the writer exits instead of entering an error state.
+// A poll overtaken by a write must retry rather than republish pre-write data.
 class SupersededRead extends Error {}
-// The single writer rejects overlapping writes; background work treats this as a transient state to retry, not a failure to report.
 class WriterBusy extends Error {}
 const retrySuperseded = (failures, error) => error instanceof SupersededRead && failures < 6;
 const retrySupersededDelay = failures => Math.min(250 * 2 ** failures, 4000);
-// A single metadata writer per plugin instance. Every await is fenced by activation epoch.
-// Read generations + React Query cancellation prevent an old poll overwriting a write.
 export function createController(ctx, client = queryClient, env = { capture: captureScope, routes: () => host.profileRoutes(), host }) {
   let disposed = false, writing = false, generation = 0;
   let pendingRoutes = null, archiveHead = null;
   const wakeAcks = new Map(), doneAcks = new Map(), deleteRequests = new Map(), draftStates = new Map();
-  // Per source and profile, kept in plugin storage across restarts: the sync cursor, the drafts as last received (deleted ones as markers,
-  // each with the fingerprint of the text this client's composer last matched), and local changes not yet acknowledged, so text typed
-  // before Desktop prunes it or closes survives until the next sync.
+  // Persist pending edits so they survive Desktop's composer pruning or shutdown before the next sync.
   function draftState(scope) {
     const key = `drafts:${scope.connectionId ?? 'local'}:${scope.profile}`;
     if (draftStates.has(key)) return draftStates.get(key);
@@ -631,15 +577,11 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     try { stored = ctx.storage.get(key, null); } catch (_) { stored = null; }
     const entries = value => Object.entries(value && typeof value === 'object' ? value : {});
     const optional = (value, type) => value == null || typeof value === type;
-    // Each record is checked whole and dropped alone when invalid, so one damaged entry cannot break the view or take the others with it.
     const validKnown = entry => entry && (entry.text === null || typeof entry.text === 'string') && optional(entry.cwd, 'string') && Number.isFinite(entry.edited_at) &&
       optional(entry.seen, 'string') && optional(entry.project, 'object') && !Array.isArray(entry.project);
     const validPending = change => change && typeof change.text === 'string' && Number.isFinite(change.edited_at) && optional(change.cwd, 'string') &&
       (change.discarded === undefined || typeof change.discarded === 'string');
-    // settled: the focused session once its composer has been reconciled; until then it is being entered, and an empty composer there is
-    // a copy not restored yet, never a deletion. unsaved / unshown: changed since last stored / since the cards last got the view.
-    // reads: counts the reads of the focused composer, so that only the latest one applies.
-    // deleted: sessions whose deletion was verified here, kept for the controller's life so that nothing begun before the deletion (a sync answer, even one the companion handled afterwards, a composer read, the leave hook) can bring their draft back; the accepted cost is that a draft another client writes for one of them afterwards is not shown here, though it stays on the companion and on that client.
+    // Retain verified deletions for the controller's lifetime so in-flight work cannot resurrect drafts; later edits on another client stay hidden here.
     const state = { key, running: null, settled: null, unsaved: false, unshown: false, reads: 0, deleted: new Set(),
       cursor: Number.isSafeInteger(stored?.cursor) && stored.cursor >= 0 ? stored.cursor : 0,
       known: new Map(entries(stored?.known).filter(([, entry]) => validKnown(entry))),
@@ -648,16 +590,16 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     return state;
   }
   function saveDraftState(state) {
-    // A marker's edit time is when its draft was deleted; Map order is only when its session was first seen.
+    // Map order reflects when the session was first seen, not when its draft was deleted.
     if (state.known.size > DRAFT_STATE_LIMIT) {
       const markers = [...state.known].filter(([, entry]) => entry.text === null).sort((a, b) => a[1].edited_at - b[1].edited_at);
       for (const [id] of markers.slice(0, state.known.size - DRAFT_STATE_LIMIT)) state.known.delete(id);
     }
     state.unsaved = false;
     try { ctx.storage.set(state.key, { cursor: state.cursor, known: Object.fromEntries(state.known), pending: Object.fromEntries(state.pending) }); }
-    catch (_) { /* Sync still works for this run. */ }
+    catch (_) {  }
   }
-  // What the cards need: every session with a nonblank draft, local changes first. No text, so the query cache never holds composer contents.
+  // Keep composer text out of Desktop's shared query cache.
   function draftView(state) {
     const view = [];
     for (const id of new Set([...state.known.keys(), ...state.pending.keys()])) {
@@ -671,18 +613,11 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     state.unshown = false;
     if (!disposed && sameScope(scope, env.capture())) client.setQueryData(draftSyncKey(scope), draftView(state));
   }
-  // Cards' own draft markers, which only the focused card polls: rereads their composers once a draft was deleted or changed elsewhere.
   const refreshCardDrafts = scope => refresh(scope, { queryKey: ['hermes-t3sidebar-drafts', scope.connectionId, scope.profile, scope.epoch] });
   const draftKeyFor = (state, target) => target.ids?.find(id => state.known.has(id) || state.pending.has(id)) ?? target.key;
-  /* Compares one composer with the draft state. The most recent edit wins:
-     - a composer unchanged since it last matched the draft, while the draft changed (or was deleted) elsewhere since, takes the newer text;
-     - entering a session whose composer is empty under an existing draft: Desktop's dead-session prune erased the local copy of a session
-       without stored history, so the draft is put back (as it is into a composer that never held this draft);
-     - any other difference is a local edit, kept as pending and sent with the next sync (blank text deletes the draft).
-     Only a mounted composer is written. False means retry once it is: a failed write, or, when entering, a composer not mounted yet. */
+  // Desktop prunes local drafts for sessions without stored history, so an empty composer on entry is not proof of deletion.
   async function reconcileDraft(scope, state, target, { mounted = () => false, entering = false, current = () => true, left = false } = {}) {
     const raw = await readComposer(scope, target.address, left);
-    // A newer read has started since: it sees at least as recent a composer, and acts on it.
     if (!current()) return true;
     if (raw === null) return !entering;
     const key = draftKeyFor(state, target), local = raw.trim() ? raw : '', localHash = draftHash(local);
@@ -690,11 +625,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     const known = state.known.get(key), pending = state.pending.get(key);
     if (local === (pending ? pending.text : known?.text ?? '')) {
       if (known && !pending && known.seen !== localHash) { known.seen = localHash; state.unsaved = true; }
-      // Typed before its session was listed: the folder is known now.
       if (pending && !pending.cwd && target.cwd) { pending.cwd = target.cwd; state.unsaved = state.unshown = true; }
       return true;
     }
-    // A composer without a fingerprint never matched any version of this draft: still empty, it last matched its absence.
     if (!pending && known && (known.seen === localHash || known.seen == null && !local || entering && known.text !== null && (!local || known.seen == null))) {
       if (!mounted()) return true;
       if (!(await writeComposer(scope, target.address, known.text ?? ''))) return false;
@@ -702,38 +635,30 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       state.unsaved = true;
       return true;
     }
-    // The same prune can erase text not synced yet; a pending deletion has no text to put back.
     if (entering && !local && pending?.text) return !mounted() || writeComposer(scope, target.address, pending.text);
-    // A copy of a draft discarded here whose deletion is not synced yet, as when its clear failed: cleared like one deleted elsewhere, never an edit.
+    // A failed clear can leave discarded text in Desktop; do not sync it back as a new edit.
     if (local && pending?.discarded === localHash) return !mounted() || writeComposer(scope, target.address, '');
     state.pending.set(key, { text: local, cwd: target.cwd ?? pending?.cwd ?? known?.cwd ?? null, edited_at: Date.now() / 1000 });
     state.unsaved = state.unshown = true;
     return true;
   }
-  // The focused composer, by whichever reader comes first after a focus change (entry, the local poll or a sync).
-  // Focus can move to another session of the same scope while a read is in flight: the reader of the session it left then neither writes that composer nor marks it settled, which would make the session focused now count as entered again, and a clear there as a prune.
+  // Reads can finish out of order even after re-entering the same session; settling a departed composer can make a real clear in the current one look like an entry prune.
   async function reconcileFocused(scope, state, target) {
     if (!ownsFocus(scope)) return false;
     const focused = () => ownsFocus(scope) && target.ids.includes(env.host.state?.focusedStoredSessionId?.get());
-    // Reads complete out of order, also across leaving and re-entering one session: a read of a session no longer focused supersedes none.
     const ticket = focused() ? ++state.reads : state.reads, current = () => state.reads === ticket;
     const done = await reconcileDraft(scope, state, target, { mounted: focused, entering: state.settled !== target.key, current });
     if (done && focused() && current()) state.settled = target.key;
     return done;
   }
-  // A composer still holding the exact text of a draft deleted since (discarded here, sent or cleared elsewhere), which Desktop keeps until that
-  // session is next focused and cleared: it no longer counts as a draft. Any edit after that text does.
   function deletedCopy(state, id, text) {
     const pending = state.pending.get(id), known = state.known.get(id), hash = draftHash(text);
     return pending ? pending.text === '' && pending.discarded === hash : known?.text === null && known.seen === hash;
   }
-  // Deletes a draft with the next sync. Composers still holding its text are cleared when next focused, as for a draft sent elsewhere.
-  // local: the composer's text when it was read; the copy it still holds, possibly typed since the last poll, is the one to retire.
   function dropDraft(state, id, cwd = null, local = null) {
     const text = local?.trim() && local || state.pending.get(id)?.text || state.known.get(id)?.text;
     if (text) state.pending.set(id, { text: '', cwd, edited_at: Date.now() / 1000, discarded: draftHash(text) });
   }
-  // A deleted session's draft goes with it, so no draft-only card brings it back and no pending edit is sent for it again; the companion marks its own row deleted.
   function forgetDrafts(scope, ids) {
     const state = draftState(scope);
     for (const id of ids) {
@@ -745,15 +670,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     publishDrafts(scope, state);
   }
   const ownsFocus = scope => ownsScope(env.host.state?.focusedSessionOwner?.get(), scope);
-  // Text of one composer, or null when nothing answers for it (an unmounted session falls back to Desktop's local copy until its prune).
-  // left: the session focus has just left, whose local copy Desktop wrote from its composer as focus moved, before any prune can erase it; Desktop's getter answers an empty copy with null, which then means empty.
+  // Desktop stashes a departing composer's text before pruning; the SDK returns null for an empty stash.
   async function readComposer(scope, address, left = false) {
     const composer = env.host.composer;
     if (typeof composer?.getDraft !== 'function' || !address) return null;
     try { const text = await fenced(scope, () => composer.getDraft(address)); return typeof text === 'string' ? text : left && text === null ? '' : null; }
     catch (_) { check(scope); return null; }
   }
-  // Only a mounted composer accepts text; false tells the caller to retry once it is.
+  // Desktop's setter only reaches mounted composers; callers must retry after mount.
   async function writeComposer(scope, address, text) {
     const composer = env.host.composer;
     if (typeof composer?.setDraft !== 'function' || !address) return false;
@@ -764,21 +688,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   async function fenced(scope, fn) { check(scope); const result = await fn(); check(scope); return result; }
   async function routeFor(scope) {
     check(scope);
-    // profileRoutes refreshes native profile inventory. Share concurrent work,
-    // but never retain settled route authority for a later read or user action.
+    // Profile discovery refreshes native inventory, so reuse only in-flight work, not settled authority.
     if (!pendingRoutes || !sameScope(pendingRoutes.scope, scope)) pendingRoutes = { scope: { ...scope }, work: fenced(scope, () => env.routes()) };
     const pending = pendingRoutes;
     try { return currentRoute(scope, await fenced(scope, () => pending.work)); }
     finally { if (pendingRoutes === pending) pendingRoutes = null; }
   }
-  // list and the head page of archives send their GET while the route inventory is still being discovered: their route only validates the
-  // answer's profile, and host.profileRoutes() waits for the slowest Desktop connection. Discovery still decides first: its failure wins whatever
-  // the request did, and the answer is handed over, as a getter that returns or throws it, only once the route is known.
-  // The getter checks the scope as the read takes the answer: an answer that arrived early has passed its fences before discovery ended, and
-  // a switch or a disposal can still come between them and the read.
-  // Only these two reads, because their read ticket refuses an answer a write overtook. The other reads have none and send their GET once the
-  // route is known: taking an early answer of theirs safely would need a generation check synchronous with its acceptance that never waits for
-  // an obsolete request, which is not worth one GET's latency on a result that still waits for discovery.
+  // The list and archive-head GETs can overlap discovery: the route only validates the response, and read tickets discard replies overtaken by a write.
+  // Check scope again at handoff: a response that arrives before discovery can become stale while waiting.
   async function withRoute(scope, request) {
     const discovery = routeFor(scope);
     const answer = handOver(scope, request());
@@ -786,9 +703,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     return [route, await answer];
   }
   const handOver = (scope, request) => request.then(value => () => { check(scope); return value; }, error => () => { check(scope); throw error; });
-  // The scope is always the active source and profile, which host.request and a route-less openSession reach directly, as the native Sessions list does. A click must not wait for routeFor: host.profileRoutes() enumerates every registry source and waits for the slowest (Desktop allows each 10 s), which delayed every open and project list by seconds while one source was unreachable. The epoch fence still refuses the work after a source or profile switch.
+  // Avoid profileRoutes() when the active backend suffices: discovery waits for the slowest registered connection.
   const activeRequest = (scope, method, params) => fenced(scope, () => env.host.request(method, params));
-  // Without a route, the tree comes from the active backend; an operation that already holds a route reuses it.
   async function projectsFor(scope, route) {
     const params = { preview_limit: 0 };
     const value = await (route === undefined ? activeRequest(scope, 'projects.tree', params) : fenced(scope, () => env.host.requestProfile(route, 'projects.tree', params)));
@@ -825,9 +741,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   function refresh(scope, filters) {
     if (disposed || !sameScope(scope, env.capture())) return;
-    // Exact readback confirms an action; full-list refresh is background work.
-    // Query errors must not replace the write result or escape unhandled.
-    try { void Promise.resolve(client.invalidateQueries(filters)).catch(() => {}); } catch (_) { /* background refresh */ }
+    // Exact readback verifies the write; later query errors must not turn it into a reported failure.
+    try { void Promise.resolve(client.invalidateQueries(filters)).catch(() => {}); } catch (_) {  }
   }
   const archiveOrder = value => JSON.stringify([value.has_more, value.sessions.map(row => [durableId(row), row.id])]);
   async function invalidateArchiveTail(scope, offset, ticket) {
@@ -836,12 +751,11 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   function updateRows(scope, ids, patch, archived) {
     check(scope);
-    if (typeof client.getQueriesData !== 'function') return; // Minimal cache adapters may have no loaded lists.
+    if (typeof client.getQueriesData !== 'function') return;
     const matches = row => aliases(row).some(id => ids.has(id)) || ids.has(row.session_key);
     const queries = client.getQueriesData({ queryKey: scopeKey(scope) })
       .filter(([key, data]) => ['sessions', 'expanded', 'archives', 'page', 'archive-page', 'runtime'].includes(key[4]) && Array.isArray(data?.sessions));
-    // Transfer only an already-loaded native row, never manufacture a rich row
-    // from a runtime or metadata record. Preserve project/history richness.
+    // A runtime or metadata record is not a substitute for the native listing's history and project fields.
     let known;
     for (const [key, data] of queries) {
       if (key[4] !== 'runtime') known = data.sessions.find(matches);
@@ -862,7 +776,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; deleteRequests.clear(); doneAcks.clear(); }, check,
     async hasDraft(scope, row) {
       check(scope);
-      // The public getter is ID-addressed, not route-qualified. Use the same tip as open().
+      // Desktop's draft getter takes an ID without a source or profile; guard against reading another owner's focused composer.
       const composer = env.host.composer, id = row.resolved_id || row.id;
       if (typeof composer?.getDraft !== 'function' || !id) return false;
       const ownerMatches = () => {
@@ -872,7 +786,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       };
       if (!ownerMatches()) return false;
       try {
-        // Reduce at the SDK boundary: no composer text enters QueryCache or plugin storage.
         const present = await fenced(scope, async () => {
           const text = await composer.getDraft(id);
           return typeof text === 'string' && text.trim().length > 0 && !(!hasAlias(row, env.host.state?.focusedStoredSessionId?.get()) && deletedCopy(draftState(scope), id, text));
@@ -880,12 +793,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         return ownerMatches() && present;
       } catch (_) { check(scope); return false; }
     },
-    // The start of a session's draft for its action menu, read when the menu opens. It goes to that menu's own state only, never to the query cache.
     async draftPreview(scope, row) {
       check(scope);
       const state = draftState(scope), id = row.resolved_id || row.id;
-      // The composer is the newest copy; the synced state answers for a session without one (a draft-only card, another client's draft).
-      // The composer getter is ID-addressed, so a focused session owned by another source or profile is not read, as in hasDraft.
       const foreign = hasAlias(row, env.host.state?.focusedStoredSessionId?.get()) && !ownsFocus(scope);
       const local = row._draftOnly || foreign ? null : await readComposer(scope, id);
       check(scope);
@@ -914,7 +824,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       const ticket = generation;
       readTicket(scope, ticket);
       const request = (offset, limit) => fenced(scope, () => ctx.rest(`/archives?offset=${offset}&limit=${limit}`));
-      // Only the head page goes out alongside discovery; older pages follow it as before.
       const [route, head] = await withRoute(scope, () => request(0, ARCHIVE_FIRST_PAGE_SIZE)), sessions = [];
       let has_more = true;
       for (let page = 0; page <= pages && has_more; page++) {
@@ -928,14 +837,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           if (typeof value.has_more !== 'boolean' || value.sessions.some(row => row.archived !== true)) throw new Error('Invalid native archive listing response.');
           return value;
         };
-        // Poll the small head normally. Older pages reconcile on history events, shifted boundaries or a bounded recovery interval, not every head poll.
+        // Cache older pages so routine polls do not grow with the loaded archive.
         const value = page ? await fenced(scope, () => client.fetchQuery({ queryKey: pageKey,
           staleTime: ARCHIVE_TAIL_STALE_MS, gcTime: HISTORY_PAGE_GC_MS, queryFn: read })) : await read();
         readTicket(scope, ticket);
         if (!page || previous !== value) {
           const signature = archiveOrder(value);
           const priorSignature = page ? previous && archiveOrder(previous) : archiveHead && sameScope(archiveHead.scope, scope) && archiveHead.signature;
-          // Offset pagination shifts every later boundary after an insertion/removal.
+          // An insertion or removal shifts all later offset boundaries.
           if (priorSignature !== signature) await invalidateArchiveTail(scope, offset, ticket);
           if (!page) archiveHead = { scope, signature };
         }
@@ -950,8 +859,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async expanded(scope, pages) {
       const ticket = generation;
       readTicket(scope, ticket);
-      // Not read alongside discovery like the polled reads: an expansion is a user action, and its pages go through React Query, whose shared
-      // in-flight fetch and cached error the fences of one call cannot guard.
+      // React Query can share an in-flight fetch or cached error beyond the caller that checked the route.
       const route = await routeFor(scope), sessions = [];
       let has_more = true;
       for (let page = 1; page <= pages && has_more; page++) {
@@ -981,8 +889,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         await client.cancelQueries({ queryKey: native ? scopeKey(scope) : key, exact: !native }); check(scope);
         if (native) {
           const route = await routeFor(scope), archived = payload.action === 'archive';
-          const before = await archiveFlag(scope, route, id); // Unsupported/missing durable rows cannot be written.
-          // Native authenticated HTTP, as the native sidebar archives: Desktop's gateway protocol refuses the session.archive RPC for a session this window has not opened.
+          const before = await archiveFlag(scope, route, id);
+          // Desktop requires a loaded session revision for archive and title RPCs, so both edits use HTTP.
           const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/archive`, { method: 'POST', body: { archived } }));
           if (saved?.ok !== true || saved.profile !== servedProfile(scope, route) || saved.session_id !== id || saved.archived !== archived) throw new Error('The server did not confirm this native archive change. Refresh and retry.');
           updateRows(scope, new Set([id]), { archived }, archived);
@@ -990,8 +898,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           try {
             state = validState(await fenced(scope, () => ctx.rest('/state')));
             const meta = state.sessions[id];
-            // Record an explicit Ready restoration even for external archives with no plugin metadata,
-            // so the companion's organized-row backfill retains an older unarchived conversation.
+            // Without a metadata entry, the companion cannot backfill an older conversation restored to Ready.
             const metadataPayload = !archived && (!meta || meta.state !== 'active') ? { action: 'restore' } : null;
             if (metadataPayload) {
               await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}`, { method: 'POST', body: metadataPayload }));
@@ -1003,11 +910,10 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         }
         try { await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}`, { method: 'POST', body: payload })); }
         catch (error) {
-          // The companion refuses pinning or snoozing an archived session itself (HTTP 409 native_session_archived); the transport reports it as "409: <body>".
-          // Only that exact refusal is translated; any other status, detail or unparsable body keeps its own error.
+          // The transport puts the HTTP status and raw body in the error message, which Electron may wrap.
           const body = /(?:^|error:\s*)409:\s*(\{.*\})\s*$/is.exec(String(error?.message ?? error))?.[1];
           let detail;
-          try { detail = body && JSON.parse(body).detail; } catch (_) { /* not the companion's JSON error body */ }
+          try { detail = body && JSON.parse(body).detail; } catch (_) {  }
           if (['pin', 'snooze'].includes(payload.action) && detail === 'native_session_archived') throw new Error('Unarchive this session before pinning or snoozing it.');
           throw error;
         }
@@ -1034,7 +940,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         const route = await routeFor(scope);
         const ids = new Set(aliases(row));
         if (row._liveOnly) throw new Error('This unsaved session has no stored history to rename.');
-        // Native authenticated HTTP, as the native sidebar renames: Desktop's gateway protocol refuses the session.title RPC for a session this window has not opened.
         await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
         const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(row.id)}/title`, { method: 'POST', body: { title } }));
         if (saved?.ok !== true || saved.profile !== servedProfile(scope, route) || saved.session_id !== row.id || typeof saved.title !== 'string' || !saved.title) {
@@ -1050,17 +955,13 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         }
       }
     },
-    // One call both ways, every DRAFT_SYNC_MS: the focused composer's change and every pending one go up, and the drafts changed since this
-    // client's cursor come back. Concurrent callers share the call in flight.
     async syncDrafts(scope, focus) {
       const state = draftState(scope);
-      // The state outlives an activation, but a call in flight is fenced to the one that started it.
       if (state.running && sameScope(state.running.scope, scope)) return state.running.work;
       const work = (async () => {
         const target = focus?.();
         if (target) await reconcileFocused(scope, state, target);
         const route = await routeFor(scope);
-        // At most one batch per call, the rest in the calls that follow at once; a text the companion would refuse stays pending here without holding up the others.
         const tried = new Set(), sendable = ([id, change]) => !tried.has(id) && draftFits(change.text);
         let received = false, more;
         do {
@@ -1071,7 +972,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           const value = await fenced(scope, () => ctx.rest('/drafts/sync', { method: 'POST', body }));
           if (value?.profile !== servedProfile(scope, route) || !Number.isSafeInteger(value.cursor) || value.cursor < 0 || typeof value.reset !== 'boolean' ||
             !Array.isArray(value.drafts) || !value.drafts.every(validDraft)) throw new Error('Invalid current-profile drafts response.');
-          // The companion returns the current row of every changed session, once: anything else is not an acknowledgment of what was sent.
+          // The sync endpoint returns the current row even for a submitted edit that loses a conflict.
           const listed = new Set(value.drafts.map(draft => draft.session_id));
           if (listed.size !== value.drafts.length || !sent.every(([id]) => listed.has(id)) || value.drafts.some(draft => draft.seq > value.cursor)) {
             throw new Error('Invalid current-profile drafts response.');
@@ -1084,7 +985,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
             state.known.set(draft.session_id, { text: draft.text, cwd: draft.cwd, project: draft.project ?? null, edited_at: draft.edited_at, seen: state.known.get(draft.session_id)?.seen ?? null });
           }
           for (const [id, change] of sent) {
-            // The composer held the sent text, so an edit that lost to a newer one is then replaced like any remote change.
+            // Fingerprint the submitted text, not the winner, so reconciliation can replace a losing local edit.
             const known = state.known.get(id);
             if (known) known.seen = change.discarded ?? draftHash(change.text);
             if (state.pending.get(id) === change) state.pending.delete(id);
@@ -1095,8 +996,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           if (more) saveDraftState(state);
         } while (more);
         if (target) await reconcileFocused(scope, state, target);
-        // Written even when this sync changed nothing: Desktop's plugin storage swallows a failed write (quota, permission), so a returning
-        // storage.set confirms nothing, and this save is what repairs an earlier write that silently failed.
+        // Desktop storage silently swallows write failures, so retry persistence even after an unchanged sync.
         saveDraftState(state);
         if (received) refreshCardDrafts(scope);
         state.unshown = false;
@@ -1108,8 +1008,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     },
     localDrafts(scope) { return draftView(draftState(scope)); },
     flushDrafts(scope) { refresh(scope, { queryKey: draftSyncKey(scope) }); },
-    // Entering a session: apply a newer or lost draft, retrying while its composer mounts. Leaving one: record its last text, which Desktop's
-    // prune may erase before the next sync. Neither makes a request.
     async enterDraft(scope, target) {
       if (!ownsFocus(scope)) return;
       const state = draftState(scope);
@@ -1119,51 +1017,44 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       }
       publishDrafts(scope, state);
     },
-    // The focused composer between syncs: records a change so its card, and the edit time sent with the next sync, follow it within DRAFT_FOCUS_MS.
     async noteDraft(scope, target) {
       if (!ownsFocus(scope)) return;
       const state = draftState(scope);
       await reconcileFocused(scope, state, target);
-      // Pending text is stored as soon as it changes, so closing Desktop keeps it; the cards are only told when what they show changed.
       if (state.unshown) publishDrafts(scope, state);
       else if (state.unsaved) saveDraftState(state);
     },
     async leaveDraft(scope, target) {
       const state = draftState(scope);
-      // Only a session entered and reconciled had its composer copied as focus left; a prompt sent and left before the next focused poll leaves that copy empty, and its text must not stay pending as a draft.
+      // A send just before leaving can empty the composer before the next local poll retires its draft.
       const settled = state.settled === target.key;
       if (settled) state.settled = null;
       await reconcileDraft(scope, state, target, { left: settled });
       publishDrafts(scope, state);
     },
-    // A draft whose session has no stored history and no live runtime here reopens in a new session in the same folder, then moves onto it.
     async openDraft(scope, row) {
       const state = draftState(scope), id = aliases(row).find(alias => state.pending.get(alias)?.text ?? state.known.get(alias)?.text);
       const text = id && (state.pending.has(id) ? state.pending.get(id).text : state.known.get(id)?.text);
       if (!text) throw new Error('This draft is no longer saved. Refresh and retry.');
       const cwd = state.pending.get(id)?.cwd ?? state.known.get(id)?.cwd ?? null;
-      // The version copied is its text in its folder, where it reopens: a change to either during the handoff is newer content, and stays.
       const source = () => JSON.stringify([state.pending.has(id) ? state.pending.get(id).text : state.known.get(id)?.text, state.pending.get(id)?.cwd ?? state.known.get(id)?.cwd ?? null]);
       const copied = source();
       let created = null;
-      // Only the Home branch hands Desktop a route; a folder draft creates its session on the active backend, as a project's new chat does.
       if (cwd) {
         check(scope);
         created = await this.newChat(scope, { id: cwd, path: cwd }, `hermes-t3sidebar:draft:${id}:${draftHash(text)}`);
       } else {
         const route = await routeFor(scope); check(scope);
-        // A Home draft: the public SDK opens a fresh chat without a session id, so the text moves into it and leaves the server.
+        // The SDK opens a fresh Home composer without a stored session ID.
         await fenced(scope, () => env.host.newChat(route));
       }
       const address = created ? created.stored_session_id : 'new';
       let written = false;
       for (let attempt = 0; attempt < 20 && !(written = await writeComposer(scope, address, text)); attempt++) await new Promise(resolve => setTimeout(resolve, 100));
       if (!written) throw new Error('A new session opened, but the draft could not be put into its composer. It stays saved.');
-      // No scope check here: once the new session's composer holds the text, finishing the transfer is the consistent outcome, even after a
-      // switch. Refusing it would leave the text both in the original and in the target, and reopening the original later would overwrite a
-      // newer edit saved in the target.
+      // After the new composer accepts the draft, a scope switch must not leave the original copy able to overwrite edits there.
       if (created) state.pending.set(created.stored_session_id, { text, cwd, edited_at: Date.now() / 1000 });
-      // Only the version copied leaves: one received or typed during the handoff is newer, and stays.
+      // An edit to the source draft’s text or folder during the handoff is newer than the copy.
       if (source() === copied) dropDraft(state, id, cwd);
       publishDrafts(scope, state);
       this.flushDrafts(scope);
@@ -1176,7 +1067,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       refreshCardDrafts(scope);
       this.flushDrafts(scope);
     },
-    // The session menu's figures, read only while the menu is open; the response carries the displayed figures and nothing else.
     async stats(scope, row) {
       check(scope);
       const route = await routeFor(scope), id = durableId(row);
@@ -1187,21 +1077,20 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         subagents: { count: count(value.subagents?.count), simultaneous: count(value.subagents?.simultaneous) },
         workingSeconds: count(value.working_seconds), messages: count(value.messages), modelCalls: count(value.model_calls), toolCalls: count(value.tool_calls), compressions: count(value.compressions) };
     },
-    // The backend's command catalog lists commands actually registered by loaded plugins, not merely installed files.
+    // commands.catalog lists loaded registrations, not installed plugins.
     async autotitlerAvailable(scope) {
       const route = await routeFor(scope);
       const catalog = await fenced(scope, () => env.host.requestProfile(route, 'commands.catalog', {}));
-      // A discovery error means the plugin list is unknown, so the action stays unavailable rather than guessing.
       return !catalog?.plugin_discovery_error && !!catalog?.plugin_commands && Object.hasOwn(catalog.plugin_commands, 'autotitler');
     },
     async autotitlerRename(scope, row) {
       check(scope);
       if (row._liveOnly) throw new Error('This unsaved session has no stored history to title yet.');
-      // AutoTitler titles the session it is given; the surfaced tip is the segment whose title the card shows.
+      // AutoTitler edits only the supplied segment; the card displays the tip’s title.
       const id = row.resolved_id || row.id;
       try {
         const route = await routeFor(scope);
-        // Not a metadata write: holding the writer lock would block list reads for the whole model call.
+        // Do not block list reads for the duration of a model call.
         const result = await fenced(scope, () => env.host.requestProfile(route, 'command.dispatch', { name: 'autotitler', arg: `rename-now ${id}` }, 120_000));
         const output = result?.type === 'plugin' && typeof result.output === 'string' ? result.output.trim() : '';
         // AutoTitler replies "<first 8 id chars> <action> <title or reason>".
@@ -1237,8 +1126,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         }
         let deletedIds = [id];
         if (payload) {
-          // Retain the exact request/fences after an ambiguous failure; never repeat
-          // an irreversible mutation under a fresh identity merely because it timed out.
+          // A timeout may hide a successful delete; retry with the same request ID and fences.
           const result = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/delete`, { method: 'POST', body: payload }));
           if (result?.ok !== true || result.profile !== servedProfile(scope, route) || result.session_id !== id || result.request_id !== payload.request_id || result.operation !== 'delete' || result.verified_absent !== true ||
             typeof result.already_absent !== 'boolean' || (!result.already_absent && (result.revision !== payload.expected_revision + 1 || result.execution_generation !== payload.expected_generation)) ||
@@ -1246,9 +1134,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
             !result.deleted_ids.every(item => typeof item === 'string' && item.length > 0) || new Set(result.deleted_ids).size !== result.deleted_ids.length) {
             throw new Error('The server did not confirm this exact session deletion.');
           }
-          // Read back in bounded chunks while polls are held off. The reads of a chunk go out together, each with its outcome captured at once so
-          // none escapes unhandled; they are then judged in id order, so the first failing id decides the error exactly as when they were read one
-          // by one, and that error is thrown as soon as it is known, without waiting for the rest of the chunk. No later chunk goes out after it.
+          // Verify in parallel to shorten the writer lock, but catch each rejection immediately to report failures in response order.
           for (let start = 0; start < result.deleted_ids.length; start += DELETE_VERIFY_CHUNK) {
             const chunk = result.deleted_ids.slice(start, start + DELETE_VERIFY_CHUNK);
             const outcomes = chunk.map(deletedId => deleteSnapshot(scope, route, deletedId).then(value => ({ value }), reason => ({ failed: true, reason })));
@@ -1283,8 +1169,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       if (writing) throw new WriterBusy('Another hermes-t3sidebar change is still saving.');
       writing = true; generation++;
       try {
-        // Native workspace.move updates one stored segment, not the whole lineage.
-        // Move the same surfaced tip that open() resumes, never an ended root.
+        // Native workspace.move changes only one segment, so target the resumed tip rather than the lineage root.
         const route = await routeFor(scope), id = row.resolved_id || row.id;
         const choices = await projectsFor(scope, route);
         const target = choices.projects.find(item => item.id === project.id && item.path === project.path && !item.isNoProject);
@@ -1342,7 +1227,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         const catalog = await rpc('projects.list', {});
         if (!Array.isArray(catalog?.projects)) throw new Error('Invalid native project catalog.');
         let target = catalog.projects.find(item => item.id === project.id);
-        // Re-resolve path-ID adoption on every edit so a retry cannot create a second project record.
+        // An earlier attempt may already have registered this inferred project under a native ID.
         const automatic = project.id === project.cwd;
         if (!target && automatic) target = catalog.projects.find(item => item.folders?.some(folder => folder.path === project.cwd));
         if (target?.archived || target && !target.folders?.some(folder => folder.path === project.cwd) || !target && !automatic) throw new Error('This project changed or was removed. Refresh and retry.');
@@ -1386,9 +1271,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
             refresh(scope, { queryKey: scopeKey(scope) });
           } else {
             if (confirmed) refresh(scope, { queryKey: [...scopeKey(scope), 'projects'] });
-            // Cancellation must not strand a first expansion with no data or recovery poll; resume only reads already in progress, not settled history.
+            // A cancelled first history expansion has neither cached data nor a recovery poll.
             for (const queryKey of interrupted) {
-              try { void client.refetchQueries({ queryKey, exact: true, type: 'active' }, { cancelRefetch: false }).catch(() => {}); } catch (_) { /* background recovery */ }
+              try { void client.refetchQueries({ queryKey, exact: true, type: 'active' }, { cancelRefetch: false }).catch(() => {}); } catch (_) {  }
             }
           }
         }
@@ -1417,7 +1302,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       try {
         await fenced(scope, () => env.host.openSession(row.resolved_id || row.id, { profile: scope.profile, intent: 'in-place' }));
       } catch (error) {
-        // Another client's unsaved session has no stored history to resume here; its draft still reopens in its folder.
+        // A remote draft can exist before there is stored history for openSession to resume.
         if (row._liveOnly && row.drafted) return this.openDraft(scope, row);
         throw error;
       }
@@ -1426,7 +1311,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       check(scope); refresh(scope, { queryKey: [...scopeKey(scope), 'sessions'] });
     },
     async projects(scope) {
-      // The tree carries no creation time; the catalog has it for created projects. Without the catalog the pickers only lose their New labels.
+      // Only projects.list supplies creation times for the pickers’ New labels.
       const [tree, catalog] = await Promise.all([projectsFor(scope), activeRequest(scope, 'projects.list', {}).catch(() => null)]);
       const created = new Map((Array.isArray(catalog?.projects) ? catalog.projects : []).filter(p => Number.isFinite(p?.created_at)).map(p => [p.id, p.created_at]));
       return { projects: tree.projects.map(choice => created.has(choice.projectId) ? { ...choice, createdAt: created.get(choice.projectId) } : choice) };
@@ -1440,7 +1325,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     },
 
     async newChat(scope, project, idempotencyKey) {
-      if (project === undefined) { const route = await routeFor(scope); return fenced(scope, () => env.host.newChat(route)); } // Preserve archive-and-advance fallback.
+      if (project === undefined) { const route = await routeFor(scope); return fenced(scope, () => env.host.newChat(route)); }
       if (project.isNoProject || project.id === '__no_project__') throw new Error('Home creation is unavailable: the public Desktop SDK cannot select a detached workspace. No session was created. Use native Home new chat.');
       if (typeof project.path !== 'string' || !project.path || !idempotencyKey) throw new Error('Choose a project folder before creating a session.');
       const create = params => activeRequest(scope, 'session.create', params);
@@ -1448,7 +1333,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       try {
         created = await create({ source: 'desktop', cwd: project.path, cwd_explicit: true, close_on_disconnect: false, idempotency_key: idempotencyKey });
       } catch (error) {
-        // The canonical gateway protocol (the Webapp, Hermes 0.23) refuses these two keys in the client before anything is sent, so this retry cannot create a second session; that protocol de-duplicates on request_id instead.
+        // The canonical client rejects these options before sending, so retrying is safe; it deduplicates on request_id.
         if (!/does not support explicit session options/.test(String(error?.message ?? error))) throw error;
         created = await create({ source: 'desktop', cwd: project.path, cwd_explicit: true, request_id: idempotencyKey });
       }
@@ -1468,7 +1353,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   };
 }
 
-// Cut text fades out over its last 1.5em instead of ending in an ellipsis. Overflow is read in CSS: the element is its own scroll container, and a scroll-driven animation is active only while it has a scroll range, so --sf-cut is 1 when the text is cut and 0 when it fits. Fades are registered lengths so that a state change (the hover reveal) transitions them. Clients without scroll-driven animations keep the ellipsis.
+// A self scroll timeline is inactive without overflow, so CSS can detect clipping without measuring text in JavaScript.
 const shortFade = selector => `@property --sf-cut{syntax:'<number>';inherits:false;initial-value:0}@property --sf-fade-start{syntax:'<length>';inherits:false;initial-value:0px}@property --sf-fade-end{syntax:'<length>';inherits:false;initial-value:0px}@keyframes sf-cut{from,to{--sf-cut:1}}
 @supports(animation-timeline:scroll()){${selector}{text-overflow:clip;--sf-fade-end:1.5em;mask-image:linear-gradient(to right,transparent,#000 var(--sf-fade-start),#000 calc(100% - var(--sf-cut) * var(--sf-fade-end)),transparent);animation:sf-cut linear both;animation-timeline:scroll(self inline)}}`;
 const CSS = `
@@ -1668,8 +1553,7 @@ const LOBEHUB_PATHS = {
   xiaomimimo: ["M.958 15.936a.459.459 0 01.459.44v2.729a.46.46 0 01-.918 0v-2.729a.459.459 0 01.459-.44zm4.814-2.035a.46.46 0 01.553.45v4.754a.458.458 0 11-.918 0V15.48L3.74 17.202a.462.462 0 01-.655.016.462.462 0 01-.065-.082L.628 14.67a.459.459 0 01.658-.637l2.124 2.187 2.127-2.188a.46.46 0 01.235-.13zm2.068.004a.46.46 0 01.458.445v4.755a.46.46 0 01-.458.458.459.459 0 01-.458-.458V14.35a.459.459 0 01.458-.445zm1.973 2.014a.46.46 0 01.46.457v2.729a.46.46 0 01-.784.324.46.46 0 01-.134-.324v-2.729a.46.46 0 01.458-.458zm.002-2.045a.458.458 0 01.328.157l2.127 2.19 2.125-2.19a.459.459 0 01.784.318v4.756a.46.46 0 01-.455.458.46.46 0 01-.458-.458V15.48l-1.667 1.723a.46.46 0 01-.65.008l-.005-.005c0-.002-.002-.002-.004-.003l-2.455-2.534a.46.46 0 01-.008-.667.461.461 0 01.338-.128zm6.797 1.206a.46.46 0 01.53.651A1.966 1.966 0 0019.81 18.4a.462.462 0 01.623.18.46.46 0 01-.181.624 2.863 2.863 0 01-1.38.353l-.142-.004a2.88 2.88 0 01-2.393-4.263.461.461 0 01.274-.21zm.864-.931a2.884 2.884 0 013.915 3.914.46.46 0 01-.402.24l-.057-.004a.458.458 0 01-.164-.055.46.46 0 01-.182-.622 1.967 1.967 0 00-2.669-2.67.459.459 0 11-.441-.803zM9.59 6.368c1.481 0 1.696 1.202 1.696 1.654v2.648h-.917v-.432c-.26.346-.792.535-1.36.535-.133 0-1.289-.03-1.384-1.136-.082-.932.675-1.61 2.053-1.61h.691c0-.563-.367-.886-.983-.886-.44.013-.864.174-1.2.458l-.36-.664c.484-.379 1.012-.567 1.764-.567zm4.427.1c1.263 0 2.082.97 2.083 2.15 0 1.181-.824 2.154-2.083 2.154-1.26 0-2.084-.972-2.084-2.152 0-1.18.82-2.153 2.084-2.153zm6.801.015c.68 0 1.202.465 1.197 1.548v2.642H21.1V8.29c0-.312-.002-.98-.63-.98s-.628.667-.628.838v2.524h-.89V8.148c0-.17-.001-.838-.63-.838-.628 0-.628.668-.628.98v2.383h-.917v-4.03h.917V7a1.22 1.22 0 01.947-.516c.398 0 .76.193.982.686a1.321 1.321 0 011.195-.686zm-18.093.872l1.457-1.772H5.32L3.311 8.07l2.14 2.602H4.24L2.725 8.796 1.21 10.672H0L2.138 8.07.13 5.583h1.138l1.458 1.772zm4.149 3.317h-.916V6.644h.916v4.028zm16.99 0h-.916V6.644h.916v4.028zM9.925 8.71c-1.055 0-1.359.412-1.326.742.032.329.324.537.757.537a1.013 1.013 0 001.014-.968l.002-.31h-.447zM14.018 7.3c-.663 0-1.184.487-1.184 1.32 0 .832.52 1.32 1.184 1.32.662 0 1.182-.49 1.182-1.32 0-.832-.52-1.32-1.182-1.32zM6.417 5.001a.568.568 0 01.587.582.588.588 0 01-1.175 0A.57.57 0 016.417 5zm16.991 0a.57.57 0 01.592.582.588.588 0 01-1.174 0 .57.57 0 01.357-.542.572.572 0 01.225-.04z"],
   zai: ["M12.105 2L9.927 4.953H.653L2.83 2h9.276zM23.254 19.048L21.078 22h-9.242l2.174-2.952h9.244zM24 2L9.264 22H0L14.736 2H24z"],
 };
-// Hermes provider ids and their registry aliases (hermes_cli.auth.PROVIDER_REGISTRY) mapped to a mark. Actual Computer, GMI Cloud,
-// Ramp Router and Solstice have no published mark and show none.
+// Provider aliases must match hermes_cli.auth.PROVIDER_REGISTRY.
 const PROVIDER_MARKS = {"ai-gateway": 'vercel', alibaba: 'qwen', "alibaba-cloud-cn": 'alibabacloud', "alibaba-cn": 'alibabacloud', "alibaba-coding-cn": 'alibabacloud', "alibaba-coding-plan": 'alibabacloud', "alibaba-coding-plan-cn": 'alibabacloud', "alibaba-token-plan": 'alibabacloud', "alibaba-token-plan-cn": 'alibabacloud', "azure-foundry": 'azureai', "claude-subscription-directsdk-experimental": 'anthropic', "commandcode-anthropic": 'commandcode', "commandcode-chat": 'commandcode', "commandcode-claude": 'commandcode', copilot: 'githubcopilot', "copilot-acp": 'githubcopilot', "dashscope-cn": 'alibabacloud', "dashscope-coding-cn": 'alibabacloud', "dashscope-token-plan": 'alibabacloud', "dashscope-token-plan-cn": 'alibabacloud', "deep-infra": 'deepinfra', "deepinfra-ai": 'deepinfra', "fireworks-ai": 'fireworks', fw: 'fireworks', google: 'gemini', "kimi-coding": 'kimi', "kimi-coding-cn": 'kimi', "meta-ai": 'meta', "minimax-cn": 'minimax', "minimax-oauth": 'minimax', "model-api": 'meta', msl: 'meta', muse: 'meta', "muse-spark": 'meta', "nebius-tf": 'nebius', "nebius-token-factory": 'nebius', "nebius-tokenfactory": 'nebius', nous: 'nousresearch', "novita-ai": 'novita', novitaai: 'novita', "ollama-cloud": 'ollama', "openai-api": 'openai', "openai-codex": 'openai', "opencode-go": 'opencode', "opencode-zen": 'opencode', "qwen-oauth": 'qwen', solar: 'upstage', "tencent-tokenhub": 'tencentcloud', "tencent-tokenplan": 'tencentcloud', "token-factory": 'nebius', tokenfactory: 'nebius', vertex: 'vertexai', "xai-oauth": 'xai', xiaomi: 'xiaomimimo'};
 function providerMark(provider) {
   const slug = typeof provider === 'string' ? provider.toLowerCase() : '';
@@ -1685,11 +1569,10 @@ function projectMark(project) {
   const name = value || (project?.is_home || project?.isNoProject ? 'home' : 'folder');
   return sdk.Codicon ? h(sdk.Codicon, { name, size: 13 }) : icon(name === 'home' ? 'House' : 'Folder', '◇');
 }
-// T3 Code's Lucide v1.59.0 status glyphs (ISC); the Desktop SDK icon set exports none of them. Circles are written as arcs.
+// T3 Code's Lucide v1.59.0 status glyphs (ISC); the Desktop SDK does not expose them.
 const STATUS_ICONS = {
-  // Lucide circle: the conversation's own turn is running. The dashed circle means only subagents or a background command are.
   agent: ['M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0'],
-  // Compacting, drawn for this plugin: the same ring opened on the diagonal, with Lucide minimize-2's arrows pushing in through the gaps.
+  // Compacting combines a split Lucide circle and minimize-2 arrows.
   compacting: ['M21.397 8.58A10 10 0 0 1 8.58 21.397', 'M2.603 15.42A10 10 0 0 1 15.42 2.603', 'm14 10 7-7', 'M18 10h-4V6', 'm3 21 7-7', 'M6 14h4v4'],
   working: ['M10.1 2.182a10 10 0 0 1 3.8 0', 'M13.9 21.818a10 10 0 0 1-3.8 0', 'M17.609 3.721a10 10 0 0 1 2.69 2.7', 'M2.182 13.9a10 10 0 0 1 0-3.8', 'M20.279 17.609a10 10 0 0 1-2.7 2.69', 'M21.818 10.1a10 10 0 0 1 0 3.8', 'M3.721 6.391a10 10 0 0 1 2.7-2.69', 'M6.391 20.279a10 10 0 0 1-2.69-2.7'],
   input: ['M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719', 'M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3', 'M12 17h.01'],
@@ -1697,31 +1580,28 @@ const STATUS_ICONS = {
   woke: ['M4 13a8 8 0 1 0 16 0a8 8 0 1 0-16 0', 'M12 9v4l2 2', 'M5 3 2 6', 'm22 6-3-3', 'M6.38 18.7 4 21', 'M17.64 18.67 20 21'],
 };
 function statusIcon(status, glyph = status) {
-  // Lucide's stroke 2 keeps Done's rim thicker than the native Codicon pass glyph.
   return h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, 'data-status-icon': status },
     STATUS_ICONS[glyph].map(d => h('path', { key: d, d })));
 }
-// Tabler v3.44.0 (MIT), the Desktop SDK's own icon family; its export surface omits these alarm, calendar, clock-hour, folder, gauge, clock-x, alert-triangle, flag and ticket glyphs, plus one derived arrow and one derived ticket.
+// Tabler v3.44.0 (MIT), the Desktop SDK's own icon family; these glyphs are not exported by the SDK.
 const BUNDLED_ICONS = {
-  // Lucide v1.59.0 chart-no-axes-column (ISC), the status glyphs' family: three separate bars, where Tabler's chart-histogram overlaps its curve, bars and axis.
+  // Lucide v1.59.0 chart-no-axes-column (ISC).
   ChartNoAxesColumn: ['M5 21v-6', 'M12 21V3', 'M19 21V9'],
-  // Lucide v1.59.0 refresh-cw (ISC): point-symmetric about the box centre, so the Usage and Limits refresh icon spins in place whatever the SDK's own glyph draws.
+  // Lucide v1.59.0 refresh-cw (ISC) is symmetric about the box centre, so it spins in place.
   RefreshCw: ['M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8', 'M21 3v5h-5', 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16', 'M8 16H3v5'],
   Gauge: ['M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0', 'M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0', 'M13.41 10.59l2.59 -2.59', 'M7 12a5 5 0 0 1 5 -5'],
   ClockX: ['M20.926 13.15a9 9 0 1 0 -7.835 7.784', 'M12 7v5l2 2', 'M22 22l-5 -5', 'M17 22l5 -5'],
-  // Derived from Tabler v3.44.0 arrow-bar-to-down (MIT) with the tip moved down to meet the bar's top edge, so the arrow visibly touches the floor.
+  // Derived from Tabler v3.44.0 arrow-bar-to-down (MIT), with the tip touching the bar.
   ArrowBarToDownTouching: ['M4 20h16', 'M12 4v14', 'M8 14l4 4l4 -4'],
   ArrowRight: ['M5 12l14 0', 'M13 18l6 -6', 'M13 6l6 6'],
   Ban: ['M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0', 'M5.7 5.7l12.6 12.6'],
   AlertTriangle: ['M12 9v4', 'M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0', 'M12 16h.01'],
   Flag: ['M5 5a5 5 0 0 1 7 0a5 5 0 0 0 7 0v9a5 5 0 0 1 -7 0a5 5 0 0 0 -7 0v-9', 'M5 21v-7'],
-  // A banked reset is a ticket, not a circular arrow: the Limits page's refresh button already draws one.
   Ticket: ['M15 5l0 2', 'M15 11l0 2', 'M15 17l0 2', 'M5 5h14a2 2 0 0 1 2 2v3a2 2 0 0 0 0 4v3a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-3a2 2 0 0 0 0 -4v-3a2 2 0 0 1 2 -2'],
-  // Derived: the ticket's outline cut open at its lower-right corner, which holds Tabler lock's body and shackle at about two thirds size, so a refused reset still reads as the same ticket.
+  // Combines Tabler’s ticket outline and lock, cut to share one border.
   TicketLocked: ['M15 5l0 2', 'M11 19h-6a2 2 0 0 1 -2 -2v-3a2 2 0 0 0 0 -4v-3a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v2', 'M14 16h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1', 'M15 16v-2a2.5 2.5 0 0 1 5 0v2'],
-  // Tabler v3.44.0 calendar: the snooze menu's day row, beside its preset time.
   Calendar: ['M4 7a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12z', 'M16 3v4', 'M8 3v4', 'M4 11h16'],
-  // Tabler v3.49.0 (MIT), the session menu's figures: hash before the session ID, coins before the token split, then working time, messages, model and tool calls; arrows-right marks subagents running side by side.
+  // Tabler v3.49.0 (MIT): Hash through ArrowsRight.
   Hash: ['M5 9l14 0', 'M5 15l14 0', 'M11 4l-4 16', 'M17 4l-4 16'],
   Coins: ['M9 14c0 1.657 2.686 3 6 3s6 -1.343 6 -3s-2.686 -3 -6 -3s-6 1.343 -6 3', 'M9 14v4c0 1.656 2.686 3 6 3s6 -1.344 6 -3v-4', 'M3 6c0 1.072 1.144 2.062 3 2.598s4.144 .536 6 0c1.856 -.536 3 -1.526 3 -2.598c0 -1.072 -1.144 -2.062 -3 -2.598s-4.144 -.536 -6 0c-1.856 .536 -3 1.526 -3 2.598', 'M3 6v10c0 .888 .772 1.45 2 2', 'M3 11c0 .888 .772 1.45 2 2'],
   Stopwatch: ['M5 13a7 7 0 1 0 14 0a7 7 0 0 0 -14 0', 'M14.5 10.5l-2.5 2.5', 'M17 8l1 -1', 'M14 3h-4'],
@@ -1737,21 +1617,19 @@ const BUNDLED_ICONS = {
   Alarm: ['M5 13a7 7 0 1 0 14 0a7 7 0 1 0 -14 0', 'M12 10l0 3l2 0', 'M7 4l-2.75 2', 'M17 4l2.75 2'],
   AlarmOff: ['M7.587 7.566a7 7 0 1 0 9.833 9.864m1.35 -2.645a7 7 0 0 0 -8.536 -8.56', 'M12 12v1h1', 'M5.261 5.265l-1.011 .735', 'M17 4l2.75 2', 'M3 3l18 18'],
   AlarmSnooze: ['M5 13a7 7 0 1 0 14 0a7 7 0 1 0 -14 0', 'M10 11h4l-4 4h4', 'M7 4l-2.75 2', 'M17 4l2.75 2'],
-  // Lucide v1.59.0 unfold-horizontal (ISC) split into its two arrows, shafts lengthened and recentred, and its dashed crease, so the Limits chart's axis-range control reads as one unfold glyph across two buttons.
+  // Lucide v1.59.0 unfold-horizontal (ISC), split to form one glyph across two buttons.
   UnfoldLeft: ['M19 12H7', 'm10 9-3 3 3 3'],
   UnfoldRight: ['M5 12h12', 'm14 15 3-3-3-3'],
   UnfoldCrease: ['M12 2v2', 'M12 8v2', 'M12 14v2', 'M12 20v2'],
-  // pencil-ai first shipped in Tabler v3.48.0.
+  // Tabler v3.48.0 pencil-ai.
   PencilAi: ['M17.013 10.987l1.487 -1.487a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4h4l2 -2', 'M13.5 6.5l4 4', 'M14 21v-4a2 2 0 1 1 4 0v4', 'M14 19h4', 'M21 15v6'],
 };
-// T3 Code's elapsed format: 12s, then 4m, then 1h 5m.
 export function formatWorkingDuration(elapsedMs) {
   const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
   return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
-// One shared interval, running only while a Working timer is visible, re-renders only changed labels.
 const secondTicker = (() => {
   const listeners = new Set(); let timer = null;
   return listener => {
@@ -1760,43 +1638,36 @@ const secondTicker = (() => {
     return () => { listeners.delete(listener); if (!listeners.size) { clearInterval(timer); timer = null; } };
   };
 })();
-// Card metadata motion, only on a card that stays mounted where it is (typing in the open session, a Pinned card changing status); a card that mounts, moves shelves or scrolls into view shows its line at once. An item that appears first slides its neighbours aside, then fades in; one that leaves fades out first, then they slide back. A changed number drops its changed characters in from above while the old ones fall out below.
-// Everything runs on Web Animations after React's commit, without re-rendering: a layout read happens only when an item or a value's width changes, never for a same-width tick such as 12s to 13s.
 const META_SLIDE_MS = 200, META_FADE_IN_MS = 160, META_FADE_OUT_MS = 120, META_ROLL_MS = 200, META_ROLL_DELAY_MS = 100;
 const META_EASE_IN_OUT = 'cubic-bezier(.42,0,.58,1)', META_EASE_OUT = 'cubic-bezier(0,0,.58,1)', META_EASE_IN = 'cubic-bezier(.42,0,1,1)';
-// Below this width change a slide is too short to wait for: the new status fades in while the slot adjusts.
 const META_SLIDE_WAIT_PX = 6;
-// A card growing into its shelf or folding out of it changes its line at once: the change is part of the move. Moving slots are tracked here rather than asked for their animations, which would flush style on every Working tick.
+// Track moving cards without getAnimations(), which can flush style on every Working tick.
 const movingSlots = new WeakSet();
 const cardMoving = node => movingSlots.has(node.closest?.('.sf-slot'));
 const metaMotion = node => !!node && typeof node.animate === 'function' && !node.ownerDocument?.hidden && !reducedMotion() && !cardMoving(node);
-// A send empties the composer before the server answers, so the pencil would leave in place just before the card moves to Working and fold out with it. Its pencil stays put until the card shows its new status, or at most until the periodic composer read would have dropped it anyway.
+// Sending clears the composer before the server replies; hold the pencil so it leaves with the card, not just before it.
 const SEND_HOLD_MS = DRAFT_FOCUS_MS;
 const metaGap = node => { try { return parseFloat(node.ownerDocument.defaultView.getComputedStyle(node.parentNode).columnGap) || 0; } catch (_) { return 0; } };
 const metaWidth = node => node.getBoundingClientRect().width;
-// Motion is decoration: a failure inside it is reported outside React's commit, where it would otherwise unmount the whole list.
+// Report animation errors outside React’s commit so they cannot unmount the list.
 const metaSafely = run => { try { run(); } catch (error) { queueMicrotask(() => { throw error; }); } };
-// A clone does not copy Web Animations, so metadata motion caught mid-flight is settled in it: number rolls (their overlay and hidden text), the old status of a swap and leaving items. A pencil held after a send stays.
+// DOM clones do not inherit Web Animations, so they must discard transient animation state.
 function settleMeta(clone) {
   for (const done of clone.querySelectorAll('.sf-roll-fx,.sf-meta-ghost,.sf-meta-leaving:not([data-held])')) done.remove();
   for (const rolling of [clone, ...clone.querySelectorAll('[data-rolling]')]) rolling.removeAttribute('data-rolling');
 }
-// A leaving item's clone.
 function metaGhost(node) {
   const ghost = exitGhost(node);
-  // data-exiting names leaving cards; this is a part of a card that stays.
   delete ghost.dataset.exiting;
   ghost.removeAttribute('role'); ghost.removeAttribute('aria-label');
   return ghost;
 }
-// Opens an item's room from `from` pixels (0, or a leaving copy's current width), then fades the item in.
 function metaEnter(node, from = 0) {
   if (!metaMotion(node)) return;
   const width = metaWidth(node), gap = metaGap(node);
   node.animate([{ width: `${from}px`, marginLeft: `${(Math.min(from, width) / (width || 1) - 1) * gap}px` }, { width: `${width}px`, marginLeft: '0px' }], { duration: META_SLIDE_MS, easing: META_EASE_IN_OUT, fill: 'backwards' });
   node.animate([{ opacity: 0 }, { opacity: 1 }], { duration: META_FADE_IN_MS, delay: META_SLIDE_MS, easing: META_EASE_OUT, fill: 'backwards' });
 }
-// Puts a removed item's copy back where it stood, fades it out, then closes its room; returns the copy, removed once closed. A held copy stays as it is until its `release`.
 function metaExit(node, parent, before, hold = false) {
   if (!node || !parent?.isConnected || !metaMotion(parent)) return null;
   const ghost = metaGhost(node);
@@ -1817,7 +1688,6 @@ function metaExit(node, parent, before, hold = false) {
   };
   return ghost;
 }
-// Replaces the time slot's content (age, Working, Input, Done, Woke): the old content's copy, laid over the slot's right edge, fades out, the slot slides to the new width, then the new content fades in.
 function metaSwap(slot, old, fresh) {
   if (!slot || !old || !fresh || !metaMotion(slot)) return;
   for (const animation of slot.getAnimations()) animation.cancel();
@@ -1830,10 +1700,10 @@ function metaSwap(slot, old, fresh) {
   if (change > .5) slot.animate([{ width: `${from}px` }, { width: `${to}px` }], { duration: META_SLIDE_MS, delay: META_FADE_OUT_MS, easing: META_EASE_IN_OUT, fill: 'backwards' });
   fresh.animate([{ opacity: 0 }, { opacity: 1 }], { duration: META_FADE_IN_MS, delay: META_FADE_OUT_MS + (change > META_SLIDE_WAIT_PX ? META_SLIDE_MS : 0), easing: META_EASE_OUT, fill: 'backwards' });
 }
-// Same length with only digits changed keeps the width: the counts and times use tabular figures.
+// The width shortcut depends on the metadata CSS using tabular digits.
 const sameMetaWidth = (a, b) => a.length === b.length && [...a].every((char, index) => char === b[index] || (/\d/.test(char) && /\d/.test(b[index])));
 const metaRolls = new WeakMap();
-// Rolls a [data-roll] element whose only content is React's text: the unchanged start and end stay, the changed middle falls in vertically at its final place while the old one falls out below. The text stays React's; an overlay draws the motion over it while it is transparent. A wider or narrower value slides its slot, the unchanged start moving with it, and the new middle starts falling once its room is opening.
+// A [data-roll] node must contain only React-owned text; the animation uses an overlay so it never rewrites that text node.
 function metaRoll(node, prev, next) {
   if (!node || prev === next || !metaMotion(node)) return;
   metaRolls.get(node)?.();
@@ -1849,7 +1719,7 @@ function metaRoll(node, prev, next) {
   fx.className = 'sf-roll-fx'; fx.setAttribute('aria-hidden', 'true');
   fx.append(keep, drop, next.slice(next.length - end), was);
   node.append(fx); node.dataset.rolling = '';
-  // Both widths are read before any animation exists, in one layout pass; a same-width change reads none.
+  // Measure both widths before starting animations to avoid a second layout pass.
   const width = sameMetaWidth(prev, next) ? 0 : metaWidth(node), shift = width && width - metaWidth(was), moves = Math.abs(shift) > .5, animations = [];
   if (moves) {
     animations.push(node.animate([{ width: `${width - shift}px` }, { width: `${width}px` }], { duration: META_SLIDE_MS, easing: META_EASE_IN_OUT, fill: 'backwards' }));
@@ -1862,7 +1732,6 @@ function metaRoll(node, prev, next) {
   metaRolls.set(node, stop);
   Promise.all([leave.finished, fall.finished].map(promise => promise.catch(() => {}))).then(done);
 }
-// Wires one card's metadata line: callback refs record the animated nodes (and the node React removes), and one layout effect compares each commit with the previous one. `sentAt` reads when this card's composer last sent, on the performance.now() clock (0 for never).
 function useMetaMotion({ time, draft, running, tokens, age, hidden, sentAt }) {
   const [refs] = useState(() => {
     const nodes = {}, removed = {}, exits = {};
@@ -1870,9 +1739,7 @@ function useMetaMotion({ time, draft, running, tokens, age, hidden, sentAt }) {
     const timeChild = track('timeChild'), ageNode = track('age');
     return { nodes, removed, exits, line: track('line'), time: track('time'), timeChild, age: ageNode, ageTime: node => { timeChild(node); ageNode(node); }, token: track('token'), draft: track('draft'), running: track('running') };
   });
-  // statusSince: when the card last showed a new status, mounting included. holdTimer releases a held pencil whose card showed no new status in time; one still held when the card unmounts folds out with its card's copy.
   const last = useRef(null), armed = useRef(false), statusSince = useRef(0), holdTimer = useRef(0);
-  // Changes before the card's first paint are part of its mounting, not motion.
   useEffect(() => { armed.current = true; return () => clearTimeout(holdTimer.current); }, []);
   useLayoutEffect(() => {
     const { nodes, removed, exits } = refs, prev = last.current, gone = { ...removed }, now = performance.now();
@@ -1882,7 +1749,6 @@ function useMetaMotion({ time, draft, running, tokens, age, hidden, sentAt }) {
     if (newStatus) statusSince.current = now;
     if (!prev || hidden || !armed.current) return;
     metaSafely(() => {
-      // A pencil held since the send leaves with the status the send brought.
       if (newStatus) { clearTimeout(holdTimer.current); exits.draft?.release?.(); }
       if (prev.time !== time) metaSwap(nodes.time, gone.timeChild, nodes.timeChild);
       else if (prev.age !== age && prev.ageNode === nodes.age) metaRoll(nodes.age, prev.age, age);
@@ -1891,9 +1757,7 @@ function useMetaMotion({ time, draft, running, tokens, age, hidden, sentAt }) {
         const leaving = exits[name];
         if (shown) {
           exits[name] = null;
-          // A held pencil never left: the new one takes its place as it is.
           if (leaving && 'held' in leaving.dataset) { clearTimeout(holdTimer.current); leaving.remove(); return; }
-          // Typing again while the pencil leaves reopens its room from where the leaving copy is.
           const from = leaving?.isConnected ? metaWidth(leaving) : 0;
           leaving?.remove();
           metaEnter(nodes[name], from);
@@ -1913,7 +1777,6 @@ function WorkingDuration({ startedAt, hidden = false }) {
   const [duration, setDuration] = useState(() => formatWorkingDuration(Date.now() - startedAt * 1000));
   const previous = useRef(duration), label = useRef(null), shown = useRef(duration), armed = useRef(false), refreshed = useRef(null);
   useEffect(() => { armed.current = true; }, []);
-  // Only the shared ticker's changes roll; the refresh on reopening a shelf or starting a turn replaces the label at once.
   useLayoutEffect(() => {
     const prev = shown.current, instant = refreshed.current === duration;
     shown.current = duration; refreshed.current = null;
@@ -1927,11 +1790,11 @@ function WorkingDuration({ startedAt, hidden = false }) {
       previous.current = next; setDuration(next);
       return true;
     };
-    // Reopening or changing turns must refresh before paint, not on the next shared tick.
+    // Refresh before paint so a reopened shelf or a new turn never shows the previous elapsed time.
     if (update()) refreshed.current = previous.current;
     return secondTicker(update);
   }, [startedAt, hidden]);
-  // Decorative: the label already announces Working, and a per-second change would be noisy.
+  // Expose the Working label without making assistive technology track a per-second timer.
   return h('span', { className: 'sf-working-duration', 'data-roll': true, ref: label, 'aria-hidden': true }, duration);
 }
 function icon(name, fallback) {
@@ -1940,23 +1803,20 @@ function icon(name, fallback) {
   if (local) return h('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: local }));
   const Component = sdk.icons?.[name]; return Component ? h(Component, { size: 14, 'aria-hidden': true }) : h('span', { 'aria-hidden': true }, fallback);
 }
-// Tooltips use Desktop's own Tip (a Radix tooltip with the app's delay, styling and keyboard-only focus opening). Hosts without it keep the native title, and an element never carries both.
 const multiline = label => typeof label === 'string' && label.includes('\n') ? tipLabel(label.split('\n')) : label;
-// A node label (one block line per provider, say) passes its plain text for the native title.
 function tipped(label, node, options, text = label) {
   if (!label) return node;
   return typeof sdk.Tip === 'function' ? h(sdk.Tip, { label: multiline(label), ...options }, node) : cloneElement(node, { title: typeof text === 'string' ? text : undefined });
 }
-// Session cards and their menus share one tooltip instead of a Tip each: every Tip mounts a Radix tooltip (root, anchor context, trigger) around its trigger, which a list of 1,000 memoised cards with several labelled parts would multiply on every mount. An element names itself in data-sf-tip, and SharedTips points Desktop's tooltip at whichever one is hovered or keyboard-focused.
+// Each Desktop Tip mounts its own Radix root and trigger; share one instance to avoid multiplying that cost on large card lists.
 const TIP_DELAY_MS = 200, ROW_TIP_DELAY_MS = 600, TIP_WARM_MS = 300;
 const sharedTips = () => [sdk.Tooltip, sdk.TooltipTrigger, sdk.TooltipContent].every(part => typeof part === 'function');
-// The Usage and Limits pages name their parts for their own shared tooltip in the same way, since their charts re-render every element on each change.
 const pageTipped = (label, node) => label ? cloneElement(node, sharedTip(label, 'top')) : node;
 function sharedTip(label, side = 'right', delay, folderLine) {
   if (!label) return null;
   return sharedTips() ? { 'data-sf-tip': label, 'data-sf-tip-side': side, 'data-sf-tip-delay': delay, 'data-sf-tip-card': folderLine } : { title: label };
 }
-// A card's tip leads with its title in bold and dims its folder line (folderLine is that line's index, 0 without a folder). Opacity rather than a theme grey: Desktop's tooltip inverts the theme, text colour as background, and the text greys are tuned for the normal background.
+// Dim the folder with opacity because Desktop inverts tooltip colors and its muted text tokens assume the normal background.
 const cardTipLabel = (label, folderLine) => h('span', { style: { display: 'block', textAlign: 'left' } }, label.split('\n').map((line, index) => h('span', { key: index, style: { display: 'block', fontWeight: index ? undefined : 700, opacity: index && index === folderLine ? .6 : undefined } }, line)));
 function IconButton({ label, name, glyph, children, title = label, tip, tipSide, ...props }) {
   const button = h(sdk.Button, { type: 'button', variant: 'ghost', size: 'icon-xs', ...props, className: `sf-icon ${props.className || ''}`, 'aria-label': label, ...(tip === 'card' ? sharedTip(title) : null) }, children ?? icon(name, glyph));
@@ -1966,13 +1826,12 @@ function MenuAction({ name, codicon, className = '', destructive = false, childr
   return h(sdk.Button, { type: 'button', variant: 'ghost', size: 'sm', ...props, className: `sf-menu-action ${className}`.trim(), 'data-destructive': destructive || undefined },
     h('span', { className: 'sf-menu-icon', 'aria-hidden': true }, codicon ? h(sdk.Codicon, { name: codicon, size: 14 }) : icon(name)), h('span', { className: 'sf-menu-label' }, children));
 }
-// An icon-only menu button. A disabled button takes no pointer events, so its wrapper carries the tooltip, with the reason it is unavailable; the button keeps that reason as its description. trigger wraps the button itself, for a popover trigger.
+// Put the tooltip on the wrapper so it still receives pointer events when the button is disabled.
 function MenuIcon({ label, name, glyph, reason, className = '', destructive = false, tipSide = 'top', trigger = button => button, ...props }) {
   const button = h(sdk.Button, { type: 'button', variant: 'ghost', size: 'icon-xs', ...props, className: `sf-icon sf-menu-tool ${className}`.trim(), 'aria-label': label,
     'aria-description': props.disabled && reason || undefined, 'data-destructive': destructive || undefined }, icon(name, glyph));
   return h('span', { className: 'sf-tip-wrap sf-menu-tool-wrap', ...sharedTip(props.disabled && reason ? `${label}\n${reason}` : label, tipSide) }, trigger(button));
 }
-// Copy buttons answer with a check mark for a moment instead of closing the menu.
 const COPIED_MS = 1500;
 function useCopied() {
   const [copied, setCopied] = useState(null), timer = useRef(null);
@@ -1981,7 +1840,6 @@ function useCopied() {
   return [copied, flash];
 }
 function Note({ children, error = false }) { return h('div', { className: 'sf-note', role: error ? 'alert' : 'status' }, children); }
-// One line for every problem instead of a stacked box each: the most important summary with a count of the others, Retry when a feed can be read again, and the complete messages behind a disclosure. Errors announce as an alert, neutral states (checking, read-only listing) as a status.
 function StatusStrip({ problems, onRetry }) {
   const [open, setOpen] = useState(false), id = useId();
   const [first] = problems, error = problems.some(problem => problem.error), more = problems.length - 1;
@@ -1996,7 +1854,6 @@ function StatusStrip({ problems, onRetry }) {
       problems.some(problem => problem.retry) ? h(sdk.Button, { type: 'button', variant: 'ghost', size: 'xs', className: 'sf-strip-retry', onClick: onRetry }, 'Retry') : null),
     h('ul', { id, className: 'sf-strip-details', hidden: !open }, problems.map(problem => h('li', { key: problem.key, 'data-error': !!problem.error }, problem.detail))));
 }
-// First-load placeholders with the real card geometry, so the first cards replace them without moving anything; screen readers hear the same busy status as before.
 function SkeletonCards() {
   return h('div', { className: 'sf-skeleton', role: 'status', 'aria-busy': true },
     h('span', { className: 'sf-sr' }, 'Loading sessions…'),
@@ -2005,7 +1862,7 @@ function SkeletonCards() {
 function Settings({ ctx, sound = null }) {
   const client = useQueryClient(), presetTime = useSnoozeTime(ctx), workingDetails = useWorkingDetails(ctx), pinnedLines = usePinnedLines(ctx), showTokens = useShowTokens(ctx), completionSound = useCompletionSound(ctx);
   const [error, setError] = useState(''), [detailsError, setDetailsError] = useState(''), [linesError, setLinesError] = useState(''), [tokensError, setTokensError] = useState(''), [soundError, setSoundError] = useState('');
-  // Write, exact readback, then publication to the mounted sidebar; a failure is reported under its own setting.
+  // Desktop plugin storage can fail silently, so verify the setting before publishing it to the sidebar.
   const savePreference = (storageKey, queryKey, value, message, setFailure) => {
     try {
       ctx.storage.set(storageKey, value);
@@ -2020,10 +1877,9 @@ function Settings({ ctx, sound = null }) {
   const saveDetails = on => savePreference('working-details', WORKING_DETAILS_KEY, on, 'The Working indicator setting was not saved.', setDetailsError);
   const saveLines = lines => savePreference('pinned-lines', PINNED_LINES_KEY, lines, 'The pinned session height setting was not saved.', setLinesError);
   const saveTokens = on => savePreference('show-tokens', SHOW_TOKENS_KEY, on, 'The token count setting was not saved.', setTokensError);
-  // Like Desktop's picker, choosing a sound plays it.
   const saveSound = id => { if (!validCompletionSound(id)) return; savePreference('completion-sound', COMPLETION_SOUND_KEY, id, 'The completion sound setting was not saved.', setSoundError); void sound?.play(id); };
   const playing = useSyncExternalStore(sound?.subscribe ?? noSubscription, sound?.playing ?? notPlaying);
-  // The host already supplies the page title and gutters; behavior notes live in docs/behavior.md.
+  // Desktop supplies the settings page title and gutters.
   return h('div', null, h('style', null, SETTINGS_CSS), h(sdk.ListRow ?? SettingsRow, {
     title: 'Snooze preset time',
     description: '+1 day, Monday and +1 week wake at this local time. Existing snoozes keep their time.',
@@ -2052,17 +1908,15 @@ function Settings({ ctx, sound = null }) {
   }), h(NativeSoundStatus, { off: completionSound === 'none' }));
 }
 const noSubscription = () => () => {}, notPlaying = () => false;
-// Inside the open list a press must play without choosing the row or closing the list: the Select item chooses on pointer up (mouse) or click (touch), so the button's wrapper keeps those from reaching it, also when the disabled button lets them pass through. Keeping focus on the row leaves Enter choosing it, as in any other row.
+// Radix selects on mouse pointerup or touch click; guard the wrapper even when the preview button is disabled, without moving focus off the item.
 const stopRowEvent = event => event.stopPropagation();
 const ROW_PLAY_GUARD = { onPointerDown: stopRowEvent, onPointerUp: stopRowEvent, onClick: stopRowEvent, onMouseDown: event => { event.preventDefault(); event.stopPropagation(); } };
 function PlayButton({ option, onPlay, playing, ...props }) {
   return h('button', { type: 'button', className: 'sf-sound-play', 'aria-label': `Play ${option.label}`, disabled: playing || !onPlay, onClick: () => onPlay?.(option.id), ...props }, icon('Play', '▶'));
 }
-// Desktop's preset Select with T3 Code's sound added and starred, each sound with its own play button, the chosen one's beside the value; a plain select and a Preview button on clients without the SDK Select.
 function SoundPicker({ value, onChange, onPlay, playing }) {
-  // A fixed icon column: a ban sign before None, a star before the sound the plugin adds, and an empty one before Desktop's presets, so every name starts at the same place. The Select's own styling marks the active choice.
   const mark = option => option.id === 'none' ? icon('Ban', '⊘') : option.plugin ? '★' : null;
-  // The Select copies the chosen row's content into its trigger, where CSS hides that copy's button: the trigger's own sits over it instead, since a button cannot nest in another.
+  // Radix copies the selected item into its button trigger, so the usable play button must sit outside that trigger.
   const label = option => h('span', { className: 'sf-sound-option' }, h('span', { className: 'sf-sound-mark', 'aria-hidden': true }, mark(option)), h('span', { className: 'sf-sound-name' }, option.label),
     option.id !== 'none' && h('span', { className: 'sf-sound-play-slot', ...ROW_PLAY_GUARD }, h(PlayButton, { option, onPlay, playing, tabIndex: -1 })));
   const chosen = COMPLETION_SOUNDS.find(option => option.id === value);
@@ -2073,13 +1927,12 @@ function SoundPicker({ value, onChange, onPlay, playing }) {
         h(sdk.SelectContent, { className: 'sf-sound-list' }, COMPLETION_SOUNDS.map(option => h(sdk.SelectItem, { key: option.id, value: option.id, textValue: option.label }, label(option))))),
       chosen && chosen.id !== 'none' && h(PlayButton, { option: chosen, onPlay, playing, className: 'sf-sound-play sf-sound-play-chosen' }));
   }
-  // A native select draws text only.
   return h('div', { className: 'sf-sound' },
     h('select', { className: 'sf-sound-select', 'aria-label': 'Done/Input sound', value, onChange: event => onChange(event.target.value) },
       COMPLETION_SOUNDS.map(option => h('option', { key: option.id, value: option.id }, option.plugin ? `★ ${option.label}` : option.label))),
     h(sdk.Button, { type: 'button', variant: 'outline', size: 'sm', className: 'gap-1.5', disabled: value === 'none' || playing || !onPlay, onClick: () => onPlay?.(value) }, icon('Play', '▶'), 'Preview'));
 }
-// Desktop's own sound, read again when another window changes it or this one comes back into view. Settings remounts this page on every return from Desktop's own row.
+// Storage events do not fire for same-window edits; leaving for Desktop’s sound setting remounts this page on return.
 function useNativeSound() {
   const [native, setNative] = useState(readNativeSound);
   useEffect(() => {
@@ -2089,11 +1942,10 @@ function useNativeSound() {
   }, []);
   return native;
 }
-// Desktop's sound also plays at every turn end unless it is None (or interface sounds are muted). A line under the row, across its full width (ListRow keeps `below` in the label column): the state on the left, green when Desktop's sound is off, orange while it still plays, neutral when it cannot be read or when this sound is off (then it says what plays instead); on the right the way to Desktop's setting.
+// ListRow confines `below` to the label column; the sound status needs the full row width.
 function NativeSoundStatus({ off }) {
   const native = useNativeSound();
   const muted = native?.muted, silent = native && (muted || native.variant === 0), name = native && !silent ? HERMES_SOUNDS[native.variant].name : null;
-  // With this sound off nothing conflicts: a neutral note on what plays instead.
   const state = off ? 'neutral' : !native ? 'unknown' : silent ? 'ok' : 'warn';
   const text = muted ? 'Interface sounds are muted: neither plays.'
     : off ? (!native ? 'Only Desktop’s own Completion Sound plays.' : silent ? 'No completion sound plays: Desktop’s is None too.' : `Only Desktop’s own Completion Sound plays (${name}).`)
@@ -2104,9 +1956,9 @@ function NativeSoundStatus({ off }) {
     h('span', { className: 'sf-native-hint', 'data-state': state }, text),
     h(sdk.Button, { type: 'button', variant: 'outline', size: 'sm', className: 'sf-native gap-1.5', onClick: () => host.navigate(NATIVE_SOUND_SETTING) }, 'Go to setting', icon('ArrowRight', '→')));
 }
-// The settings page renders without the sidebar's stylesheet. Masking the native picker button keeps its click-to-open picker while drawing the same alarm as the hover Snooze control instead of a plain clock.
+// Mask the browser’s picker indicator rather than replacing it, so it still opens the native picker.
 const ALARM_MASK = `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>${BUNDLED_ICONS.Alarm.map(d => `<path d='${d}'/>`).join('')}</svg>`)}")`;
-// Button groups on clients without the SDK SegmentedControl; the usage pages and the settings page each load their own stylesheet.
+// Settings and Usage pages mount independently of the sidebar and each load their own CSS.
 const SEGMENTED_FALLBACK_CSS = `.su-seg{display:inline-flex;gap:2px;padding:2px;border-radius:5px;background:var(--ui-bg-quaternary)}
 .su-seg button{border:0;border-radius:3px;padding:2px 10px;font-size:11px;font-weight:500;background:transparent;color:var(--ui-text-tertiary);cursor:pointer}
 .su-seg button[aria-pressed=true]{background:var(--ui-bg-elevated,var(--ui-bg-tertiary));color:var(--ui-text-primary)}`;
@@ -2135,7 +1987,6 @@ const SETTINGS_CSS = `${SEGMENTED_FALLBACK_CSS}
 .sf-native-hint[data-state=ok]{color:var(--ui-green,#1f8a65)}
 .sf-native{flex:none}
 .sf-native svg{width:13px;height:13px;flex:none}`;
-// Desktop clients older than the ListRow SDK export still get a usable row.
 function SettingsRow({ title, description, action, below }) {
   return h('div', { style: { display: 'grid', gap: 6, padding: '12px 0' } }, h('div', null, title), h('div', { style: { color: 'var(--ui-text-tertiary)' } }, description), h('div', null, action), below);
 }
@@ -2143,7 +1994,6 @@ function SettingsToggleRow({ label, description, checked, disabled, onChange, be
   return h(sdk.ListRow ?? SettingsRow, { title: label, description, below,
     action: h('input', { type: 'checkbox', role: 'switch', checked, disabled, 'aria-label': label, onChange: event => onChange(event.target.checked) }) });
 }
-// Approved project metadata palette and Codicons; independent of chrome/theme colors.
 export const PROJECT_ICON_GROUPS = [
   { label: 'Projects & workspaces', icons: ['folder-library', 'folder', 'folder-opened', 'repo', 'project', 'home', 'organization', 'briefcase'] },
   { label: 'Code & development', icons: ['code', 'terminal', 'file-code', 'git-branch', 'git-merge', 'extensions', 'bug', 'json'] },
@@ -2205,9 +2055,9 @@ export const PROJECT_PALETTE = [
   { name: 'Dark crimson', value: '#ac0c47' },
 ];
 const PROJECT_MENU_STYLE = { padding: 0, width: 'max-content', maxWidth: 'calc(100vw - 16px)' };
-// The folder the session list is filtered by ('*' for none), read by the open project menus alone so a filter change re-renders no card.
+// Only open project menus consume this context, so filter changes do not bypass card memoization.
 const ProjectFilter = createContext('*');
-// A menu stays open while its card moves (pinned, snoozed, unsnoozed, reordered, started working). Radix puts the popover at its anchor's new place at once; this glides it there from where it was shown, with the translate property, which composes with Radix's placement and Desktop's enter animation. Positions are read only when the popover is placed again, never on a timer: Radix writes each placement on its wrapper, whose box the translate leaves alone; without a wrapper (the test SDK) the content's own style changes are watched, ignoring the translate this writes. A card changing shelf remounts its menu, which starts from the place the previous one left in menuPlaces. A menu taken away while still shown with no follower (its card moved into a folded shelf or left the list, or another card's menu replaced it) leaves an inert copy that fades out where it was. A closing menu never moves.
+// Apply `translate` to the dialog so it composes with Desktop’s enter animation without changing the Radix wrapper box used to measure placement.
 const MENU_GLIDE_MS = 75, MENU_FADE_MS = 150, menuPlaces = new Map();
 const withoutTranslate = style => (style || '').replace(/(^|;)\s*translate:[^;]*;?/g, '$1').trim();
 export function useMenuGlide(key) {
@@ -2219,7 +2069,7 @@ export function useMenuGlide(key) {
     let offset = { x: 0, y: 0 }, natural = null, frame = 0, last = 0, scrolled = -Infinity;
     const previous = menuPlaces.get(key);
     menuPlaces.delete(key);
-    // A menu following its card is not opening again: it skips the enter animation, but keeps the fade out for when it closes.
+    // A shelf move remounts the popover; replaying its enter animation would interrupt the glide.
     const following = previous && performance.now() - previous.at < 300;
     if (following) node.dataset.sfFollowing = '';
     const show = () => { node.style.translate = offset.x || offset.y ? `${offset.x}px ${offset.y}px` : ''; };
@@ -2240,10 +2090,10 @@ export function useMenuGlide(key) {
     };
     const placed = records => {
       if (records && !wrapper && records.every(record => withoutTranslate(record.oldValue) === withoutTranslate(node.getAttribute('style')))) return;
-      // Radix parks content it has not measured yet at translate(0, -200%).
+      // Radix parks unmeasured popovers at translate(0, -200%).
       if (/-200%/.test(wrapper?.style.transform || '')) return;
       const box = (wrapper || node).getBoundingClientRect(), now = wrapper ? { x: box.left, y: box.top } : { x: box.left - offset.x, y: box.top - offset.y };
-      // Scrolling moves the menu with the list, rigidly.
+      // Do not ease scroll-driven placements or the menu will lag behind its anchor.
       if (natural && performance.now() - scrolled > 100) glide({ x: natural.x - now.x, y: natural.y - now.y });
       else if (!natural && following) glide({ x: previous.x - now.x, y: previous.y - now.y });
       natural = now;
@@ -2258,11 +2108,11 @@ export function useMenuGlide(key) {
       if (frame) cancelAnimationFrame(frame);
       const entry = natural ? { x: natural.x + offset.x, y: natural.y + offset.y, at: performance.now() } : null;
       if (entry) menuPlaces.set(key, entry);
-      // Still in the page here: React removes the popover after this cleanup. A normal close ends at opacity 0, so it leaves no copy.
+      // React runs layout cleanup before removing the popover, so its live opacity is still measurable.
       const shown = wrapper || node, parent = shown.parentElement, read = Number.parseFloat(node.ownerDocument.defaultView?.getComputedStyle(node).opacity), opacity = Number.isNaN(read) ? 1 : read;
       const ghost = entry && parent && opacity > 0 && typeof shown.animate === 'function' ? shown.cloneNode(true) : null;
       node.style.translate = '';
-      // A follower mounting in the same commit has taken the entry by the time this microtask runs.
+      // Wait until the commit has mounted any replacement before fading out the old menu.
       if (ghost) queueMicrotask(() => {
         if (menuPlaces.get(key) !== entry) return;
         const content = wrapper ? ghost.firstElementChild : ghost;
@@ -2280,14 +2130,12 @@ function projectMenuKeyDown(event, close) {
   const editing = ['INPUT', 'TEXTAREA'].includes(event.target.tagName) || event.target.isContentEditable;
   if (event.key === 'Escape' || event.key === 'ArrowLeft' && !editing) { event.preventDefault(); event.stopPropagation(); close(); }
 }
-// A project's folders from the native project tree, its menu's own folder first; until the tree answers, that folder alone.
 function projectFolders(project, tree) {
   if (project?.is_home) return [null];
   const own = typeof project?.cwd === 'string' && project.cwd ? [project.cwd] : [];
   const listed = (tree?.projects || EMPTY_ROWS).filter(choice => !choice.isNoProject && choice.projectId === project?.id).map(choice => choice.path);
   return [...new Set([...own, ...listed])];
 }
-// Its actions keep it open: each one shows its result in place, and a choice already in effect undoes itself (the active folder's Filter becomes Clear filter, the current color or icon resets).
 export function ProjectActions({ row, scope, controller, filterProject }) {
   const filtered = useContext(ProjectFilter), glide = useMenuGlide(`${row.key ?? `picker:${row.cwd}`}:project`);
   const [renaming, setRenaming] = useState(false), [name, setName] = useState(row.project?.name || ''), [busy, setBusy] = useState(false), [error, setError] = useState('');
@@ -2310,10 +2158,8 @@ export function ProjectActions({ row, scope, controller, filterProject }) {
       .then(() => { if (alive.current) flashCopied(path); }, err => { if (alive.current && sameScope(scope, captureScope())) setError(err.message); });
   };
   const update = (patch, done) => void perform(() => controller.updateProject(scope, project, patch)).then(ok => { if (ok && alive.current) done?.(); });
-  // A tall button left of the palette or of the icon grid, as tall as the choices it resets.
   const reset = (label, pressed, content, onClick) => h('button', { type: 'button', className: 'sf-project-reset', 'aria-label': label, 'aria-pressed': pressed, ...sharedTip(label, 'top'), onClick }, content);
   return h('div', { ref: glide, className: 'sf-menu sf-project-submenu', style: { '--sf-project-color': project?.color || 'var(--ui-text-tertiary)' } },
-    // The glyph column holds the project mark on the name line, then a Filter button on each folder line.
     h('div', { className: 'sf-project-head' },
       h('span', { className: 'sf-project-head-mark', 'aria-hidden': true, style: { color: project?.color || undefined } }, projectMark(project)),
       renaming ? h('form', { className: 'sf-menu-edit', onSubmit: event => { event.preventDefault(); update({ name }, () => setRenaming(false)); } },
@@ -2371,7 +2217,6 @@ function MoveProjectActions({ row, scope, controller }) {
     projects.isLoading ? h('p', null, 'Loading projects…') : !choices.length && !projects.isError ? h('p', null, 'No project folders available.') : null,
     projects.isError || error ? h('div', { role: 'alert', className: 'sf-error' }, error || projects.error.message) : null);
 }
-// The draft line of a session's action menu: the start of its text, read once when the menu opens, fading out at the edge.
 function DraftLine({ row, scope, controller, disabled, onDiscard }) {
   const [text, setText] = useState(null);
   useEffect(() => {
@@ -2390,9 +2235,8 @@ function SnoozeActions({ row, mutate, disabled, presetTime, snoozeDetail, title 
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const off = disabled || row.archived === true;
-  // The menu stays open: the wake line then shows the new snooze, with Unsnooze to undo it.
   const run = payload => { void mutate(row, payload); };
-  // An empty field is never valid; submitting validates again, so an invalid value can still be submitted to explain what is wrong.
+  // Keep nonempty invalid input submittable so the form can explain what is wrong.
   const customValid = !!value && (() => { try { parseLocalWake(value); return true; } catch (_) { return false; } })();
   const custom = event => {
     event.preventDefault();
@@ -2400,36 +2244,29 @@ function SnoozeActions({ row, mutate, disabled, presetTime, snoozeDetail, title 
   };
   const presets = snoozePresets(Date.now(), presetTime), wake = new Date(row.meta.wake_at * 1000);
   const at = date => `${longDay.format(date)}, ${shortTime.format(date)}`;
-  // Every preset is two lines: what was chosen, then where it lands in lighter text. The buttons have no tooltip, as both lines are already visible.
   const choice = (key, className, label, detail, name, date, wake_at, span = 1) => h(sdk.Button, { key, type: 'button', variant: 'ghost', size: 'sm', className: `sf-snooze-choice ${className}${span === 2 ? ' sf-snooze-span' : ''}`, disabled: off,
     'aria-label': name, 'aria-description': `Wakes ${at(date)}`, onClick: () => run({ action: 'snooze', wake_at }) },
     h('span', { className: 'sf-snooze-label' }, label), h('span', { className: 'sf-snooze-detail' }, detail));
   return h('div', { ref: glide, className: 'sf-menu sf-snooze-menu' }, title,
     h('form', { onSubmit: custom },
-      // An existing snooze: its wake time and what is left on one line, then Unsnooze at the end of it.
       row.meta.state === 'snoozed' ? h('div', { className: 'sf-snooze-info' },
         h('span', { className: 'sf-snooze-info-mark', 'aria-hidden': true }, icon('AlarmSnooze', '◷')),
         h('span', { className: 'sf-snooze-date' }, `${shortDate.format(wake)} ${shortTime.format(wake)}`),
         h('span', { className: 'sf-snooze-remaining' }, snoozeDetail),
         h(MenuIcon, { label: 'Unsnooze', name: 'AlarmOff', glyph: '⏰', className: 'sf-unsnooze', disabled: off, onClick: () => run({ action: 'restore' }) })) : null,
       row.meta.state === 'snoozed' ? h('div', { className: 'sf-menu-separator', role: 'separator' }) : null,
-      // Each row leads with its icon outside the buttons: hours from now with their wake time, then days at the preset time written under the calendar.
       h('div', { className: 'sf-snooze-grid' },
         h('span', { className: 'sf-snooze-lead', 'aria-hidden': true }, icon('Clock', '◷')),
-        // The time alone, even when it falls tomorrow: an evening's +4h reads as the next morning without a weekday.
         ...presets.relative.map(preset => { const date = new Date(preset.wake_at * 1000); return choice(preset.label, 'sf-snooze-hour', preset.label, hourTime.format(date), preset.name, date, preset.wake_at); }),
         h('span', { className: 'sf-snooze-lead sf-snooze-lead-day' }, h('span', { 'aria-hidden': true }, icon('Calendar', '▦')), h('small', null, presets.labelTime)),
         ...presets.days.map(preset => choice(preset.label, 'sf-snooze-day', preset.label, dayLabel.format(preset.date), `${preset.name} at ${presets.labelTime}`, preset.date, preset.wake_at, preset.span))),
-      // Custom time: a calendar with a gear (a date of your own) in the icon column, the field styled as the buttons above with the select chevron over its picker button, and its checkmark, green once the value is a valid future local time.
       h('label', { className: 'sf-snooze-custom sf-custom-time' }, h('span', { className: 'sf-snooze-lead', 'aria-hidden': true }, icon('CalendarCog')),
         h('span', { className: 'sf-snooze-field' },
           h('input', { type: 'datetime-local', value, disabled: off, 'aria-label': 'Custom snooze date and time', onChange: event => { setValue(event.target.value); setError(''); } }),
-          // Desktop's own select chevron, drawn over the field's picker button, which stays clickable underneath.
           h('span', { className: 'sf-snooze-chevron', 'aria-hidden': true }, sdk.Codicon ? h(sdk.Codicon, { name: 'chevron-down', size: 16 }) : '⌄')),
         h(IconButton, { type: 'submit', label: 'Apply custom snooze', name: 'Check', glyph: '✓', disabled: off || !value, 'data-valid': customValid }))),
     error ? h('div', { role: 'alert', className: 'sf-error' }, error) : null);
 }
-// Explanations only: the figures themselves are the menu's, never more of them in a tooltip.
 const STATS_TIPS = {
   tokens: 'Tokens used by the main agent, its subagents and Hermes. The card\'s total counts the main agent and subagents.',
   subagents: 'Tokens used by subagents, how many ran, and the most running at the same time',
@@ -2442,7 +2279,6 @@ const STATS_TIPS = {
 };
 const countFormatter = Intl.NumberFormat('en');
 const plural = (count, word) => `${word}${count === 1 ? '' : 's'}`;
-// The session menu's figures, read while the menu is open (Query refetches them on the history events that change them). Unknown figures drop out; a failed read leaves the menu without them.
 function SessionStats({ row, scope, controller }) {
   const stats = useQuery({ queryKey: [...scopeKey(scope), 'stats', durableId(row)], queryFn: () => controller.stats(scope, row), retry: false, staleTime: 0, refetchOnWindowFocus: false });
   if (stats.isPending) return h('div', { className: 'sf-stats', role: 'status', 'aria-busy': true, 'aria-label': 'Loading session statistics' },
@@ -2471,14 +2307,12 @@ function SessionStats({ row, scope, controller }) {
   return h('div', { className: 'sf-stats' },
     tokenLine.length ? h('div', { className: 'sf-stats-line' },
       h('span', { className: 'sf-stat sf-stat-mark', ...sharedTip(STATS_TIPS.tokens, 'top') }, icon('Coins')),
-      // Proportions only: flex-grow takes the raw counts, so the bar needs no arithmetic of its own.
       split ? h('span', { className: 'sf-stats-bar', 'aria-hidden': true }, parts.filter(([, amount]) => amount > 0).map(([part, amount]) => h('span', { key: part, 'data-part': part, style: { flexGrow: amount } }))) : null,
       ...tokenLine) : null,
     activity.length ? h('div', { className: 'sf-stats-line', 'data-spread': true }, ...activity) : null);
 }
 function RowActions({ row, scope, controller, filterProject, deleteSession, mutate, disabled, close, snoozeOnly = false, presetTime, snoozeDetail, hasDraft = false }) {
   if (snoozeOnly) {
-    // The same title line as the session menu's, on its 24px line though no button sits beside it.
     const title = h('div', { className: 'sf-menu-line sf-snooze-head' }, h('span', { className: 'sf-menu-heading' }, sessionTitle(row)));
     return h(SnoozeActions, { row, mutate, disabled, presetTime, snoozeDetail, title });
   }
@@ -2492,7 +2326,6 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const autotitlerReason = autotitler.data === true ? null : autotitler.isLoading ? 'Checking for the AutoTitler plugin…' : 'The AutoTitler plugin is not available on this backend.';
-  // Actions keep the menu open and show their result in it (Pin turns into Unpin, a rename into the new title); only Delete hands over to its confirmation.
   const run = payload => { void mutate(row, payload); };
   const perform = async (work, done) => {
     setBusy(true); setError('');
@@ -2507,7 +2340,6 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
   };
   const idle = row.status === 'idle' && !row._liveOnly;
   const notIdle = row._liveOnly ? 'Unsaved sessions must be closed through the native session controls.' : 'Available once the session is idle.';
-  // ArrowRight opens a submenu from its toolbar button, as from the former menu rows.
   const submenu = (open, setOpen, label, name, props, content) => h(sdk.Popover, { open, onOpenChange: setOpen },
     h(MenuIcon, { label, name, ...props, 'aria-expanded': open, onKeyDown: event => { if (event.key === 'ArrowRight') { event.preventDefault(); setOpen(true); } },
       trigger: button => h(sdk.PopoverTrigger, { asChild: true }, button) }),
@@ -2515,7 +2347,7 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
       onKeyDown: event => projectMenuKeyDown(event, () => setOpen(false)) }, content()));
   return h('div', { ref: glide, className: 'sf-menu sf-session-menu' },
     h('div', { className: 'sf-menu-line' },
-      // The field starts from the title current now, not when the menu opened; once editing, a poll never replaces the typed text.
+      // Seed the edit from the latest title because a poll can rename the session while the menu is open.
       renaming ? h('form', { className: 'sf-menu-edit', onSubmit: event => { event.preventDefault(); void perform(() => controller.rename(scope, row, title), () => setRenaming(false)); } },
         h('input', { type: 'text', value: title, autoFocus: true, 'aria-label': 'Session title', disabled: busy, onChange: event => setTitle(event.target.value), onKeyDown: event => { if (event.key === 'Escape') { event.stopPropagation(); setRenaming(false); } } }),
         h(IconButton, { type: 'submit', label: 'Save rename', name: 'Check', glyph: '✓', disabled: busy || !title.trim() }))
@@ -2525,17 +2357,14 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
       renaming ? null : h(MenuIcon, { label: 'Rename with AutoTitler', name: 'PencilAi', glyph: '✎', disabled: busy || row._liveOnly || autotitler.data !== true,
         reason: row._liveOnly ? 'This unsaved session has no stored history to title yet.' : autotitlerReason, onClick: () => void perform(() => controller.autotitlerRename(scope, row)) })),
     h('div', { className: 'sf-menu-line' },
-      // Grey like the ID itself: a label, not a button.
       h('span', { className: 'sf-menu-id-mark', 'aria-hidden': true }, icon('Hash')),
       h('span', { className: 'sf-menu-id' }, durableId(row)),
       h(MenuIcon, { label: copied === 'id' ? 'Copied' : 'Copy session ID', name: copied === 'id' ? 'Check' : 'Copy', glyph: copied === 'id' ? '✓' : '⧉', className: copied === 'id' ? 'sf-copied' : '', disabled: busy, onClick: copyId })),
     hasDraft || row.drafted ? h(DraftLine, { row, scope, controller, disabled: busy, onDiscard: () => void perform(() => controller.discardDraft(scope, row)) }) : null,
     row._draftOnly ? h('p', null, 'Opening this draft starts a new session in its folder.')
       : row._liveOnly ? h('p', null, 'Unsaved sessions must be closed through the native session controls.') : null,
-    // Only stored history has figures to read.
     row._draftOnly || row._liveOnly ? null : h(SessionStats, { row, scope, controller }),
     h('div', { className: 'sf-menu-separator', role: 'separator' }),
-    // Pin, Delete and Move act on this session; Project, past the divider, opens its project's own menu.
     h('div', { className: 'sf-menu-toolbar', role: 'toolbar', 'aria-label': 'Session actions' },
       row.archived !== true ? h(MenuIcon, { label: row.meta.pinned ? 'Unpin' : 'Pin', name: row.meta.pinned ? 'PinOff' : 'Pin', glyph: '♧', disabled: disabled || busy, onClick: () => run({ action: row.meta.pinned ? 'unpin' : 'pin' }) }) : null,
       h(MenuIcon, { label: 'Delete session', name: 'Trash2', glyph: '🗑', destructive: true, disabled: disabled || busy || !idle || typeof sdk.ConfirmDialog !== 'function', reason: !idle ? notIdle : typeof sdk.ConfirmDialog !== 'function' ? 'Deletion is unavailable in this Desktop version.' : null,
@@ -2548,13 +2377,11 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
 export function cardStatus(row, active = false) {
   return row.status === 'waiting' ? 'input' : isWorking(row) ? 'working' : row.archived === true ? null : row.woke ? 'woke' : ((!active && row.completion?.done_token) || row.unread === true) ? 'done' : null;
 }
-// Working by the latest snapshot, including the last successful one after a failed poll (status unknown).
 const isWorking = row => row.status === 'working' || row.working === true && row.status === 'unknown';
 function useSessionDraft({ row, active, hidden, controller, scope }) {
   const draft = useQuery({
     queryKey: draftKey(scope, row),
-    // Neutral boolean seed avoids a second card render for the common empty
-    // draft result; mount still performs the same fresh, fenced composer read.
+    // Seed the common empty result to avoid a second card render without skipping the composer read.
     queryFn: () => controller.hasDraft(scope, row), enabled: !hidden, retry: false, staleTime: 0, initialData: false,
     refetchOnMount: 'always', refetchOnWindowFocus: false, refetchOnReconnect: false, refetchInterval: active && !hidden ? 2000 : false
   });
@@ -2562,24 +2389,21 @@ function useSessionDraft({ row, active, hidden, controller, scope }) {
   useEffect(() => {
     const previous = previousDraftView.current;
     previousDraftView.current = { active, hidden };
-    // Enabling a shelf refetches its stale query automatically; avoid a second read here.
+    // Reopening a shelf enables its stale query, which TanStack Query refetches automatically.
     if (!hidden && !previous.hidden && previous.active !== active) void draft.refetch();
   }, [active, hidden, draft.refetch]);
   return draft;
 }
-// Tells the draft sync which composer is focused, and reconciles a session's composer when entering and leaving it (see controller.enterDraft).
 function useDraftFocus({ controller, scope, rows, focusedId, focus, lastSend }) {
   const latest = useRef(rows);
   latest.current = rows;
   const targetFor = useCallback(id => {
     const row = latest.current.find(item => hasAlias(item, id));
     if (row?._draftOnly) return null;
-    // A session not listed yet (a new chat before the next runtime poll) is addressed by its own id, without a folder.
     return row ? { key: durableId(row), ids: aliases(row), address: row.resolved_id || row.id, cwd: typeof row.cwd === 'string' && row.cwd ? row.cwd : null }
       : { key: id, ids: [id], address: id, cwd: null };
   }, []);
   focus.current = () => focusedId ? targetFor(focusedId) : null;
-  // Local reads only, like the focused card's own draft poll; its data is a constant and it notifies nobody.
   useQuery({ queryKey: [...draftSyncKey(scope), 'focus', focusedId], enabled: !!focusedId, refetchInterval: DRAFT_FOCUS_MS, staleTime: 0, gcTime: 0, retry: false,
     refetchOnWindowFocus: false, refetchOnReconnect: false, notifyOnChangeProps: [],
     queryFn: async () => {
@@ -2595,7 +2419,7 @@ function useDraftFocus({ controller, scope, rows, focusedId, focus, lastSend }) 
     if (left) void controller.leaveDraft(scope, left).catch(() => {});
     if (entered) void controller.enterDraft(scope, entered).catch(() => {});
   }, [focusedId, controller, scope, targetFor]);
-  // Desktop raises it on a send from the focused composer, once it has emptied that composer and before the server answers: rereading at once drops the sent prompt's pencil and pending change without waiting up to DRAFT_FOCUS_MS. Only a read: whatever the composer holds then decides, so a rise without a send (focusing a session already waiting) changes nothing.
+  // Desktop clears the composer before awaitingResponse rises on send, but focusing a waiting session can also raise it; reread the draft instead of clearing it.
   const awaiting = useValue(host.state.awaitingResponse ?? NO_FLAG), client = useQueryClient(), wasAwaiting = useRef(awaiting);
   useEffect(() => {
     const rose = awaiting && !wasAwaiting.current;
@@ -2608,8 +2432,7 @@ function useDraftFocus({ controller, scope, rows, focusedId, focus, lastSend }) 
   }, [awaiting, focusedId, client, scope, targetFor]);
 }
 function EmptySessionDraft({ row, active, controller, scope, onPresence, refreshAt }) {
-  // Keep observing even while its card is absent: otherwise typing into a
-  // hidden empty session could never make it appear in the sidebar.
+  // Observe empty sessions even without a card, so typing can make their card appear.
   const draft = useSessionDraft({ row, active, hidden: false, controller, scope });
   const id = draftIdentity(row), present = draft.data === true && !draft.isError;
   useEffect(() => { onPresence(id, present); }, [id, present, onPresence]);
@@ -2622,18 +2445,15 @@ function EmptySessionDraft({ row, active, controller, scope, onPresence, refresh
 }
 function statusBadge(badge, row, hidden, details = false) {
   if (badge === 'working' && !details) {
-    // Default badge: the dashed circle and elapsed time replace the visible Working word; screen readers still hear it.
     return h('span', { className: 'sf-status', 'data-status': badge }, statusIcon('working'), h('span', { className: 'sf-sr' }, 'Working'),
       row.runStartedAt ? h(WorkingDuration, { startedAt: row.runStartedAt, hidden }) : null);
   }
   if (badge === 'working') {
-    // Without a known subagent count the solid/dashed distinction could mislead, so only the elapsed time remains. A compaction
-    // is known on its own, so its pinched ring shows either way.
+    // An unknown subagent count makes the solid/dashed distinction misleading, but compaction is reported independently.
     const compacting = row.workingCompacting === true, known = Number.isInteger(row.workingSubagents), subagents = known && row.workingSubagents > 0 ? row.workingSubagents : 0;
     return h('span', { className: 'sf-status', 'data-status': badge, 'data-compacting': compacting || undefined, 'data-agent': known && !compacting ? String(row.workingMain === true) : undefined },
       compacting ? statusIcon('working', 'compacting') : known ? statusIcon('working', row.workingMain ? 'agent' : 'working') : null,
       subagents ? h('span', { className: 'sf-subagents', 'aria-hidden': true }, `+${subagents}`) : null,
-      // The ring, count and elapsed time replace the visible Working word; screen readers still hear it with the details.
       h('span', { className: 'sf-sr' }, ['Working', workingDetail(row)].filter(Boolean).join(': ')),
       row.runStartedAt ? h(WorkingDuration, { startedAt: row.runStartedAt, hidden }) : null);
   }
@@ -2641,13 +2461,13 @@ function statusBadge(badge, row, hidden, details = false) {
     statusIcon(badge),
     { done: 'Done', woke: 'Woke', input: 'Input' }[badge]);
 }
-// Hovering a card scrolls a cut title to its end after a short dwell, so it reads whole without waiting for the tooltip; the dwell keeps a pointer crossing the list from scrolling every title it passes. Leaving glides it back to its start. data-reveal switches the edge fades, which transition over TITLE_FADE_MS (CSS): "moving" fades the left edge in as the text starts, "end" fades the right edge out once the remaining scroll takes no longer than that transition, so both finish together.
+// Match TITLE_FADE_MS to the CSS transition so the right-edge fade and title scroll end together.
 const TITLE_REVEAL_DELAY_MS = 350, TITLE_REVEAL_PX_PER_S = 120, TITLE_FADE_MS = 300;
 function useTitleReveal() {
   const title = useRef(null), motion = useRef(null);
   const stop = useCallback(() => { const current = motion.current; motion.current = null; if (current) { clearTimeout(current.timer); cancelAnimationFrame(current.frame); } }, []);
   useEffect(() => stop, [stop]);
-  // Moves scrollLeft from its current value to `to` over `duration`; the position is tracked here rather than read back, because the browser may round scrollLeft.
+  // Use the initial scrollLeft throughout the glide so browser rounding does not accumulate.
   const glide = useCallback((el, to, duration, ease, frame) => {
     const current = motion.current = { timer: 0, frame: 0 }, from = el.scrollLeft, start = performance.now();
     const step = now => {
@@ -2679,34 +2499,30 @@ function useTitleReveal() {
   }, [stop, glide]);
   return { title, enter, leave };
 }
-// The sidebar has one menu, { key, kind: 'actions' | 'snooze', open }, held by the card that last opened it. Only that card mounts a popover around its trigger; every other card renders bare buttons, which keeps mounting a card cheap.
+// Only the menu owner mounts a popover; a closed instance on every card makes large list mounts expensive.
 function SessionRow({ row, active, hidden, draftPresent, lastSend, controller, scope, mutate, filterProject, deleteSession, disabled, onFocus, onNavigate, rowRef, age, menu, setMenu, holdMenu, presetTime, snoozeDetail, workingDetails, showTokens }) {
   const menuOpen = menu?.kind === 'actions' && menu.open, snoozeOpen = menu?.kind === 'snooze' && menu.open;
   const reveal = useTitleReveal();
   const openMenu = kind => setMenu({ key: row.key, kind, open: true });
   const setOpen = kind => open => setMenu(current => current?.key === row.key && current.kind === kind ? { ...current, open } : current);
-  // A card that leaves (scrolled out of a windowed list while closed, removed) drops its menu, as its own state did before. One that moves to another shelf (pinned, snoozed) keeps it: the copy mounting there holds it before the release lands.
   useEffect(() => holdMenu(row.key), [holdMenu, row.key]);
   const element = useRef(null);
-  // Mounting with an open menu means the card just moved shelves with it: bring the card, the menu's anchor, into view, or close the menu when its new shelf is folded.
   useLayoutEffect(() => {
     if (!menu?.open) return;
     if (hidden) setOpen(menu.kind)(false);
     else element.current?.scrollIntoView?.({ block: 'nearest' });
   }, []);
   useEffect(() => { if (hidden && menu?.open) setOpen(menu.kind)(false); }, [hidden]);
-  // The held popover wraps the trigger, which then toggles it; a bare trigger opens it.
-  // A card mounting hidden (moved into a folded shelf) never shows its menu, so nothing fades out where it cannot be seen.
   const withMenu = (kind, trigger, content) => menu?.kind !== kind ? trigger : h(sdk.Popover, { open: menu.open && !hidden, onOpenChange: setOpen(kind) },
     h(sdk.PopoverTrigger, { asChild: true }, trigger), h(sdk.PopoverContent, { align: 'start', side: 'right', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': kind === 'snooze' ? 'Snooze session' : 'Session actions' }, content()));
   const bare = kind => menu?.kind === kind ? {} : { onClick: () => openMenu(kind) };
   const ref = useCallback(element => rowRef(row.key, element), [rowRef, row.key]);
   const draft = useSessionDraft({ row, active, hidden: hidden || row.newSession, controller, scope });
-  // The focused composer is read every 2 s, while its synced copy can lag one sync behind, so a focused card follows its composer alone.
+  // The synced draft can lag a composer edit by one sync interval, so it must not override the focused composer’s result.
   const hasDraft = (row.newSession ? draftPresent : draft.data === true && !draft.isError) || !active && row.drafted;
   const attention = row.status === 'waiting', snoozed = row.section === 'snoozed', badge = snoozed ? null : cardStatus(row, active);
   const tokens = showTokens ? compactTokens(row) : null, provider = providerMark(row.provider);
-  // The time slot's content is keyed by kind, so a status change replaces its node and the motion can fade the old one out.
+  // Keep distinct React keys for age and status so the motion refs receive the outgoing node instead of React reusing it.
   const timeKind = badge || 'age', snoozeRunning = snoozed && isWorking(row);
   const motion = useMetaMotion({ time: timeKind, draft: hasDraft, running: snoozeRunning, tokens, age, hidden, sentAt: () => lastSend?.current?.key === row.key ? lastSend.current.at : 0 });
   const open = () => Promise.resolve().then(() => controller.open(scope, row)).catch(error => host.notify({ kind: 'error', message: error.message }));
@@ -2722,42 +2538,35 @@ function SessionRow({ row, active, hidden, draftPresent, lastSend, controller, s
     onContextMenu: event => { event.preventDefault(); openMenu('actions'); } },
     h('button', { type: 'button', className: 'sf-open', ref, 'aria-current': active ? 'page' : undefined,
       'aria-label': `${sessionTitle(row)}${attention ? ', waiting for approval or answer' : ''}${row.status === 'unknown' ? ', status unknown' : ''}`,
-      // The tooltip no longer doubles as the accessible description, so the folder, branch and status stay announced.
+      // The shared tooltip is anchored to a proxy, so it cannot describe the focused card for assistive technology.
       'aria-description': details.join(', ') || undefined,
       onClick: open, onFocus: () => onFocus(row.key), onBlur: () => onFocus(null), onKeyDown: keyDown,
       ...sharedTip([sessionTitle(row), ...details].join('\n'), 'right', ROW_TIP_DELAY_MS, row.cwd ? 1 : 0) },
       h('span', { className: 'sf-card-meta', ref: motion.line },
         h('span', { className: 'sf-project' },
           h('span', { className: 'sf-project-icon', 'aria-hidden': true, style: { color: row.project?.color || undefined } }, projectMark(row.project)),
-          // Inside Pinned the group's single pin marks every card; elsewhere (a snoozed pinned card) the card keeps its own.
           row.archived !== true && row.meta.pinned && row.section !== 'pinned' ? h('span', { className: 'sf-pin', 'aria-label': 'Pinned' }, icon('Pin', '♧')) : null,
           row.project?.name || !row.newSession ? h('span', { className: 'sf-project-name' }, row.project?.name || 'Project unavailable') : null),
         row.status === 'unknown' ? h('span', { className: 'sf-wait', role: 'img', 'aria-label': 'Status unknown' }, '?') : null,
         provider ? h('span', { className: 'sf-provider', role: 'img', 'aria-label': `Provider: ${row.provider}`, ...sharedTip(row.provider) }, provider) : null,
         showTokens ? h('span', { className: 'sf-token', 'data-roll': true, ref: motion.token, 'aria-label': `Total tokens: ${tokens}`, ...sharedTip('Total input and output tokens, including subagents') }, tokens) : null,
-        // A running snoozed card stays in Snoozed but still shows its Working status, between tokens and the countdown.
         snoozeRunning ? h('span', { className: 'sf-time sf-snooze-working', ref: motion.running }, statusBadge('working', row, hidden, workingDetails)) : null,
         h('span', { className: snoozed ? 'sf-time sf-snooze-time' : 'sf-time', ref: motion.time }, snoozed ? icon('AlarmSnooze', '◷') : null,
           badge ? cloneElement(statusBadge(badge, row, hidden, workingDetails), { key: badge, ref: motion.timeChild })
             : snoozed ? h('span', { className: 'sf-snooze-duration', 'data-roll': true, ref: motion.age }, age)
             : h('span', { key: 'age', className: 'sf-age', 'data-roll': true, ref: motion.ageTime }, age)),
-        // The tint alone is colour-only (and absent on the viewed card); the pencil marks every card with a draft, the viewed one included, following its focused composer read. It closes the metadata line, right of the time and the status badge, where the hover actions cover it like the rest of that side: the card's own tip and description name the draft instead.
         hasDraft ? h('span', { className: 'sf-draft-mark', ref: motion.draft, role: 'img', 'aria-label': 'Unsent draft' }, icon('Pencil', '✎')) : null),
       h('span', { className: 'sf-row-title', ref: reveal.title }, sessionTitle(row))),
-    // Hover-action tips point out of the card, past its right edge, so they cover neither the other action nor the neighbouring cards.
     h('div', { className: 'sf-hover', 'data-sf-tip-anchor': true },
       row.archived !== true ? withMenu('snooze', h(IconButton, { label: 'Snooze session', name: 'Alarm', glyph: '◷', disabled, 'aria-haspopup': 'dialog', 'aria-expanded': snoozeOpen, tip: 'card', ...bare('snooze') }),
         () => h(RowActions, { row, scope, controller, mutate, disabled, presetTime, snoozeDetail, snoozeOnly: true })) : null,
       h(sdk.Button, { type: 'button', variant: 'ghost', size: 'xs', className: 'sf-icon sf-archive', 'aria-label': row.archived === true ? 'Unarchive session' : 'Archive session', disabled: disabled || (row.archived !== true && row.status !== 'idle'),
         ...sharedTip(row.archived === true ? 'Unarchive session' : 'Archive session'),
         onClick: () => void mutate(row, { action: row.archived === true ? 'unarchive' : 'archive' }) }, icon(row.archived === true ? 'ArchiveRestore' : 'Archive', '▤'), row.archived === true ? 'Unarchive' : 'Archive')),
-    // Visually hidden: it only carries the keyboard menu, so it needs no tooltip.
     withMenu('actions', h(IconButton, { className: 'sf-context-trigger', label: `Actions for ${sessionTitle(row)}`, title: null, name: 'Ellipsis', glyph: '…', 'aria-haspopup': 'dialog', 'aria-expanded': menuOpen, ...bare('actions') }),
       () => h(RowActions, { row, scope, controller, filterProject, deleteSession, mutate, disabled, hasDraft, close: () => setOpen('actions')(false) })));
 }
-// Query structural sharing preserves nested native/project/metadata values. The
-// derived row and its lineage array can be new without changing a card. Compare
-// every field (including handler inputs), not just its visible title/status.
+// TanStack Query shares unchanged nested values, but derived lineage arrays can be rebuilt; comparing only visible fields can leave handlers with stale row data.
 function sameCard(a, b) {
   if (a === b) return true;
   const keys = Object.keys(a);
@@ -2767,13 +2576,10 @@ function sameCard(a, b) {
 }
 const MemoSessionRow = memo(SessionRow, (previous, next) => Object.keys(next).every(key =>
   key === 'row' ? sameCard(previous.row, next.row) : Object.is(previous[key], next[key])));
-// Fixed-height windows keep shelves proportional to their viewport, not history.
-// Small lists retain their original DOM; the card holding the open menu stays mounted.
-// Pin each shelf body to the larger of its start and end height for the duration of the track transitions,
-// so lists never resize mid-animation. Seeking the new transitions to their end measures the final layout.
+// Pin body heights for the fold so lists do not have to resize every frame; seeking the transitions measures the final layout without waiting.
 function pinShelfBodies(shelves, run, current) {
   const sections = [...shelves.children].filter(element => element.classList.contains('sf-section'));
-  // The pinned height is set on the body itself: an inherited custom property on the section would restyle every card.
+  // An inherited custom property for the height would restyle every card on the shelf.
   const release = () => { for (const section of sections) { section.querySelector(':scope > .sf-section-body')?.style.removeProperty('height'); delete section.dataset.pinned; } };
   release();
   const transitions = [shelves, ...sections].flatMap(element => element.getAnimations())
@@ -2789,10 +2595,9 @@ function pinShelfBodies(shelves, run, current) {
     const pin = Math.max(start[index], end[index]);
     if (pin > 0 && bodies[index]) { bodies[index].style.height = `${pin}px`; section.dataset.pinned = 'true'; }
   });
-  // Cancelled transitions (a reversal) reject; the newer run owns the pins then.
+  // A reversed fold can settle after its replacement starts, so only the owning run may release the pins.
   void Promise.all(transitions.map(animation => animation.finished.catch(() => {}))).then(() => { if (current() === run) release(); });
 }
-// Resolved card stride in pixels, from the CSS geometry variables; 56px when they are unavailable (non-CSS environments).
 const DEFAULT_CARD_STRIDE = 54;
 export function cardStride(element) {
   try {
@@ -2801,8 +2606,6 @@ export function cardStride(element) {
     return Number.isFinite(stride) && stride > 0 ? stride : DEFAULT_CARD_STRIDE;
   } catch (_) { return DEFAULT_CARD_STRIDE; }
 }
-// Cards animate in and out by clipping their slot's height while the card itself keeps its full size. Windowed lists, reduced
-// motion and clients without Web Animations change instantly.
 const CARD_MOTION = { duration: 220, easing: 'ease' };
 const reducedMotion = () => { try { return !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches; } catch (_) { return false; } };
 function animateSlot(slot, from, to) {
@@ -2813,8 +2616,6 @@ function animateSlot(slot, from, to) {
   animation.finished.then(settled, settled);
   return animation;
 }
-// A leaving card is replaced by an inert, attribute-stripped clone of its last DOM, so it cannot be focused, found by
-// session ID or receive events while it collapses; React never owns it. Its metadata line shows how its motion would end, without playing it.
 function exitGhost(element) {
   const ghost = element.cloneNode(true);
   ghost.setAttribute('aria-hidden', 'true'); ghost.inert = true; ghost.dataset.exiting = 'true';
@@ -2826,14 +2627,13 @@ function exitGhost(element) {
 function SessionWindow({ entries, section, renderRow, navigators, rowRefs, animate = false, menuKey = null, strideKey = null }) {
   const body = useRef(null), pending = useRef(null), viewportHeight = useRef(null), scrollHeight = useRef(0);
   const [stride, setStride] = useState(DEFAULT_CARD_STRIDE), strideRef = useRef(DEFAULT_CARD_STRIDE);
-  // strideKey names a setting that changes this list's card height (Pinned's line count) without remounting it.
   useLayoutEffect(() => { const next = cardStride(body.current); strideRef.current = next; setStride(next); }, [strideKey]);
   const [viewport, setViewport] = useState({ top: 0, height: 560 });
   const [focusedKey, setFocusedKey] = useState(null);
   const windowed = entries.length > 80;
   const windowing = useRef(windowed);
   const positions = useMemo(() => new Map(entries.map((row, index) => [row.key, index])), [entries]);
-  // Slots by key; the last element of a removed key is kept until its exit ghost is created.
+  // React removes the slot before the layout effect, so keep its detached node long enough to make an exit ghost.
   const slots = useRef(new Map()), previousKeys = useRef(null), slotRefs = useRef(new Map());
   const slotRef = key => {
     if (!slotRefs.current.has(key)) slotRefs.current.set(key, element => { if (element) slots.current.set(key, element); });
@@ -2848,7 +2648,6 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
       before.forEach((key, index) => {
         const element = slots.current.get(key);
         if (present.has(key) || !element || element.isConnected) return;
-        // Keep the ghost where the card was: before the next card that stayed, in the old order.
         const next = before.slice(index + 1).find(other => present.has(other)), anchor = next && slots.current.get(next);
         const ghost = exitGhost(element);
         container.insertBefore(ghost, anchor?.parentNode === container ? anchor : null);
@@ -2866,16 +2665,14 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
   const update = useCallback(() => {
     const element = body.current?.parentElement;
     if (!element) return;
-    // Observer-backed clients need no height measurement on the scroll path.
+    // Cache geometry with ResizeObserver to avoid a layout read on every scroll, and update the fade without rendering the cards.
     const top = Math.floor(element.scrollTop / strideRef.current), height = viewportHeight.current ?? element.clientHeight;
     if (windowing.current) setViewport(previous => previous.top === top && (!height || previous.height === height) ? previous : { top, height: height || previous.height });
-    // Cached scroll height: set directly on the scroller, so the fade never re-renders cards.
     const more = height > 0 && element.scrollTop + height < scrollHeight.current - 1;
     if (element.dataset.moreBelow !== String(more)) element.dataset.moreBelow = more;
   }, []);
   useLayoutEffect(() => {
     windowing.current = windowed;
-    // Small lists cache sizes without rendering; restore the current window before paint on expansion.
     if (windowed) update();
   }, [windowed, update]);
   useEffect(() => {
@@ -2888,7 +2685,7 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
     const observer = new ResizeObserver(entries => {
       const entry = entries.find(entry => entry.target === element);
       scrollHeight.current = element.scrollHeight;
-      // Collapse must not erase the last usable height before reopening/navigation.
+      // A collapsed viewport reports zero; keep its last usable height for reopening and navigation.
       if (entry?.contentRect.height > 0) viewportHeight.current = entry.contentRect.height;
       update();
     }); observer.observe(element); observer.observe(body.current);
@@ -2903,7 +2700,7 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
       const size = strideRef.current;
       if (index * size < top) element.scrollTop = index * size;
       else if ((index + 1) * size > top + height) element.scrollTop = (index + 1) * size - height;
-      // Mounted targets need no commit; a no-op state update must not leave focus queued for a later blur.
+      // Focusing a mounted target must clear the pending key because React may skip the state update and never run the effect.
       const target = rowRefs.current.get(key);
       if (target) { pending.current = null; target.focus({ preventScroll: true }); }
       setFocusedKey(key); update();
@@ -2929,8 +2726,6 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
     ...indexes.map(index => h('div', { key: entries[index].key, ref: windowed ? undefined : slotRef(entries[index].key), className: 'sf-slot',
       style: windowed ? { position: 'absolute', top: index * stride, left: 0, right: 0 } : undefined }, renderRow(entries[index]))));
 }
-// The cards' shared tooltip: an inert proxy laid over the hovered or keyboard-focused part, relative to the sidebar root, anchors Desktop's own controlled tooltip, so only this layer renders as the pointer moves. Row tips wait longer than control tips (a pointer crossing the list must not pop a trail of titles) and, as in Desktop, a tip opened shortly before makes the next one instant.
-// Memoized: its props are refs, so sidebar renders never reach it.
 const SharedTips = memo(function SharedTips({ api, root }) {
   const [tip, setTip] = useState(null);
   useEffect(() => {
@@ -2939,9 +2734,8 @@ const SharedTips = memo(function SharedTips({ api, root }) {
     const show = target => {
       const element = root.current, label = target.getAttribute('data-sf-tip');
       if (!element || !label || !target.isConnected) return;
-      // A trigger whose menu is open shows no tip: it would cover that menu and take its first Escape. Checked when the delay ends, since a click opens the menu after the pointer arms the tip.
+      // Check at show time: a click can open the menu after the pointer arms the tooltip, and the tooltip would take its first Escape.
       if (target.matches('[aria-expanded=true]') || target.querySelector('[aria-expanded=true]')) return;
-      // A card's own tip points from the whole card, so it starts past the card's edge rather than inside its padding.
       const anchor = target.closest('[data-sf-tip-anchor]') || (target.matches('.sf-open') ? target.closest('.sf-row') : target), box = anchor.getBoundingClientRect(), base = element.getBoundingClientRect();
       const side = target.getAttribute('data-sf-tip-side') || 'right', card = target.getAttribute('data-sf-tip-card');
       shown = true;
@@ -2961,11 +2755,10 @@ const SharedTips = memo(function SharedTips({ api, root }) {
         if (!target) close(); else arm(target, Number(target.getAttribute('data-sf-tip-delay')) || TIP_DELAY_MS);
       },
       out(event) { if (!event.currentTarget.contains(event.relatedTarget)) close(); },
-      // Keyboard focus only, as Desktop's Tip: a click's focus must not open a tip over what was just clicked.
       focus(event) {
         const target = event.target.closest?.('[data-sf-tip]');
         let keyboard = false;
-        try { keyboard = event.target.matches(':focus-visible'); } catch (_) { /* Selector unsupported: no focus tips. */ }
+        try { keyboard = event.target.matches(':focus-visible'); } catch (_) {  }
         if (target && keyboard) arm(target, 0);
       },
       close
@@ -2997,7 +2790,6 @@ function prepareProjectGroups(entries, home) {
     if (choice.isNoProject || choice.id === '__no_project__' || typeof choice.path !== 'string' || !choice.path) continue;
     const id = choice.projectId || choice.id;
     if (!groups.has(id)) { groups.set(id, { id, name: choice.name, choices: [] }); seen.set(id, new Set()); }
-    // The first choice for a folder wins; a per-group set avoids rescanning the choices kept so far.
     if (!seen.get(id).has(choice.path)) { seen.get(id).add(choice.path); groups.get(id).choices.push(choice); }
   }
   const ordered = [...groups.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)).map(group => ({
@@ -3021,7 +2813,7 @@ export function projectChoiceGroups(entries, query = '', home) {
   return filterProjectGroups(prepareProjectGroups(entries, home), query);
 }
 const NEW_PROJECT_MS = 24 * 3600 * 1000;
-// Created on the server within the last day and holding no session with messages yet: the native tree counts only those, so clicking the project without sending anything keeps the label. Projects discovered from repositories have no creation time and are never new.
+// Hermes reports creation time in Unix seconds and omits empty sessions from its project counts, so opening a draft does not clear the New badge.
 export const isNewProject = (choice, now = Date.now()) => Number.isFinite(choice?.createdAt) && choice.sessionCount === 0 && now - choice.createdAt * 1000 < NEW_PROJECT_MS;
 export function ProjectPicker({ controller, scope, close, mode = 'new', selected = '*', filterProject }) {
   const [query, setQuery] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState('');
@@ -3045,10 +2837,9 @@ export function ProjectPicker({ controller, scope, close, mode = 'new', selected
   const entries = projects.data?.projects || EMPTY_ROWS;
   const prepared = useMemo(() => prepareProjectGroups(entries, home.data), [entries, home.data]);
   const groups = useMemo(() => filterProjectGroups(prepared, query), [prepared, query]);
-  // The picker has one project editor, { key, open }, held by the choice that last opened it, as the sidebar holds one card menu: only that choice wraps its trigger in a popover, so a long catalog mounts no closed popovers. A choice that leaves the list (a search no longer matching it) drops it.
+  // One shared editor avoids mounting a closed popover for every choice in a large catalog.
   const [editor, setEditor] = useState(null);
   const release = useCallback(key => setEditor(current => current?.key === key ? null : current), []);
-  // Stable, so typing re-renders only the choices whose own props change; it calls the current select.
   const latestSelect = useRef(select);
   latestSelect.current = select;
   const choose = useCallback(choice => void latestSelect.current(choice), []);
@@ -3064,7 +2855,7 @@ export function ProjectPicker({ controller, scope, close, mode = 'new', selected
       filtering ? h(sdk.Button, { type: 'button', variant: 'ghost', className: 'sf-project-choice', 'aria-label': 'All projects', 'aria-pressed': selected === '*', disabled: busy,
         onClick: () => { controller.check(scope); filterProject('*'); close(); } }, h('span', { className: 'sf-project-icon', 'aria-hidden': true }, icon('ListFilter', '≡')), h('span', { className: 'sf-project-details' }, h('span', { className: 'sf-project-name' }, 'All projects'))) : null,
       ...groups.map(group => group.multiple ? h('div', { key: group.id, className: 'sf-project-group', role: 'group', 'aria-label': group.name },
-        // A heading owns its editor as the native project, not as its first matching folder, which a search changes while the heading stays.
+        // Key the heading editor by the project: filtering can replace its representative folder without replacing the heading.
         h(ProjectChoice, { ...choiceProps, owner: `heading:${group.id}`, choice: group.choices[0], heading: true, label: `Project ${group.name}`, editor: owned(`heading:${group.id}`) }),
         ...group.choices.map(choice => renderChoice(choice, true))) : renderChoice(group.choices[0]))),
     projects.isLoading ? h('div', { role: 'status' }, 'Loading projects…') : null,
@@ -3073,22 +2864,20 @@ export function ProjectPicker({ controller, scope, close, mode = 'new', selected
     busy ? h('div', { role: 'status' }, 'Creating session…') : null,
     error ? h('div', { role: 'alert' }, error) : null);
 }
-// Memoized: a search that keeps a choice re-renders it only when its own label, path or selection changes.
 const ProjectChoice = memo(function ProjectChoice({ owner: key, choice, selected, scope, controller, filterProject, busy, label, displayPath, onSelect, editor, setEditor, release, heading = false, pathOnly = false }) {
-  // A heading and its project's first folder are separate choices with separate editors.
   useEffect(() => () => release(key), [release, key]);
   const setOpen = useCallback(open => setEditor(current => current?.key === key ? { ...current, open } : current), [setEditor, key]);
   const fresh = !pathOnly && isNewProject(choice);
   const openMenu = event => { event.preventDefault(); event.stopPropagation(); if (busy) return; controller.check(scope); setEditor({ key, open: true }); };
   const button = h(sdk.Button, { type: 'button', variant: 'ghost', className: `sf-project-choice${heading ? ' sf-project-heading' : pathOnly ? ' sf-project-folder' : ''}`, disabled: busy, 'aria-disabled': heading || undefined, 'aria-label': label, 'aria-description': fresh ? 'New project' : undefined, 'aria-pressed': heading ? undefined : selected, ...(heading ? null : sharedTip(choice.path)),
-    // Prevent the held trigger's normal toggle: left click selects; right click edits.
+    // Cancel the Radix trigger's default toggle so a left click selects the project instead of reopening its editor.
     onClick: event => { event.preventDefault(); if (!heading) onSelect(choice); }, onContextMenu: openMenu,
     onKeyDown: event => { if (event.key === 'ContextMenu' || event.shiftKey && event.key === 'F10') openMenu(event); } },
     !pathOnly ? h('span', { className: 'sf-project-icon', 'aria-hidden': true, style: { color: choice.color || undefined } }, projectMark(choice)) : null,
     h('span', { className: 'sf-project-details' }, !pathOnly ? h('span', { className: 'sf-project-name' }, choice.name) : null,
       fresh ? h('span', { className: 'sf-project-new', 'aria-hidden': true }, 'New') : null,
       !heading ? h('span', { className: 'sf-project-path' }, displayPath) : null));
-  // Declare ownership before Hermes's window-capture fallback intercepts the gesture: every choice keeps the public context-menu trigger, the held one also its popover trigger.
+  // Hermes's window-capture fallback yields only to a declared context-menu trigger, even when the editor has not mounted.
   const owned = trigger => h(sdk.ContextMenu, null, h(sdk.ContextMenuTrigger, { asChild: true }, trigger));
   if (!editor) return owned(button);
   return h(sdk.Popover, { open: editor.open, onOpenChange: setOpen },
@@ -3098,16 +2887,15 @@ const ProjectChoice = memo(function ProjectChoice({ owner: key, choice, selected
 });
 function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const presetTime = useSnoozeTime(ctx), workingDetails = useWorkingDetails(ctx), pinnedLines = usePinnedLines(ctx), showTokens = useShowTokens(ctx);
-  // No session counts as viewed while a plugin page is shown, so the previous chat neither stays highlighted nor gets its Done/Woke markers acknowledged.
+  // Desktop can retain a focused session ID beneath a plugin page; do not acknowledge markers for a covered chat.
   const focusedId = useValue(host.state.focusedStoredSessionId), activeOwner = useValue(host.state.focusedSessionOwner), shownPage = useShownPage(), activeId = shownPage ? null : focusedId;
-  // What the workspace showed before a plugin page covered it (a session, or the new-session draft when none), so re-clicking the page's footer button can bring it back. Switching between pages keeps the first value.
   const beforePage = useRef(null);
   if (!shownPage) beforePage.current = { id: focusedId, owner: activeOwner };
   const client = useQueryClient();
   const [query, setQuery] = useState(''), [project, setProject] = useState('*'), [filterOpen, setFilterOpen] = useState(false), [pickerOpen, setPickerOpen] = useState(false), [deleteTarget, setDeleteTarget] = useState(null);
   const [collapsed, setCollapsed] = useState(() => readFolds(ctx, scope)), [limit, setLimit] = useState(0), [archiveLimit, setArchiveLimit] = useState(0), [actionError, setActionError] = useState('');
   const [emptyDrafts, setEmptyDrafts] = useState(() => new Set()), [menu, setMenu] = useState(null);
-  // Mounted cards per key. A card moving to another shelf unmounts and mounts again in one commit, so its menu is dropped only if no copy holds it once that commit's effects have run.
+  // A shelf move remounts the card in the same commit, so defer menu cleanup until the replacement has had a chance to claim it.
   const menuHolders = useRef(new Map());
   const holdMenu = useCallback(key => {
     const holders = menuHolders.current;
@@ -3125,7 +2913,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   }), []);
   const preferenceKey = foldStorageKey(scope);
   useEffect(() => {
-    try { ctx.storage.set(preferenceKey, collapsed); } catch (_) { /* Folding still works when persistence is unavailable. */ }
+    try { ctx.storage.set(preferenceKey, collapsed); } catch (_) {  }
   }, [ctx, preferenceKey, collapsed]);
   const root = useRef(null), paneTips = useRef(null);
   const search = useRef(null), rowRefs = useRef(new Map()), navigators = useRef(new Map()), focused = useRef(null), latest = useRef(null), readMarkers = useRef(new Set()), markerNotice = useRef(null);
@@ -3133,54 +2921,45 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const mutation = useMutation({ mutationFn: async ({ id, payload }) => controller.mutate(scope, id, payload) });
   const opts = { refetchInterval: 5000, staleTime: 2000, retry: retrySuperseded, retryDelay: retrySupersededDelay };
   const sessions = useQuery({ ...opts, queryKey: [...key, 'sessions'], queryFn: () => controller.list(scope) });
-  // Observe picker data lazily so projects without loaded sessions retain their native filter name/icon.
+  // Subscribe to the picker cache without fetching it on sidebar mount; its native labels also cover projects with no loaded sessions.
   const projectCatalog = useQuery({ queryKey: [...key, 'projects'], queryFn: () => controller.projects(scope), enabled: false, retry: false });
   const runtime = useQuery({ ...opts, queryKey: [...key, 'runtime'], queryFn: () => controller.runtime(scope) });
   const metadata = useQuery({ ...opts, queryKey: [...key, 'metadata'], queryFn: () => controller.metadata(scope), enabled: !mutation.isPending });
   const expanded = useQuery({ ...opts, staleTime: Infinity, refetchInterval: false, queryKey: [...key, 'expanded'], enabled: limit > 0, queryFn: () => controller.expanded(scope, limit) });
   const archives = useQuery({ ...opts, queryKey: [...key, 'archives'], queryFn: () => controller.archives(scope, archiveLimit) });
-  // Cards animate in and out only once every feed has answered, so the first load and the first runtime/metadata pass
-  // (which moves cards between categories) render instantly.
+  // Wait for every initial feed before animating, or late runtime and metadata responses will animate artificial shelf moves.
   const loaded = [sessions, runtime, metadata, archives].every(query => query.data !== undefined || query.isError);
   const [settled, setSettled] = useState(false);
   const draftFocus = useRef(null);
-  // The last send from a focused composer, { key, at }: read by that card's metadata motion, so it renders no card.
   const lastSend = useRef(null);
-  // Its own root, so list refreshes never trigger a sync; the data is the drafts to show, without text. It starts once the lists have loaded,
-  // so the focused session's folder is known.
+  // Keep draft sync separate from list invalidation and wait for the initial feeds to resolve the focused session's folder.
   const drafts = useQuery({ queryKey: draftSyncKey(scope), queryFn: () => controller.syncDrafts(scope, () => draftFocus.current?.()), placeholderData: () => controller.localDrafts(scope),
     enabled: loaded, refetchInterval: DRAFT_SYNC_MS, staleTime: DRAFT_SYNC_MS, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false });
   useEffect(() => { if (loaded) setSettled(true); }, [loaded]);
   const previousLimits = useRef({ limit, archiveLimit });
   useEffect(() => {
-    // One aggregate per feed avoids retaining a separate overlapping prefix after every expansion. Only its requested page depth changes.
+    // Keep pagination depth out of the query keys to avoid caching overlapping history prefixes.
     if (limit > previousLimits.current.limit && previousLimits.current.limit > 0) void expanded.refetch();
     if (archiveLimit > previousLimits.current.archiveLimit) void archives.refetch();
     previousLimits.current = { limit, archiveLimit };
   }, [limit, archiveLimit, expanded.refetch, archives.refetch]);
-  // A failed poll keeps the last successful snapshot (Query retains data on error) instead of emptying the feed, which
-  // would drop Working/Snoozed/Archived placement into Ready until the next success. Notes still report the failure.
+  // TanStack Query retains snapshots after failed refetches; clearing them would move cards to the wrong shelves until recovery.
   const live = runtime.data?.sessions || EMPTY_ROWS;
-  // Last known subagent counts bridge runtimes whose count is momentarily unreadable; reset when the scope changes.
   const subagentMemory = useRef({ scope: null, counts: new Map() }), scopeId = JSON.stringify(key);
   const liveCounts = useMemo(() => rememberSubagents(live, subagentMemory.current, scopeId), [live, scopeId]);
   const rich = sessions.data?.sessions || EMPTY_ROWS, extra = sessions.data?.capped ? EMPTY_ROWS : expanded.data?.sessions || EMPTY_ROWS;
   const archivedRows = archives.data?.sessions || EMPTY_ROWS;
   const serverDrafts = drafts.data || EMPTY_ROWS;
-  // Draft-view changes (every focused composer check) reuse the merged history; only its own inputs merge it again.
-  // A runtime poll overlays the stored merge, which only history, older pages and archives rebuild.
   const stored = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
   const merged = useMemo(() => overlayLive(stored, live), [stored, live]);
   const rows = useMemo(() => withDraftRows(merged, serverDrafts), [merged, serverDrafts]);
   const draftIds = useMemo(() => new Set(serverDrafts.map(draft => draft.session_id)), [serverDrafts]);
   const runtimeKnown = !!runtime.data, runtimeStale = runtimeKnown && runtime.isError;
-  // Successful polls still advance ages and due snoozes when Query structural
-  // sharing keeps data references unchanged. Use existing polls, no extra timer.
+  // A successful poll must advance ages and snooze deadlines even when structural sharing preserves the data reference.
   const now = useMemo(() => Date.now() / 1000, [sessions.dataUpdatedAt, runtime.dataUpdatedAt, metadata.dataUpdatedAt, archives.dataUpdatedAt]);
   const snoozeDeadlines = useMemo(() => Object.values(metadata.data?.sessions || EMPTY_STATE.sessions)
     .filter(meta => meta.state === 'snoozed').map(meta => meta.wake_at).sort((a, b) => a - b), [metadata.data]);
-  // Only crossing a deadline changes classification. Keep ages/countdowns on the live poll clock,
-  // while a binary search also handles clock reversals and jumps across multiple deadlines.
+  // Search by the current time, not by advancing a cursor, so clock reversals and jumps still reclassify only at deadline crossings.
   const classificationNow = useMemo(() => {
     let low = 0, high = snoozeDeadlines.length;
     while (low < high) {
@@ -3190,14 +2969,12 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
     return low ? snoozeDeadlines[low - 1] : 0;
   }, [snoozeDeadlines, now]);
   const classified = useMemo(() => buildSections(rows, metadata.data || EMPTY_STATE, liveCounts, { runtimeKnown, runtimeStale, now: classificationNow, draftIds }), [rows, metadata.data, liveCounts, runtimeKnown, runtimeStale, classificationNow, draftIds]);
-  // Badges are only read once both feeds answered, and not from a failed poll's leftover snapshot, whose statuses are unknown.
   const attention = useRef({ seen: null, input: null, keys: null }), attentionReady = !!metadata.data && runtimeKnown && !runtimeStale;
   useEffect(() => { if (!attentionReady) return; const cues = attentionCue(attention.current, classified, metadata.data.completions); if (cues) onAttention?.(cues); }, [classified, attentionReady]);
   const emptyCandidates = useMemo(() => SECTIONS.flatMap(section => classified[section]).filter(row => row.newSession && !row._draftOnly), [classified]);
-  // Search keystrokes and toolbar state do not touch these observers, which cover hidden empty sessions too.
   const draftObservers = useMemo(() => emptyCandidates.map(row => h(EmptySessionDraft, { key: draftIdentity(row), row, scope, controller, onPresence: onDraftPresence, refreshAt: runtime.dataUpdatedAt,
     active: ownsScope(activeOwner, scope) && hasAlias(row, activeId) })), [emptyCandidates, scope, controller, onDraftPresence, runtime.dataUpdatedAt, activeOwner, activeId]);
-  // An observer only reports while mounted: forget the presence of a session that gained history, left the list or changed identity.
+  // Unmounted draft observers do not report absence, so discard their cached presence here.
   useEffect(() => setEmptyDrafts(previous => {
     if (!previous.size) return previous;
     const ids = new Set(emptyCandidates.map(draftIdentity));
@@ -3206,7 +2983,6 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const ownsActive = ownsScope(activeOwner, scope);
   useDraftFocus({ controller, scope, rows, focusedId: ownsActive ? activeId : null, focus: draftFocus, lastSend });
   const tokens = useMemo(() => searchTokens(query), [query]);
-  // Populate text only for rows actually searched; replacing the classified snapshot also replaces its search index.
   const searchIndex = useMemo(() => new WeakMap(), [classified]);
   const sections = useMemo(() => Object.fromEntries(SECTIONS.map(section => [section,
     classified[section].filter(row => (!row.newSession || row.drafted || emptyDrafts.has(draftIdentity(row)) || ['waiting', 'working'].includes(row.status)) && matchesFilters(row, tokens, project, searchIndex))])), [classified, emptyDrafts, tokens, project, searchIndex]);
@@ -3216,12 +2992,9 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const hasMatches = SECTIONS.some(section => sections[section].length > 0);
   const visible = useMemo(() => SECTIONS.flatMap(section => !!collapsed[section] && !(searching && section === 'working')
     && !(section === 'active' && sections.active.some(row => row.status === 'waiting' || row.status === 'unknown')) ? [] : sections[section]), [sections, collapsed, searching]);
-  // Only a filtered toolbar names its project; a card with the native project name is preferred over a bare folder.
   const selectedProject = project === '*' ? null : projectCatalog.data?.projects.find(choice => choice.path === project) || projectFromRows(rows, project);
-  // Pickers close themselves after a choice; a project menu filtering the list stays open to show its Clear filter.
   const selectProject = useCallback(cwd => { controller.check(scope); setProject(cwd); }, [controller, scope]);
   latest.current = { rows, sections, visible, metadata: metadata.data, disabled: !metadata.data || metadata.isError || sessions.data?.capped || !archives.data || archives.isError || mutation.isPending };
-  // A background acknowledgment notice describes one thread's marker; it is stale once a later acknowledgment succeeds or another thread is shown, and must not hide an unrelated action error.
   const shownThread = useRef(activeId);
   shownThread.current = activeId;
   const clearMarkerNotice = useCallback(() => {
@@ -3231,7 +3004,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   }, []);
   useEffect(clearMarkerNotice, [activeId, clearMarkerNotice]);
   useEffect(() => {
-    // Remember an acknowledged marker only while the metadata still carries it: an in-flight one is still there, and one that returns is acknowledged again.
+    // An in-flight ack still has a visible token in the cache; deduplicate it until the token disappears so a later recurrence can be acknowledged.
     if (metadata.data) for (const key of readMarkers.current) {
       const [id, label, token] = JSON.parse(key);
       if ((label === 'Woke' ? metadata.data.sessions[id]?.woke_at : metadata.data.completions?.[id]?.done_token) !== token) readMarkers.current.delete(key);
@@ -3245,7 +3018,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
       meta?.woke_at > 0 && { label: 'Woke', token: meta.woke_at, ack: () => controller.ackWake(scope, { ...row, meta }) },
       completion?.done_token && { label: 'Done', token: completion.done_token, ack: () => controller.ackDone(scope, { ...row, completion }) }
     ].filter(Boolean);
-    // Both acknowledgments use the same writer; serialize them and retry failures on the next poll.
+    // The metadata writer rejects overlapping acknowledgments; retry a skipped one on metadata refresh.
     void (async () => {
       for (const marker of markers) {
         const key = JSON.stringify([durableId(row), marker.label, marker.token]);
@@ -3254,10 +3027,9 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
         try { await marker.ack(); clearMarkerNotice(); }
         catch (error) {
           readMarkers.current.delete(key);
-          // Another write finishing republishes metadata, which reruns this effect and retries silently.
           if (error instanceof WriterBusy) return;
           if (!sameScope(scope, captureScope())) return;
-          // By now another thread may be shown, or a foreground action error queued or shown: neither is replaced by this background notice.
+          // A late background failure must not overwrite an unrelated foreground error or show up on a different thread.
           if (shownThread.current !== activeId) return;
           const message = `Thread opened, but its ${marker.label} marker could not be acknowledged: ${error.message}`;
           const previous = markerNotice.current;
@@ -3267,13 +3039,12 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
       }
     })();
   }, [activeId, activeOwner, metadata.data, metadata.dataUpdatedAt, metadata.isError, mutation.isPending, rows, controller, scope]);
-  const refresh = () => { try { controller.check(scope); void client.invalidateQueries({ queryKey: key }); } catch (_) { /* old pane */ } };
-  // Re-clicking the shown page's footer button closes it: the session it covered reopens through the public SDK, or the new-session draft returns when that is what was shown. A session that no longer lists (deleted, another source or profile) or fails to open falls back to a new chat; hosts without these doors keep the page.
+  const refresh = () => { try { controller.check(scope); void client.invalidateQueries({ queryKey: key }); } catch (_) {  } };
   const closePage = useCallback(() => {
     const previous = beforePage.current, owner = previous?.owner;
     const owned = ownsScope(owner, scope);
     const row = previous?.id && owned ? latest.current.rows.find(item => hasAlias(item, previous.id)) : null;
-    const fallback = () => Promise.resolve().then(() => controller.newChat(scope)).catch(() => { /* The page stays open; nothing else to undo. */ });
+    const fallback = () => Promise.resolve().then(() => controller.newChat(scope)).catch(() => {  });
     if (row) void Promise.resolve().then(() => controller.open(scope, row)).catch(fallback);
     else if (!previous?.id) openRoute('/');
     else void fallback();
@@ -3302,7 +3073,6 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
     if (target) { event.preventDefault(); navigators.current.get(target.section)?.(target.key); }
   }, []);
   useEffect(() => {
-    // Only recover a card's own focus; blur relinquishes ownership to search, menus or the composer.
     if (focused.current && !visible.some(row => row.key === focused.current)) {
       const target = visible[0]; focused.current = target?.key;
       if (target) navigators.current.get(target.section)?.(target.key);
@@ -3314,7 +3084,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const renderRow = row => {
     const active = ownsScope(activeOwner, scope) && hasAlias(row, activeId);
     const owned = menu?.key === row.key ? menu : null;
-    // Clock-driven props reach only the cards that show them, so a poll that merely moves the clock re-renders no other card. The age is shown where no status badge takes its place (a Snoozed card always shows its countdown); the precise countdown only in the Snooze menu its card holds, open or fading out. Both are computed from the current poll when the badge leaves or the menu opens.
+    // Pass formatted ages instead of the poll clock so unchanged cards can skip renders.
     const age = row.section === 'snoozed' ? snoozeRemaining(row.meta.wake_at, now) : cardStatus(row, active) ? null : relative(row.activity, now);
     const snoozeDetail = owned?.kind === 'snooze' && row.meta.state === 'snoozed' ? snoozePreciseRemaining(row.meta.wake_at, now) : null;
     return h(MemoSessionRow, { key: row.key, row, menu: owned, setMenu, holdMenu, scope, controller, mutate, hidden: isClosed(row.section), filterProject: selectProject, deleteSession: setDeleteTarget, disabled: disabled || row._liveOnly,
@@ -3325,7 +3095,6 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
     const entries = sections[section], closed = isClosed(section);
     const items = h(SessionWindow, { entries, section, renderRow, navigators, rowRefs, animate: settled, menuKey: menu?.open ? menu.key : null, strideKey: section === 'pinned' ? pinnedLines : null });
     const headerless = section === 'active' || section === 'pinned';
-    // Ready yields its 40% to the other shelves' one-card floors: one per open shelf holding a card (a non-inherited property, so no card restyles).
     const floors = section === 'active' ? { '--sf-floor-cards': ['working', 'snoozed', 'archived'].filter(other => !isClosed(other) && sections[other].length > 0).length } : null;
     return h('section', { key: section, className: 'sf-section', 'aria-label': LABELS[section], 'data-section': section, 'data-populated': entries.length > 0, 'data-closed': closed, style: { '--sf-count': entries.length, ...floors } },
       !headerless ? h('button', { type: 'button', className: 'sf-section-toggle', 'aria-expanded': !closed, 'aria-label': `${LABELS[section]} (${entries.length})`,
@@ -3341,21 +3110,15 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
         section === 'archived' && !archives.isError && archives.data?.has_more ? h(sdk.Button, { variant: 'ghost', size: 'xs', disabled: archives.isFetching, onClick: () => setArchiveLimit(previous => previous + 1) }, 'Browse older archives') : null));
 
   };
-  // Toolbar/popover/error state is not a list input: retain its element tree,
-  // not only the cards, so these interactions never walk thousands of rows.
+  // Memoizing the section tree, not just its cards, avoids traversing large lists on unrelated toolbar changes.
   const renderedSections = useMemo(() => SECTIONS.map(renderSection), [sections, collapsed, searching, filtering, settled, activeId, activeOwner,
     scope, controller, mutate, selectProject, disabled, focusRow, navigate, rowRef, now, presetTime, workingDetails, pinnedLines, showTokens, emptyDrafts, menu,
     archives.isError, archives.error, !archives.data, archives.isLoading, archives.isFetching, archives.data?.has_more]);
-  // CSS flex owns every shelf height (see the stylesheet). A pure JavaScript allocator was also built and profiled: pixel heights
-  // computed from card counts, exact Ready-first priority even in short panes, and Working/Snoozed capped at 40%. Once fold
-  // pinning stopped restyling every card, both cost about the same per frame; flex is far less code and follows real content,
-  // so it ships first and the allocator stays the fallback if flex's approximations (short panes) prove insufficient.
-  // Only folds pin the scrolling bodies: card enter/exit motion may resize them.
+  // With body pinning in place, profiling found no frame-time gain from a pixel allocator; flex is simpler but less precise in short panes.
   const shelvesRef = useRef(null), motionRun = useRef(0), foldKey = useRef(null), folds = SECTIONS.map(isClosed).join();
   useLayoutEffect(() => {
     const previous = foldKey.current; foldKey.current = folds;
     const shelves = shelvesRef.current;
-    // Initial layout is not a fold; old clients without Web Animations keep plain resizing.
     if (previous === null || previous === folds || typeof shelves?.getAnimations !== 'function') return;
     const run = ++motionRun.current;
     pinShelfBodies(shelves, run, () => motionRun.current);
@@ -3365,10 +3128,8 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const knownTotal = typeof total === 'number' && Number.isFinite(total) && total >= 0;
   const fallbackCount = knownTotal && total > 500 ? ` is capped at 500 of ${total}`
     : `: ${sessions.data?.sessions.length || 0} loaded${knownTotal ? ` of ${total} available` : ''}`;
-  // Until the expansion has answered (a failed first request included), the first page's has_more keeps the button, which is then the retry.
   const canExpand = !sessions.data?.capped && (limit === 0 || !expanded.data ? sessions.data?.has_more : expanded.data.has_more);
   const browseOlder = () => setLimit(previous => previous + 1);
-  // Problems share one status strip, most important first: what the user just did, then the feeds the list depends on, then neutral states. Each keeps its complete message for the details.
   const runtimeUnknown = !runtimeKnown || runtimeStale;
   const problems = [
     actionError && { key: 'action', error: true, summary: actionError, detail: actionError },
@@ -3383,7 +3144,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   ].filter(Boolean).sort((a, b) => !!b.error - !!a.error);
   const noMatch = !hasMatches && filtering && !sessions.isLoading;
   const clearSearch = () => { setQuery(''); search.current?.focus(); };
-  // React events also bubble here from the sidebar's popovers (card menus, project pickers), so their shared tips follow the same layer.
+  // React events from popover portals reach this ancestor; native DOM delegation would miss their tooltip triggers.
   return h(ProjectFilter.Provider, { value: project }, h('aside', { ref: root, className: 'sf', 'aria-label': 'hermes-t3sidebar', onKeyDown: event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); search.current?.focus(); }
     if (event.key === 'Escape' && event.target === search.current) { setQuery(''); search.current?.blur(); }
@@ -3395,21 +3156,18 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
       h(sdk.Popover, { open: filterOpen, onOpenChange: setFilterOpen },
         h(sdk.PopoverTrigger, { asChild: true }, h(IconButton, { label: 'Filter sessions', name: 'ListFilter', glyph: '≡', 'data-filtered': project !== '*', tipSide: 'bottom', title: project === '*' ? 'Filter sessions' : `Filter sessions: ${selectedProject.name}` },
           project !== '*' ? h('span', { className: 'sf-project-icon', 'aria-hidden': true, style: { color: selectedProject.color || undefined } }, projectMark(selectedProject)) : null)),
-        // Radix mounts popover content only while open or fading out, so the pickers keep their content during the fade.
+        // Let Radix own the picker lifetime so exit animations retain their content.
         h(sdk.PopoverContent, { align: 'end', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': 'Session filters' }, h(ProjectPicker, { mode: 'filter', selected: project, controller, scope, filterProject: selectProject, close: () => setFilterOpen(false) }))),
 
       h(sdk.Popover, { open: pickerOpen, onOpenChange: setPickerOpen },
         h(sdk.PopoverTrigger, { asChild: true }, h(IconButton, { label: 'New session', name: 'SquarePen', glyph: '+', tipSide: 'bottom' })),
         h(sdk.PopoverContent, { align: 'end', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': 'New session project' }, h(ProjectPicker, { controller, scope, filterProject: selectProject, close: () => setPickerOpen(false) })))),
     problems.length ? h(StatusStrip, { problems, onRetry: refresh }) : null,
-    // While the whole list's runtime status is unknown, the strip says so once and the cards drop their visible "?" (their labels still say it).
     h('div', { className: 'sf-scroll', 'data-pinned-lines': pinnedLines, 'data-runtime-unknown': runtimeUnknown },
       sessions.isLoading ? h(SkeletonCards) : null,
-      // Directly under the search field rather than under the empty shelves; it waits for leaving cards to collapse like other empty states.
       noMatch ? h('div', { className: 'sf-empty sf-no-match' },
         h('div', null, 'No matching sessions'),
         canExpand ? h('div', { className: 'sf-no-match-hint' }, 'Search covers loaded sessions only.') : null,
-        // The search field's own clear cross already clears the query, so the only action here loads more history to search.
         canExpand ? h('div', { className: 'sf-no-match-actions' }, h(sdk.Button, { variant: 'ghost', size: 'xs', disabled: expanded.isFetching, onClick: browseOlder }, 'Browse older sessions')) : null) : null,
       renderedSections[0],
       h('div', { ref: shelvesRef, className: 'sf-shelves' }, ...renderedSections.slice(1))),
@@ -3421,19 +3179,15 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
       confirmLabel: 'Delete', busyLabel: 'Deleting…', doneLabel: 'Session deleted', destructive: true,
       onConfirm: async () => { controller.check(scope); await controller.delete(scope, deleteTarget); controller.check(scope); } }) : null));
 }
-// ───────────────────────────── Usage page ───────────────────────────── Everything from here to the default export belongs to the /t3sidebar-usage and /t3sidebar-limits pages and the sidebar footer buttons that open them. The backend contract (GET /usage/history and /usage/limits) is frozen in the plugin's usage design notes.
 export const USAGE_ROUTE = '/t3sidebar-usage';
 export const LIMITS_ROUTE = '/t3sidebar-limits';
 const USAGE_ROOT = 'hermes-t3sidebar-usage';
 const USAGE_PREFERENCES_KEY = 'usage-preferences';
 const HOUR_S = 3600, DAY_S = 86400;
-// Lookback stops (hours) for the projection's drain average; the slider moves between these discrete stops.
 export const LOOKBACK_STOPS = Object.freeze([1, 2, 5, 12, 24, 48, 72, 168, 360, 720]);
 export const lookbackLabel = hours => hours % 24 === 0 ? `${hours / 24}d` : `${hours}h`;
-// How far the Limits chart reaches before Now (past) and after it (future), in hours, chosen per window group from these stops: the session (five-hour) window resets several times a day, so its stops are shorter than the weekly ones.
 export const LIMITS_RANGE_STOPS = Object.freeze({ weekly: Object.freeze([24, 168, 720]), session: Object.freeze([5, 24, 168]) });
 const LIMITS_RANGE_DEFAULTS = Object.freeze({ weekly: Object.freeze({ past: 168, future: 168 }), session: Object.freeze({ past: 5, future: 24 }) });
-// Five-hour windows (model-scoped ones included) use the session ranges; every other window is at least a week long and uses the weekly ones.
 export const rangeGroup = windowKey => String(windowKey ?? '').split(':')[0] === 'five_hour' ? 'session' : 'weekly';
 export function validLimitsRange(value) {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -3444,23 +3198,21 @@ export function validLimitsRange(value) {
   }
   return result;
 }
-// The Limits history must cover the longest past either window group shows (at least a week) and the drain lookback, within the backend's 840-hour cap. Both groups count so switching the window never waits for a refetch.
+// Fetch enough history for both window groups so switching groups needs no refetch; the backend caps the request at 840 hours.
 export function limitsHistoryHours(lookback, range = LIMITS_RANGE_DEFAULTS) {
   const valid = validLimitsRange(range), past = Math.max(...Object.values(valid).map(item => item.past));
   return Math.min(840, Math.max(168, past, Number.isFinite(lookback) ? lookback : 0));
 }
 export const USAGE_DEFAULTS = Object.freeze({ days: 7, split: 'provider', mode: 'stacked', lookback: 12, window: 'weekly', range: LIMITS_RANGE_DEFAULTS, accounts: Object.freeze({}) });
-// Unknown keys (the former Usage|Limits `tab`, the provider picked by the retired Limits tabs, the retired 7d | 30d `horizon`) are dropped.
 const USAGE_CHOICES = { days: [1, 7, 30, 90], split: ['provider', 'model'], mode: ['stacked', 'independent'], lookback: LOOKBACK_STOPS };
 export function validUsagePreferences(value) {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   const result = { ...USAGE_DEFAULTS };
   for (const [key, choices] of Object.entries(USAGE_CHOICES)) if (choices.includes(source[key])) result[key] = source[key];
   result.range = validLimitsRange(source.range);
-  // Window keys come from the backend, so only their shape is checked; the page falls back when one disappears.
+  // Window keys are backend-defined; a frontend allowlist would reject new or model-scoped windows.
   const chosen = source.window;
   if (typeof chosen === 'string' && chosen.length > 0 && chosen.length <= 200) result.window = chosen;
-  // Whether each provider's account list is unfolded on the Limits page: only booleans under provider-shaped keys survive, so anything else reads as folded.
   const accounts = {};
   if (source.accounts && typeof source.accounts === 'object' && !Array.isArray(source.accounts)) {
     for (const [key, open] of Object.entries(source.accounts).slice(0, 100)) if (key.length > 0 && key.length <= 200 && typeof open === 'boolean') accounts[key] = open;
@@ -3474,10 +3226,8 @@ export function readUsagePreferences(storage) {
 export function writeUsagePreferences(storage, value) {
   try { storage.set(USAGE_PREFERENCES_KEY, validUsagePreferences(value)); return true; } catch (_) { return false; }
 }
-// T3 Code's SidebarUtilityItem: icon-only ghost buttons with a tooltip, in one fixed-height footer row below the shelves, so the flex shelf allocation only sees a shorter list.
 const USAGE_LINK = { route: USAGE_ROUTE, label: 'Usage', tip: 'Token usage', icon: 'ChartNoAxesColumn', glyph: '▥' };
-const openRoute = route => { try { host.navigate(route); } catch (_) { /* Older hosts without navigation keep the sidebar usable. */ } };
-// A footer page button toggles its page: shown, it closes the page (the sidebar brings back what the page covered); otherwise it opens it, also switching from the other page. Without a sidebar to restore the workspace, closing returns to the chat route.
+const openRoute = route => { try { host.navigate(route); } catch (_) {  } };
 const leavePage = () => openRoute('/');
 const togglePage = (route, current, onClose = leavePage) => current ? onClose() : openRoute(route);
 function UtilityLink({ link, onClose }) {
@@ -3485,29 +3235,23 @@ function UtilityLink({ link, onClose }) {
   const button = h(sdk.Button, { type: 'button', variant: 'ghost', size: 'icon-sm', className: 'sf-utility', 'aria-label': current ? `Close ${link.label}` : link.label, 'data-route': link.route, 'aria-current': current ? 'page' : undefined, onClick: () => togglePage(link.route, current, onClose) }, icon(link.icon, link.glyph));
   return tipped(current ? `Close ${link.label}` : link.tip, button, { side: 'top' });
 }
-// Memoized: toolbar, search and fold changes re-render the sidebar, and the footer's limits verdict would otherwise be re-formatted with each one.
 const UsageFooter = memo(function UsageFooter({ ctx, scope, companion = false, onClosePage }) {
-  // Providers sit on the left and the Usage stats button on the right; DOM order matches so keyboard focus follows the visual order.
   return h('footer', { className: 'sf-footer' },
     ctx && scope ? h(LimitsFooterStatus, { ctx, scope, enabled: companion, onClose: onClosePage }) : h(LimitsFooterButton, { items: [], now: 0, onClose: onClosePage }),
     h('span', { className: 'sf-footer-end' }, h(UtilityLink, { link: USAGE_LINK, onClose: onClosePage })));
 });
-// The Limits entry point is one button whatever the data: every provider's mark, pooled units and a verdict glyph (when the week runs short or wastes quota, coloured by severity, or a muted warning when the verdict cannot be computed), or the gauge alone while there is nothing to show (loading, failure, no companion, no provider with limits), so the page stays reachable and no placeholder or error ever appears in the row.
 function LimitsFooterStatus({ ctx, scope, enabled, onClose }) {
   const prefs = useUsagePreferences(ctx);
-  // Same key as the Limits page with the same preferences, so both read one cache entry.
   const limits = useQuery({ ...limitsQueryOptions(ctx, scope, limitsHistoryHours(prefs.lookback, prefs.range)), enabled });
   const now = useMemo(() => Date.now() / 1000, [limits.dataUpdatedAt]);
   const items = useMemo(() => limitsProviderOrder(limits.data?.providers || []).filter(item => item.auth !== 'logged_out')
     .map(item => ({ provider: item, verdict: limitsVerdict(item, prefs, now) })).filter(item => item.verdict.capacity > 0), [limits.data, prefs.lookback, prefs.window, now]);
   return h(LimitsFooterButton, { items, now, onClose });
 }
-// One tooltip line per provider, also used (joined) as the button's accessible name: facts only, no advice.
 export const limitsFooterLine = (provider, verdict, now) => `${provider.label || provider.provider}: ${unitsText(verdict.remaining)} / ${unitsText(verdict.capacity)} units · ${verdictText(verdict, now)}`;
 function LimitsFooterButton({ items, now, onClose }) {
   const current = useShownPage() === LIMITS_ROUTE;
   const lines = items.map(({ provider, verdict }) => limitsFooterLine(provider, verdict, now));
-  // One provider per tooltip line; on the shown page the tooltip and name also say that the button closes it.
   const tipLines = lines.length ? [...lines, ...(current ? ['Close Limits'] : [])] : [current ? 'Close Limits' : 'Subscription limits'];
   const name = current ? 'Close Limits' : 'Limits';
   const button = h(sdk.Button, { type: 'button', variant: 'ghost', size: 'sm', className: 'sf-limits', 'data-route': LIMITS_ROUTE, 'data-empty': !lines.length, 'aria-current': current ? 'page' : undefined,
@@ -3524,9 +3268,8 @@ const finiteOrNull = value => Number.isFinite(value) ? value : null;
 const compactNumber = Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
 const integerNumber = Intl.NumberFormat('en', { maximumFractionDigits: 0 });
 const usdNumber = Intl.NumberFormat('en', { style: 'currency', currency: 'USD', minimumFractionDigits: 2, maximumFractionDigits: 2 });
-// Significant rather than fraction digits: a period mean of a few short turns is a small fraction that two decimals would round to 0.
+// Use significant digits so small nonzero concurrency averages do not round to zero.
 const agentNumber = Intl.NumberFormat('en', { maximumSignificantDigits: 2 });
-// A mean metric plots each bucket's average rather than its amount, so its headline and legend give the mean over the period instead of a sum.
 export const USAGE_METRICS = [
   { key: 'tokens', title: 'Tokens', unit: 'tokens', format: value => compactNumber.format(value), integer: true },
   { key: 'cost_usd', title: 'Cost', subtitle: 'API-equivalent', unit: '$', format: value => usdNumber.format(value), integer: false },
@@ -3538,7 +3281,7 @@ export function validUsageHistory(value) {
   for (const field of ['by_provider', 'by_model']) if (value[field] != null && !Array.isArray(value[field])) throw new Error('Unsupported usage history response.');
   return { ...value, by_provider: value.by_provider || [], by_model: value.by_model || [], pricing_missing: Array.isArray(value.pricing_missing) ? value.pricing_missing.filter(item => typeof item === 'string') : [] };
 }
-// The backend sends each account window's history as parallel arrays ({ account, window, t, remaining_percent, resets_at }) holding only the samples where the value or reset changes, the one just before each change and both ends. The charts read them as per-sample rows in time order.
+// Omitted history samples are unchanged readings, not gaps; the backend retains both ends and the samples on either side of each change.
 export function limitHistoryRows(history) {
   const rows = [];
   for (const item of Array.isArray(history) ? history : []) {
@@ -3551,13 +3294,12 @@ export function limitHistoryRows(history) {
 export function validUsageLimits(value) {
   if (!value || typeof value !== 'object' || !Array.isArray(value.providers)) throw new Error('Unsupported usage limits response.');
   const providers = value.providers.filter(item => item && typeof item.provider === 'string').map(item => ({
-    // Only an explicit logged_out marks a provider without a usable credential; anything else keeps the normal view.
     ...item, auth: item.auth === 'logged_out' ? 'logged_out' : 'ok', auth_reason: typeof item.auth_reason === 'string' && item.auth_reason ? item.auth_reason : null, accounts: Array.isArray(item.accounts) ? item.accounts.filter(account => account && typeof account.id === 'string').map(account => ({ ...account, windows: Array.isArray(account.windows) ? account.windows.filter(win => win && typeof win.key === 'string') : [], banked_credits: validBankedCredits(account.banked_credits), reset_grants: validResetGrants(account.reset_grants) })) : [],
     history: limitHistoryRows(item.history)
   }));
   return { ...value, providers, sampler: value.sampler && typeof value.sampler === 'object' ? value.sampler : null };
 }
-// Anthropic limit resets: null when never read (or the reading went stale), else the well-formed ones by expiry. A kind outside Claude Code's four is dropped rather than shown under a guessed name.
+// The backend uses null for missing or stale grant data, not for a fresh empty list.
 export const RESET_KIND_LABELS = { session: '5-hour reset', weekly: 'Weekly reset', fable: 'Fable reset', full: 'Full reset' };
 export function validResetGrants(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -3571,7 +3313,7 @@ export function validResetGrants(value) {
   const share = finiteOrNull(value.weekly_share_used);
   return { fetched_at: finiteOrNull(value.fetched_at), weekly_share_used: share === null ? null : clamp(share, 0, 100), grants };
 }
-// Banked reset credits: null when never read, else the well-formed available credits by expiry (no expiry last). Malformed entries are dropped rather than shown, and an applicable count that is not a whole number reads as unknown.
+// An unavailable credit list is null; a known empty list has an empty credits array.
 const optionalTime = value => value == null ? null : Number.isFinite(value) ? value : undefined;
 export function validBankedCredits(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -3582,7 +3324,7 @@ export function validBankedCredits(value) {
   }).sort((a, b) => (a.expires_at === null) - (b.expires_at === null) || (a.expires_at ?? 0) - (b.expires_at ?? 0));
   return { fetched_at: finiteOrNull(value.fetched_at), applicable_count: Number.isInteger(value.applicable_count) && value.applicable_count >= 0 ? value.applicable_count : null, credits };
 }
-// One series per backend entry for the chosen split (the model split is by model alone, whichever providers served it); series with nothing to draw for this metric are left out of its chart and legend.
+// The backend's model split combines the same model across providers.
 export function usageSeries(history, split, metric) {
   const count = history?.buckets?.length || 0;
   const list = history?.[split === 'model' ? 'by_model' : 'by_provider'];
@@ -3591,7 +3333,7 @@ export function usageSeries(history, split, metric) {
     return { key: String(item?.key ?? ''), label: String(item?.label || item?.key || 'Unknown'), provider: item?.provider ?? null, model: item?.model ?? null, values, total: values.reduce((sum, value) => sum + value, 0) };
   }).filter(series => series.key && series.total > 0);
 }
-// Slopes (value per bucket) of a smooth curve through every value: a cubic Hermite curve whose slope at a point is Catmull-Rom's (the slope between its two neighbours), limited so no segment rises above or dips below its two end points. A peak, a trough, the edge of a flat run and both ends get slope 0, and no slope exceeds three times either adjacent segment's (Fritsch–Carlson's monotone bound), so a curve of non-negative values never dips below zero.
+// Limit the centered slopes with the Fritsch–Carlson bound to prevent overshoot between samples.
 export function curveSlopes(values) {
   const count = values.length;
   return values.map((value, index) => {
@@ -3602,7 +3344,7 @@ export function curveSlopes(values) {
     return Math.sign(centred) * Math.min(Math.abs(centred), 3 * Math.abs(before), 3 * Math.abs(after));
   });
 }
-// Stacked: each band sits on the running total of the bands before it. Independent: every series starts from zero. Each boundary carries its curve slopes: a stacked boundary is the sum of the curves below it (Hermite curves on shared points add up slope by slope), so every band is exactly its own series' curve and never crosses the one below.
+// Sum the Hermite slopes as well as the values so the thickness of a stacked band preserves the unstacked curve.
 export function chartLayers(series, mode) {
   const count = series[0]?.values.length || 0, running = new Array(count).fill(0), runningSlope = new Array(count).fill(0);
   let max = 0;
@@ -3624,14 +3366,14 @@ export function niceScale(peak, count = 4, integer = false) {
   const steps = Math.max(1, Math.ceil(peak / step - 1e-9));
   return { max: steps * step, ticks: Array.from({ length: steps + 1 }, (_, index) => index * step) };
 }
-// Stable hues per series key. Known providers keep a recognizable hue: model creators take the OKLCH hue of their colour on Artificial Analysis (artificialanalysis.ai creator pages, e.g. xAI #736cd3 -> 284), whatever hues end up close; hosts and routers it does not colour (Copilot, OpenRouter, Nous) keep their own; other keys hash into the palette, probing past hues close to ones already taken. Mixing with the theme's primary text darkens the swatch in light themes and lightens it in dark ones.
+// Use Artificial Analysis creator colors even when hues cluster; hosts and routers without a creator color use their own branding.
 const PROVIDER_HUES = { anthropic: 39, 'claude-subscription-directsdk-experimental': 39, gemini: 148, google: 148, vertex: 148, deepseek: 266, alibaba: 45, 'alibaba-cloud-cn': 45, 'alibaba-cn': 45, 'alibaba-coding-cn': 45, 'alibaba-coding-plan': 45, 'alibaba-coding-plan-cn': 45, 'alibaba-token-plan': 45, 'alibaba-token-plan-cn': 45, 'dashscope-cn': 45, 'dashscope-coding-cn': 45, 'dashscope-token-plan': 45, 'dashscope-token-plan-cn': 45, 'qwen-oauth': 45, minimax: 10, 'minimax-cn': 10, 'minimax-oauth': 10, nvidia: 131, meta: 252, 'meta-ai': 252, msl: 252, muse: 252, 'muse-spark': 252, kimi: 257, 'kimi-coding': 257, 'kimi-coding-cn': 257, zai: 257, xiaomi: 44, stepfun: 187, upstage: 288, solar: 288, 'tencent-tokenhub': 244, 'tencent-tokenplan': 244, xai: 284, 'xai-oauth': 284, copilot: 285, 'copilot-acp': 285, openrouter: 330, nous: 200 };
 const SERIES_HUES = [255, 45, 160, 330, 95, 200, 290, 15, 130, 230, 65, 350];
-// OpenAI's own brand is black and white, so its providers draw in a light grey rather than a hue; it takes no hue from the palette.
+// OpenAI’s monochrome branding calls for gray, not a palette slot.
 const NEUTRAL_PROVIDERS = new Set(['openai-codex', 'openai', 'openai-api']);
 const NEUTRAL_COLOR = 'color-mix(in oklab, oklch(0.8 0 0) 85%, var(--ui-text-primary))';
 const providerHueColor = key => NEUTRAL_PROVIDERS.has(key) ? NEUTRAL_COLOR : usageHueColor(Object.hasOwn(PROVIDER_HUES, key) ? PROVIDER_HUES[key] : SERIES_HUES[hashKey(key) % SERIES_HUES.length]);
-// Yellows and greens need more lightness than blues and purples to read as distinct hues rather than olive at equal chroma.
+// At equal chroma, yellows and greens need more lightness to avoid looking olive.
 const hueLightness = hue => hue >= 70 && hue <= 135 ? 0.8 : hue >= 220 && hue <= 300 ? 0.67 : 0.72;
 export const usageHueColor = hue => `color-mix(in oklab, oklch(${hueLightness(hue)} 0.15 ${hue}) 85%, var(--ui-text-primary))`;
 function hashKey(key) { let value = 2166136261; for (const char of key) { value ^= char.codePointAt(0); value = Math.imul(value, 16777619) >>> 0; } return value; }
@@ -3645,7 +3387,6 @@ export function seriesColors(series, split) {
     if (neutral(key)) { colors.set(key, NEUTRAL_COLOR); continue; }
     let hue = providerHue(key);
     if (hue === null) {
-      // Start at the key's hashed hue and take the first one well away from every hue in use, relaxing the gap only when the palette runs out.
       const start = hashKey(key) % SERIES_HUES.length, gap = candidate => Math.min(360, ...[...used].map(other => { const d = Math.abs(candidate - other) % 360; return Math.min(d, 360 - d); }));
       for (const minimum of [45, 25, 1]) {
         const found = SERIES_HUES.map((_, probe) => SERIES_HUES[(start + probe) % SERIES_HUES.length]).find(candidate => gap(candidate) >= minimum);
@@ -3657,20 +3398,18 @@ export function seriesColors(series, split) {
   }
   return colors;
 }
-// Each bucket's real length in seconds, up to the next start or the window end: a DST change stretches or shrinks one bucket by an hour.
+// Local-day buckets can span 23 or 25 hours at DST transitions.
 export function bucketLengths(buckets, windowEnd, bucketMinutes) {
   return buckets.map((start, index) => {
     const end = index + 1 < buckets.length ? buckets[index + 1] : windowEnd;
     return Number.isFinite(end) && end > start ? end - start : bucketMinutes * 60;
   });
 }
-// Nominal bucket minutes; backends that predate bucket_minutes only sent hour or day buckets.
+// Legacy Usage payloads omit bucket_minutes and use hour or day resolution.
 const historyBucketMinutes = history => Number.isInteger(history.bucket_minutes) && history.bucket_minutes > 0 ? history.bucket_minutes : history.resolution === 'hour' ? 60 : 1440;
-// "3 min", "1.5 h", "4 h": bucket lengths in tooltips and labels.
 const bucketDuration = seconds => seconds < HOUR_S ? `${Math.round(seconds / 60)} min` : `${Math.round(seconds / HOUR_S * 10) / 10} h`;
-// What each plotted point counts: "day", "6 h", "h", "10 min".
 export const bucketUnit = minutes => minutes >= 1440 && minutes % 1440 === 0 ? (minutes === 1440 ? 'day' : `${minutes / 1440} days`) : minutes === 60 ? 'h' : bucketDuration(minutes * 60);
-// The curve passes through every bucket's value; between two buckets it is the cubic Hermite segment with their curve slopes, converted from value per bucket to plot units. Walked backwards it is the same curve, so a stacked band's lower edge matches the band below exactly.
+// Trace shared edges with the same slopes in either direction so stacked bands meet exactly.
 function usagePath(values, slopes, max, backwards = false) {
   const count = values.length, y = value => VIEW_H - value / max * VIEW_H;
   const xs = count === 1 ? [0, VIEW_W] : Array.from({ length: count }, (_, index) => bucketX(index, count));
@@ -3686,20 +3425,18 @@ function usagePath(values, slopes, max, backwards = false) {
 export function buildUsageCharts(history, split, mode) {
   const bucketMinutes = historyBucketMinutes(history), tz = typeof history.tz === 'string' && history.tz ? history.tz : undefined;
   const lengths = bucketLengths(history.buckets, history.window_end, bucketMinutes);
-  // Hour labels only fit a window of about a day; longer windows are labelled by local day whatever their bucket size.
+  // Hour labels fit only about a day, even when a longer period still uses sub-day buckets.
   const span = history.buckets.length ? history.buckets.at(-1) + lengths.at(-1) - history.buckets[0] : 0;
   const axis = bucketMinutes < 1440 && span <= 1.5 * DAY_S ? 'hour' : 'day';
-  // A bucket's mean covers its whole length, so the bucket in progress holds only what has happened so far; the period mean divides by the time elapsed up to the payload instead, or a fresh bucket would dilute it.
+  // Bucket means use full bucket lengths; divide by elapsed time for the period mean so an unfinished bucket does not dilute it.
   const generated = Number(history.generated_at), elapsed = Number.isFinite(generated) && generated > history.buckets[0] ? Math.min(span, generated - history.buckets[0]) : span;
   const periodMean = values => elapsed > 0 ? values.reduce((sum, value, index) => sum + value * lengths[index], 0) / elapsed : 0;
-  // Largest total first, per chart: the legend and tooltip read biggest first, and the stack is drawn the other way round so the largest band sits on top and gives the stack's upper edge its colour (a negligible series stacked last would otherwise outline the whole chart).
+  // Put the largest series on top so a negligible band cannot set the outline color of the whole stack.
   const all = USAGE_METRICS.map(metric => ({ metric, series: usageSeries(history, split, metric.key).map(item => metric.mean ? { ...item, total: periodMean(item.values) } : item).sort((a, b) => b.total - a.total || a.key.localeCompare(b.key)) }));
-  // One color map across the three charts, so a series keeps its color even where it is absent from one metric.
+  // Share colors across metrics so an absent series does not shift the colors of the others.
   const colors = seriesColors(all.flatMap(chart => chart.series), split);
-  // Each point is the real amount in its bucket; the bucket size, chosen per period, is the chart's unit.
   return { buckets: history.buckets, days: history.days, bucketMinutes, unit: bucketUnit(bucketMinutes), lengths, tz, colors, ...usageAxis(history.buckets, axis, tz), charts: all.map(({ metric, series }) => {
     const { layers, max } = chartLayers([...series].reverse(), mode), scale = niceScale(max, 4, metric.integer);
-    // The SVG paths depend only on the model, so they are drawn here once rather than on every hover render. The area closes along the band below it (stacked) or the zero line (independent), walked backwards.
     const drawn = layers.map(layer => { const line = usagePath(layer.upper, layer.upperSlope, scale.max); return { ...layer, line, area: `${line} ${usagePath(layer.lower, layer.lowerSlope, scale.max, true)} Z` }; });
     return { metric, series, layers: drawn, scale, total: series.reduce((sum, item) => sum + item.total, 0) };
   }) };
@@ -3716,7 +3453,7 @@ function dateFormat(options, timeZone, locale) {
   return formatter;
 }
 const formatAt = (seconds, options, timeZone) => dateFormat(options, timeZone).format(new Date(seconds * 1000));
-// Numeric wall-clock fields in a zone; a fixed locale and h23 keep them parseable whatever the user's locale.
+// Fix the locale and hour cycle so numeric parsing never sees localized digits or hour 24.
 const PARTS_FORMAT = { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23' };
 function zonedParts(seconds, timeZone) {
   const parts = {};
@@ -3724,7 +3461,7 @@ function zonedParts(seconds, timeZone) {
   return parts;
 }
 const dayKey = parts => parts.year * 10000 + parts.month * 100 + parts.day;
-// Local midnight of the day containing seconds. Subtracting the wall-clock time since midnight can miss by the DST shift of that day, so the result is rechecked and nudged until it reads 00:00:00 on the same date.
+// Recheck the wall clock after subtracting elapsed local time: a DST change can make the first result miss midnight.
 export function startOfLocalDay(seconds, timeZone) {
   let t = Math.floor(seconds), parts = zonedParts(t, timeZone);
   const key = dayKey(parts);
@@ -3734,13 +3471,12 @@ export function startOfLocalDay(seconds, timeZone) {
   }
   return t;
 }
-// Every local midnight in [start, end]; stepping 30 hours past a midnight always lands in the next day, even on 23- or 25-hour days.
+// Step far enough to pass a 25-hour day before looking up the next midnight.
 export function localMidnights(start, end, timeZone) {
   const result = [];
   for (let t = startOfLocalDay(start, timeZone), guard = 0; t <= end && guard < 1000; t = startOfLocalDay(t + 30 * HOUR_S, timeZone), guard++) if (t >= start) result.push(t);
   return result;
 }
-// Axis labels name the month only on the first label and where it changes ("Oct 30, 31, Nov 1, 2"). Hourly labels give the hour, with the date on the first label and in place of the hour at midnight.
 export function axisLabels(times, timeZone, resolution) {
   let previous = null;
   return times.map((t, index) => {
@@ -3754,7 +3490,6 @@ export function axisLabels(times, timeZone, resolution) {
     return label;
   });
 }
-// Usage charts: a day line sits on every bucket that starts at a local midnight (every daily bucket, the first of each day's sub-day buckets). Hourly labels sit on every third local hour, which always includes midnight; day labels sit on day lines.
 export function usageAxis(buckets, resolution, timeZone) {
   const parts = buckets.map(t => zonedParts(t, timeZone));
   const dayLines = parts.flatMap((item, index) => item.hour === 0 && item.minute === 0 ? [index] : []);
@@ -3762,18 +3497,16 @@ export function usageAxis(buckets, resolution, timeZone) {
     const labelIndexes = parts.flatMap((item, index) => item.minute === 0 && item.hour % 3 === 0 ? [index] : []);
     return { dayLines, labelIndexes, labels: axisLabels(labelIndexes.map(index => buckets[index]), timeZone, 'hour') };
   }
-  // Every labelStep-th day line plus the last one, dropping a regular label that would crowd the last label.
   const count = dayLines.length, labelStep = Math.max(1, Math.ceil(count / 8));
   const labelIndexes = dayLines.filter((_, position) => position === count - 1 || !(position % labelStep || count - 1 - position < labelStep / 2));
   return { dayLines, labelIndexes, labels: axisLabels(labelIndexes.map(index => buckets[index]), timeZone, 'day') };
 }
-// Limits axis: one label per local midnight (thinned to at most maxLabels) for multi-day spans, otherwise every few local hours.
 export function timeAxisTicks(start, end, timeZone, maxLabels = 10, midnights = null) {
   if (end - start > 2.5 * DAY_S) {
     const days = midnights ?? localMidnights(start, end, timeZone), step = Math.max(1, Math.ceil(days.length / maxLabels));
     return { resolution: 'day', times: days.filter((_, index) => index % step === 0) };
   }
-  // Quarter-hour candidates also catch whole local hours in zones with half-hour offsets.
+  // A whole local hour can fall on a UTC quarter-hour in fractional-offset zones.
   const candidates = [];
   for (let t = Math.ceil(start / 900) * 900; t <= end; t += 900) { const parts = zonedParts(t, timeZone); if (parts.minute === 0) candidates.push({ t, hour: parts.hour }); }
   for (const stepH of [1, 2, 3, 6, 12]) { const times = candidates.filter(item => item.hour % stepH === 0).map(item => item.t); if (times.length <= maxLabels || stepH === 12) return { resolution: 'hour', times }; }
@@ -3786,10 +3519,9 @@ export function formatDurationShort(seconds) {
   if (hours > 0) return `${hours}h ${minutes}m`;
   return minutes > 0 ? `${minutes}m` : '<1m';
 }
-// Plan capacity ─ pools are measured in units, where 20 is one base $20 plan's allowance (ChatGPT Plus, Claude Pro). Units measure capacity relative to that plan, not price, so accounts on different plans add up to what the pool can actually spend.
 export const BASE_PLAN_UNITS = 20;
 export const PLAN_UNITS_NOTE = `${BASE_PLAN_UNITS} units = one $20 plan's allowance (ChatGPT Plus, Claude Pro); units measure capacity, not price.`;
-// Source: observed plan capacities, not published figures. Codex capacity is linear in price and the same in every window; Anthropic is not linear in its marketing multipliers and differs per window: Max 20x gets 2x Max 5x in the weekly window but 4x in the five-hour window, and the Anthropic Team/Enterprise seats are assumed by analogy (Standard seat = Pro, Premium seat = Max 5x), not verified figures. A window missing from a row (and any window other than five_hour) uses the weekly weight.
+// Weights use observed allowances rather than advertised multipliers; Anthropic Team and Enterprise seat weights are estimates.
 const PLAN_UNITS = {
   'openai-codex': {
     plus: { label: 'Plus', weekly: 20 },
@@ -3804,7 +3536,7 @@ const PLAN_UNITS = {
     standard_seat: { label: 'Standard seat', weekly: 20, five_hour: 20 },
     premium_seat: { label: 'Premium seat', weekly: 100, five_hour: 100 }
   },
-  // xAI publishes its pools only as multiples of Plus (Plus 1x, Premium 4x, Super 15x, Ultra 50x, x.ai/pricing); the $200 Ultra is pinned at 200 like the other $200 plans, so Plus is 4. Older plans, which have no published multiple, take the new plan that replaces them: SuperGrok Lite and X Premium = Plus, SuperGrok and X Premium+ = Premium, SuperGrok Plus = Super, SuperGrok Heavy = Ultra. Free and X Basic include no paid pool, so they add nothing.
+  // Convert xAI’s published Plus multiples by anchoring Ultra to the 200-unit tier; legacy aliases without published ratios inherit their replacements’ weights.
   'xai-oauth': {
     free: { label: 'Free', weekly: 0 }, x_basic: { label: 'X Basic', weekly: 0 },
     plus: { label: 'Plus', weekly: 4 }, x_premium: { label: 'X Premium', weekly: 4 }, supergrok_lite: { label: 'SuperGrok Lite', weekly: 4 },
@@ -3813,15 +3545,15 @@ const PLAN_UNITS = {
     ultra: { label: 'Ultra', weekly: 200 }, supergrok_heavy: { label: 'SuperGrok Heavy', weekly: 200 }
   }
 };
-// Codex plans with no known capacity: T3 Code's codexPlanLabel names them, and the pool leaves them out (flagged).
+// Labels for Codex plans whose capacity is unknown come from T3 Code.
 const CODEX_PLAN_LABELS = { free: 'Free', go: 'Go', ent26: 'Enterprise', enterprise: 'Enterprise', enterprise_cbp_automation: 'Enterprise', enterprise_cbp_usage_based: 'Enterprise', edu: 'Edu', edu_plus: 'Edu', edu_pro: 'Edu' };
-// Older samples hold Hermes's title-cased plan ("Prolite", "Self Serve Business Usage Based"); folding case and separators recovers the enum.
+// Older samples hold Hermes’s title-cased plan names rather than provider enums.
 const planSlug = plan => typeof plan === 'string' ? plan.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') : '';
 const planFamily = provider => {
   const id = typeof provider === 'string' ? provider.toLowerCase() : '';
   return id === 'openai-codex' || id === 'codex' ? 'openai-codex' : id.startsWith('anthropic') || id.startsWith('claude') ? 'anthropic' : id === 'xai-oauth' ? 'xai-oauth' : null;
 };
-// Anthropic plan strings vary by source (subscriptionType "max", rateLimitTier "default_claude_max_20x", seat tiers), so they are matched by pattern. A bare "max" says nothing about 5x or 20x and stays unknown.
+// Anthropic can return a generic subscriptionType or a detailed rateLimitTier; a bare “max” does not identify a capacity.
 function anthropicPlanKey(slug) {
   if (/max/.test(slug) && /(^|_)20_?x($|_)|max_?20($|_)/.test(slug)) return 'max_20x';
   if (/max/.test(slug) && /(^|_)5_?x($|_)|max_?5($|_)/.test(slug)) return 'max_5x';
@@ -3831,21 +3563,19 @@ function anthropicPlanKey(slug) {
   return null;
 }
 function planEntry(provider, plan) {
-  // xAI names its plans for display ("X Premium+", "SuperGrok Heavy"); the plus sign is spelled out, or X Premium+ would fold onto X Premium.
+  // Preserve the plus sign’s meaning so X Premium+ does not collapse into X Premium.
   const family = planFamily(provider), slug = planSlug(family === 'xai-oauth' && typeof plan === 'string' ? plan.replace(/\+/g, ' plus') : plan);
   if (!slug || !family) return null;
-  // Codex and xAI plans are exact names: "premium" alone must never pick up a Codex row, and "X Premium" never the $30 Premium.
   const key = family === 'anthropic' ? anthropicPlanKey(slug) : slug;
   return key && Object.hasOwn(PLAN_UNITS[family], key) ? PLAN_UNITS[family][key] : null;
 }
-// A plan whose capacity is not in the table adds nothing to the pool: guessing a size would make the pool's units and verdict wrong without saying so, so it is left out and named in the footnotes.
+// Do not guess a weight for unknown plans: it would silently skew the pool and verdict.
 export function planWeight(provider, plan, windowKey = 'weekly') {
   const entry = planEntry(provider, plan);
   if (!entry) return 0;
   const base = String(windowKey ?? '').split(':')[0];
   return Number.isFinite(entry[base]) ? entry[base] : entry.weekly;
 }
-// True when the plan's capacity is not in the table, so the pool leaves the account out.
 export const planUnknown = (provider, plan) => planEntry(provider, plan) === null;
 export function planLabel(provider, plan) {
   const entry = planEntry(provider, plan);
@@ -3855,9 +3585,8 @@ export function planLabel(provider, plan) {
   return typeof plan === 'string' && plan.trim() ? plan.trim() : null;
 }
 const unitsDecimal = Intl.NumberFormat('en', { maximumFractionDigits: 1 });
-// Whole units are precise enough from 10 up; below that one decimal keeps a small pool from reading 0 while it still has quota.
+// Keep a decimal below 10 so small remaining balances do not round to whole-unit zero.
 export const unitsText = value => !Number.isFinite(value) ? '—' : Math.abs(value) >= 10 ? String(Math.round(value)) : unitsDecimal.format(Math.round(value * 10) / 10);
-// Vertical ticks in units: round steps below the capacity plus the capacity itself as the top line, dropping a round step that would crowd it (120 gives 0, 25, 50, 75, 100, 120).
 export function unitTicks(capacity) {
   const top = capacity > 0 ? capacity : BASE_PLAN_UNITS;
   const step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000].find(item => top / item <= 5) ?? Math.ceil(top / 5);
@@ -3865,9 +3594,8 @@ export function unitTicks(capacity) {
   for (let value = 0; value < top - step / 2 - 1e-9; value += step) ticks.push(value);
   return [...ticks, top];
 }
-// Limits ─ samples are { t, account, value, units, resets_at }: value is the remaining percent, units its share of the account's plan capacity in this window; unknown readings never become samples.
 export function limitSamples(accounts, history, windowKey, provider = null) {
-  // An account's plan, and so its weight, is the same for every one of its samples.
+  // The history wire format has no plan per sample, so historical weights use the account’s latest plan.
   const weights = new Map();
   for (const account of accounts || []) if (account && typeof account.id === 'string') weights.set(account.id, planWeight(provider, account.plan, windowKey));
   const samples = [], latest = new Map();
@@ -3880,7 +3608,7 @@ export function limitSamples(accounts, history, windowKey, provider = null) {
     if (item?.window !== windowKey || typeof item.account !== 'string' || !Number.isFinite(item.t) || !Number.isFinite(item.remaining_percent)) continue;
     add(item.t, item.account, item.remaining_percent, item.resets_at);
   }
-  // The latest snapshot can be newer than the sampler's last history row.
+  // The latest account snapshot is not bounded by the history lookback.
   for (const account of accounts || []) {
     const win = account?.windows?.find(entry => entry?.key === windowKey);
     if (!win || !Number.isFinite(win.remaining_percent) || !Number.isFinite(account.fetched_at)) continue;
@@ -3888,12 +3616,10 @@ export function limitSamples(accounts, history, windowKey, provider = null) {
   }
   return samples.sort((a, b) => a.t - b.t);
 }
-// Samples built by hand (tests, older callers) may lack units; their percent then stands in for them.
 const sampleUnits = sample => Number.isFinite(sample.units) ? sample.units : sample.value;
-// Pooled remaining over time: each account carries its last reading forward, and the pool sums the accounts seen so far.
 export function pooledHistory(samples) {
   const last = new Map(), points = [], sorted = [...samples].sort((a, b) => a.t - b.t);
-  // Summed once per distinct time, after its last reading (the point a same-time reading replaced anyway); a running total would drift from this sum in floating point.
+  // Resum the current readings to avoid floating-point drift from incremental updates.
   sorted.forEach((sample, index) => {
     last.set(sample.account, sampleUnits(sample));
     if (sorted[index + 1]?.t === sample.t) return;
@@ -3903,8 +3629,7 @@ export function pooledHistory(samples) {
   });
   return points;
 }
-// Pooled consumption over the lookback: the sum over accounts of every drop between consecutive readings, divided by the time those readings cover. With less history than the lookback the covered time is shorter, and the caller says so. The rate is in units per hour (a drop on a 100-unit plan weighs five times a drop of the same percent on a 20-unit one), or null when no account has two readings at different times reaching into the lookback (the last one before it pairs with the first one inside), however close together they are.
-// Readings at 0% remaining are left out: Hermes scales Anthropic's 1% used to 100% (anything at or below 1 is taken for a fraction), so a fresh window reads 100 → 0 → 98 remaining, and that drop to zero would count as a whole window consumed while the climb back looks like a reset. Only deltas matter here, so skipping zeros loses at most the last drop into a window that genuinely ran dry.
+// Legacy Hermes Anthropic samples can turn 1% used into 0% remaining; skipping zeros avoids mistaking that artifact for a full window of drain.
 export function drainStats(samples, now, lookbackS = 12 * HOUR_S) {
   const from = now - lookbackS, groups = new Map(), before = new Map();
   for (const sample of samples) {
@@ -3913,11 +3638,11 @@ export function drainStats(samples, now, lookbackS = 12 * HOUR_S) {
     if (sample.t <= now) { if (!groups.has(sample.account)) groups.set(sample.account, []); groups.get(sample.account).push(sample); }
   }
   let consumed = 0, first = Infinity, last = -Infinity, pairs = 0;
-  // A rise, or a later reset time, means the window restarted in between. That interval's consumption is unknown, so it counts as none rather than as negative drain (resets_at jitter of under a minute is not a restart).
+  // Allow up to a minute of reset-time jitter before inferring that a new window started.
   const restarted = (earlier, later) => later.value > earlier.value || later.resets_at !== null && earlier.resets_at !== null && later.resets_at > earlier.resets_at + 60;
   for (const [account, list] of groups) {
     list.sort((a, b) => a.t - b.t);
-    // The pair straddling the lookback start counts from that start, with the share of its drop after it. Compacted history keeps an unchanged stretch only at its ends, so without this a lookback starting inside one would begin its coverage at the stretch's later end.
+    // The backend keeps only both ends of an unchanged run; without the straddling pair, coverage would start late.
     const held = before.get(account);
     if (held && list[0].t > from) {
       first = Math.min(first, from); last = Math.max(last, list[0].t); pairs++;
@@ -3931,13 +3656,11 @@ export function drainStats(samples, now, lookbackS = 12 * HOUR_S) {
     }
   }
   const coveredS = pairs ? last - first : 0;
-  // Whatever history exists is used, however short, because a rough rate is more useful than none; only fewer than two readings of an account leave the rate unknown.
   return { rate: coveredS > 0 ? consumed / (coveredS / HOUR_S) : null, coveredS, consumed, lookbackS,
-    // Sampling gaps at either edge are normal; only a real shortfall (over a quarter of the lookback, capped at 30 minutes) is partial.
+    // Ordinary sampling gaps at the edges do not make coverage partial.
     partial: coveredS < lookbackS - Math.min(30 * 60, lookbackS / 4) };
 }
 export const drainRate = (samples, now, lookbackS) => drainStats(samples, now, lookbackS).rate;
-// First time the projected pool reaches zero, interpolated along its piecewise-linear points, or null if it never empties. Only the first crossing matters: a later reset that refills the pool does not move it.
 export function firstEmpty(points) {
   const empty = value => value <= 1e-6;
   if (!points?.length) return null;
@@ -3948,7 +3671,6 @@ export function firstEmpty(points) {
   }
   return null;
 }
-// Stretches where the projected pool sits at zero: { start, end }, end being the refill (null when none comes within the horizon). A pool that touches zero exactly at a reset has a zero-length stretch, which callers ignore.
 export function emptySpans(points) {
   const spans = [], empty = value => value <= 1e-6;
   for (let index = 0; index < (points?.length || 0); index++) {
@@ -3957,7 +3679,7 @@ export function emptySpans(points) {
     const start = !previous || empty(previous.value) ? points[index].t : previous.t + previous.value / (previous.value - points[index].value) * (points[index].t - previous.t);
     let next = index;
     while (next + 1 < points.length && empty(points[next + 1].value)) next++;
-    // The pool only rises by stepping up at a reset, so the refill happens at the last zero point's time.
+    // A refill is a vertical jump, so its time is the last zero point’s timestamp.
     const end = next + 1 < points.length ? points[next].t : null;
     if (!previous || !empty(previous.value)) spans.push({ start, end });
     index = next;
@@ -3968,10 +3690,9 @@ export function coverageText(seconds) {
   const hours = seconds / HOUR_S;
   return hours < 1 ? `${Math.max(1, Math.round(seconds / 60))}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`;
 }
-// Projects the pooled remaining quota, in units, from now to now + horizonS. Each account holds weight · remaining% / 100 units of its plan's capacity (weight from planWeight for this window). The measured drain is consumed from accounts in pool priority order (lowest number first, the next once one is empty), and each account returns to its full weight at its resets_at, its next reset following one window_seconds later. Whatever an account still holds when it resets expires unused (`lost`). Without drain data the projection stays flat apart from those resets.
+// The projection assumes a fill-first pool; the payload cannot tell which account future requests will use.
 export function projectPool(accounts, history, windowKey, now, horizonS, options = {}) {
   const provider = options.provider ?? null;
-  // A chart that already holds the window's samples passes them rather than having them rebuilt.
   const samples = options.samples ?? limitSamples(accounts, history, windowKey, provider);
   const latest = new Map();
   for (const sample of samples) if (sample.t <= now) latest.set(sample.account, sample);
@@ -3983,7 +3704,6 @@ export function projectPool(accounts, history, windowKey, now, horizonS, options
     const period = Number.isFinite(win?.window_seconds) && win.window_seconds > 0 ? win.window_seconds : null;
     let remaining = sample.value, resetAt = finiteOrNull(win?.resets_at) ?? sample.resets_at;
     if (resetAt !== null && resetAt <= now) {
-      // A reset after the reading means the account is full again; one before it is already reflected in the reading.
       if (resetAt > sample.t) remaining = 100;
       resetAt = period ? resetAt + (Math.floor((now - resetAt) / period) + 1) * period : null;
     }
@@ -4022,16 +3742,15 @@ export function projectPool(accounts, history, windowKey, now, horizonS, options
   return { rate, unknown: rate === null, coveredS: stats.coveredS, partial: rate !== null && stats.partial, capacity, current, points, resets, nextReset, members,
     accounts: state.map(item => ({ id: item.id, remaining: item.units / item.weight * 100, units: item.units })), unknownAccounts };
 }
-// Projected resets that discard quota, one mark per group of resets within the tolerance (accounts resetting together are summed, drawn from the level before the group's first reset). Losses under minShare of the pool's capacity are left out: a sliver of a percent is noise.
 export function wasteMarks(projection, minShare = 0.01) {
   const marks = resetGroups((projection?.resets || []).filter(item => item.lost > 1e-9)).map(group => ({ t: group.t, before: group.items[0].before, lost: group.items.reduce((sum, item) => sum + item.lost, 0),
     accounts: group.items.map(item => ({ id: item.account, label: item.label, plan_label: item.plan_label, lost: item.lost })) }));
   const floor = (projection?.capacity || 0) * minShare;
   return marks.filter(mark => mark.lost >= floor);
 }
-// Resets less than this apart share one x on the chart: their markers stack on one vertical line instead of overlapping side by side.
+// Snap nearby resets to one x-coordinate so their markers stack instead of colliding horizontally.
 export const RESET_TOLERANCE_S = 15 * 60;
-// Groups time-stamped items (resets, credit expiries) that fall within the tolerance of a group's first item; the stable sort keeps pool priority order among equal times.
+// Equal-time items must preserve input priority for stacked reset markers.
 export function resetGroups(items, tolerance = RESET_TOLERANCE_S) {
   const groups = [];
   for (const item of [...(items || [])].sort((a, b) => a.t - b.t)) {
@@ -4040,7 +3759,6 @@ export function resetGroups(items, tolerance = RESET_TOLERANCE_S) {
   }
   return groups;
 }
-// Reset markers inside (from, to): one per account and projected reset. Accounts resetting together share the group's x and stack in pool priority order, each from the level before its own reset (plus what earlier accounts at the same instant restored) up by the units it restores, so every dot sits on the projected step. Restores under minShare of capacity get no marker.
 export function resetMarkers(projection, from, to, minShare = 0.01) {
   const floor = (projection?.capacity || 0) * minShare;
   return resetGroups((projection?.resets || []).filter(item => item.t > from && item.t < to)).map(group => {
@@ -4053,7 +3771,6 @@ export function resetMarkers(projection, from, to, minShare = 0.01) {
     return { t: group.t, accounts };
   }).filter(group => group.accounts.length);
 }
-// Past step-ups inside (from, to]: an account's reading rising, or its reset time moving later, means it reset between two readings, and the pooled past line steps up at the later reading. Accounts stepping up at the same reading stack in pool priority order below the pooled level after the step. A chart that already holds the pooled series of these samples passes it rather than having it rebuilt.
 export function pastResetMarkers(accounts, samples, from, to, provider = null, pooled = pooledHistory(samples || [])) {
   const info = new Map((accounts || []).map((account, index) => [account.id, { label: account.label || account.id, plan_label: planLabel(provider, account.plan), priority: Number.isFinite(account.priority) ? account.priority : Infinity, index }]));
   const previous = new Map(), steps = [];
@@ -4065,7 +3782,7 @@ export function pastResetMarkers(accounts, samples, from, to, provider = null, p
     const gain = sampleUnits(sample) - sampleUnits(before);
     if (restarted && gain > 1e-9) steps.push({ t: sample.t, account: sample.account, gain, reset_at: before.resets_at !== null && before.resets_at <= sample.t ? before.resets_at : sample.t });
   }
-  // The groups come in time order, so one cursor walks the pooled series once.
+  // Both series are time-ordered, so a shared cursor avoids searching the full history for every reset.
   let cursor = 0, level = 0;
   const levelAt = t => { while (cursor < pooled.length && !(pooled[cursor].t > t)) level = pooled[cursor++].value; return level; };
   const rank = id => info.get(id) ?? { priority: Infinity, index: Infinity };
@@ -4075,13 +3792,12 @@ export function pastResetMarkers(accounts, samples, from, to, provider = null, p
     return { t: group.t, accounts: ordered.map(item => { const base = top; top += item.gain; return { id: item.account, label: info.get(item.account)?.label ?? item.account, plan_label: info.get(item.account)?.plan_label ?? null, reset_at: item.reset_at, base, top, gain: item.gain }; }) };
   });
 }
-// Banked reset credits expiring inside (from, to), one flag per group within the tolerance, so credits expiring together read as one flag with a count.
 export function bankedFlags(accounts, from, to) {
   const items = [];
   for (const account of accounts || []) for (const credit of account?.banked_credits?.credits || []) {
     if (Number.isFinite(credit.expires_at) && credit.expires_at > from && credit.expires_at < to) items.push({ t: credit.expires_at, account: account.id, label: account.label || account.id });
   }
-  // One flag per expiry time, placed exactly: only credits expiring in the same minute share a flag (with a ×N count); merely close ones keep their own flags, lifted onto separate rows at layout time (placeFlagRows).
+  // Only expiries in the same minute share a flag; the layout needs separate flags to put nearby expiries on separate rows.
   const flags = new Map();
   for (const item of items.sort((a, b) => a.t - b.t || String(a.label).localeCompare(String(b.label)))) {
     const minute = Math.floor(item.t / 60);
@@ -4089,18 +3805,16 @@ export function bankedFlags(accounts, from, to) {
   }
   return [...flags.values()];
 }
-// The Limits decision in one value: will the pool run short or throw quota away at resets within the next week? Judged on the weekly window (a week ahead of a five-hour window says little, and the 5h merge is postponed), falling back to the saved window choice when a provider has no weekly one; uses the saved lookback and the pooled unit projection.
+// Prefer the weekly window because a five-hour allowance says little about a week-long projection.
 export const VERDICT_DAYS = 7;
-// Severity bands, most severe first; below the last band an event is not meaningful and draws no glyph. Severities map to colours: high red, medium orange, caution yellow, low muted.
-// Blocked: the time the pool sits empty within the 7 days, every hour counted (the averaging window already smooths nights and weekends), because a person feels hours without quota whatever the plan size.
+// Count clock hours, not business hours: the measured drain already averages quiet periods.
 export const BLOCKED_BANDS = [[24 * HOUR_S, 'high'], [6 * HOUR_S, 'medium'], [2 * HOUR_S, 'caution'], [15 * 60, 'low']];
-// Lost: the units expiring unused at resets against the pool's capacity (the sum of every account's weekly weight), in percent.
 export const LOST_BANDS = [[50, 'high'], [30, 'medium'], [15, 'caution'], [5, 'low']];
 export function blockedSeverity(seconds) {
   if (!Number.isFinite(seconds)) return null;
   return BLOCKED_BANDS.find(([floor]) => seconds >= floor)?.[1] ?? null;
 }
-// Multiplying instead of dividing keeps the exact percentages exact.
+// Compare cross-products so division cannot round an exact threshold down.
 export function lostSeverity(lost, capacity) {
   if (!(capacity > 0) || !Number.isFinite(lost)) return null;
   return LOST_BANDS.find(([floor]) => lost * 100 >= capacity * floor)?.[1] ?? null;
@@ -4116,19 +3830,17 @@ export function limitsVerdict(provider, prefs, now) {
   Object.assign(result, { window: selected.key, next_reset_at: projection.nextReset?.t ?? null });
   if (!projection.capacity) return result;
   Object.assign(result, { remaining: projection.current, capacity: projection.capacity, remaining_pct: projection.current / projection.capacity * 100 });
-  // Without a measured drain, or when every reading is past the cache freshness limit, a verdict would be a guess.
   const read = (provider.accounts || []).filter(account => Number.isFinite(account.fetched_at));
   if (projection.rate === null || read.length && read.every(account => account.stale)) return result;
   const losses = projection.resets.filter(item => item.lost > 1e-9);
   const lost = losses.reduce((sum, item) => sum + item.lost, 0);
   Object.assign(result, { lost, lost_pct: lost / projection.capacity * 100, last_loss_at: losses.length ? losses.at(-1).t : null });
   const end = now + VERDICT_DAYS * DAY_S, spans = emptySpans(projection.points).filter(span => (span.end ?? Infinity) - span.start > 60);
-  // Every stretch the pool sits empty within the week, and what the projected demand cannot get over them at the drain rate.
   const blockedS = spans.reduce((sum, span) => sum + Math.max(0, Math.min(span.end ?? end, end) - span.start), 0);
   const blocked = blockedSeverity(blockedS);
   if (blocked) {
     const short = { ...result, status: 'short', empty_at: spans[0].start, next_reset_at: spans[0].end, missing: projection.rate * blockedS / HOUR_S, blocked_s: blockedS, severity: blocked };
-    // The glyph signals what to do now, so the next meaningful event decides: units a reset discards before the pool runs dry are only saved by spending them, whatever happens after that reset. A loss below the lost bands is not an event, so the run-out decides.
+    // Surface quota expiring before a shortfall because it can only be used before its reset.
     const early = losses.filter(item => item.t < spans[0].start), earlyLost = early.reduce((sum, item) => sum + item.lost, 0), earlySeverity = lostSeverity(earlyLost, projection.capacity);
     if (!earlySeverity) return short;
     return { ...short, status: 'waste', lost: earlyLost, lost_pct: earlyLost / projection.capacity * 100, last_loss_at: early.at(-1).t, severity: earlySeverity };
@@ -4136,18 +3848,16 @@ export function limitsVerdict(provider, prefs, now) {
   const severity = lostSeverity(lost, projection.capacity);
   return { ...result, status: severity ? 'waste' : 'ok', severity };
 }
-// One factual sentence for the verdict, shared by the Limits page and the sidebar footer: what happens, when and how much, never what to do about it (the user draws the conclusion).
 export function verdictText(verdict, now) {
   const shortText = () => {
     const at = verdict.empty_at - now < 60 ? 'Out of quota now' : `Runs out ${resetTime(verdict.empty_at, now)}`;
-    // next_reset_at is the first reset after the pool empties; earlier resets can still appear on the chart, so the text must not claim there is none.
+    // For a shortfall, next_reset_at is the refill after depletion, not the next scheduled reset.
     const gap = verdict.next_reset_at === null ? `still empty at the end of the ${VERDICT_DAYS} days` : `${formatDurationShort(verdict.next_reset_at - verdict.empty_at)} before the next reset`;
     return `${at}, ${gap} · missing ~${unitsText(verdict.missing)} units`;
   };
   if (verdict?.status === 'short') return shortText();
   if (verdict?.status === 'waste') {
     const waste = `${unitsText(verdict.lost)} units will expire unused by ${formatAt(verdict.last_loss_at, { weekday: 'short' })}`;
-    // A pool that wastes first and runs dry later keeps both facts, in the order they happen.
     return verdict.empty_at === null ? waste : `${waste}, then ${shortText().replace(/^Runs/, 'runs')}`;
   }
   if (verdict?.status === 'ok') return `On track for the next ${VERDICT_DAYS} days: nothing runs out and little expires unused`;
@@ -4160,25 +3870,21 @@ export function windowCatalog(provider) {
   return [...found.values()].sort((a, b) => windowRank(a.key) - windowRank(b.key) || (a.seconds ?? 0) - (b.seconds ?? 0) || a.key.localeCompare(b.key));
 }
 function windowRank(key) { const base = key.split(':')[0]; return (key.includes(':') ? 10 : 0) + (base === 'five_hour' ? 0 : base === 'weekly' ? 1 : 2); }
-// Providers with accounts first and logged-out ones last, otherwise in the backend's order, so the overview sections and footer items never reshuffle between polls.
 export function limitsProviderOrder(providers) {
   const rank = item => item?.auth === 'logged_out' ? 2 : item?.accounts?.length ? 0 : 1;
   return (providers || []).map((item, index) => ({ item, index })).sort((a, b) => rank(a.item) - rank(b.item) || a.index - b.index).map(entry => entry.item);
 }
-// The one window selector of the overview offers every window any logged-in provider reports. `catalogs`, when given, holds each provider's windowCatalog already prepared for this snapshot.
 export function sharedWindowCatalog(providers, catalogs = null) {
   const found = new Map();
   for (const provider of providers || []) if (provider?.auth !== 'logged_out') for (const item of catalogs?.get(provider) ?? windowCatalog(provider)) if (!found.has(item.key)) found.set(item.key, item);
   return [...found.values()].sort((a, b) => windowRank(a.key) - windowRank(b.key) || (a.seconds ?? 0) - (b.seconds ?? 0) || a.key.localeCompare(b.key));
 }
-// The Window selector's buttons: model-scoped windows (keys `<period>:<model>`) are numbered in catalog order rather than named, so the bar stays short; the account bars still name each model.
+// Backend keys of the form `<period>:<model>` are model-scoped; use short labels to keep the toolbar compact.
 export function windowOptions(windows) {
   let model = 0;
   return windows.map(item => ({ id: item.key, label: item.key.includes(':') ? `Model limit #${++model}` : item.label }));
 }
-// A provider without the chosen window charts its weekly one, else its first.
 export const chartWindow = (windows, key) => windows.find(item => item.key === key) || windows.find(item => item.key === 'weekly') || windows[0] || null;
-// T3's pace mark: share of the window still to run, which is where an even spend would leave the remaining bar.
 export function paceRemainingPercent(win, now) {
   if (!Number.isFinite(win?.resets_at) || !Number.isFinite(win?.window_seconds) || win.window_seconds <= 0) return null;
   return clamp((win.resets_at - now) / win.window_seconds * 100, 0, 100);
@@ -4190,34 +3896,28 @@ async function readUsage(ctx, scope, path, validate) {
   if (!sameScope(scope, captureScope())) throw new Error('Source/profile changed; refresh to load usage.');
   return validate(value);
 }
-// Orders limits reads, unknown banked-reset outcomes and reset confirmations by when each began. Numbers rather than times, so two events within one millisecond still compare.
+// A counter orders reads, confirmations, and ambiguous outcomes even when they occur in the same millisecond.
 let usageOrder = 0;
 const nextUsageOrder = () => ++usageOrder;
-// This client's monotonic clock, in milliseconds: the cooldown counts elapsed time since a payload arrived, which a change of the wall clock must not shift.
 const monotonicNow = () => globalThis.performance.now();
-// The Limits page and the sidebar footer build the limits query the same way, so with equal preferences they share one cache entry and one five-minute poll instead of fetching the same history twice.
-// Each result carries, as `readNumber`, the number its read took before its request left, because the time the cache received a result says nothing about when the backend answered it. The number lives in the cache entry of its own Source/profile, activation and lookback and goes with it; being different for every read, it also keeps structural sharing from folding an equal answer into the previous object, which would carry the older number.
-// Each result also carries `receivedAt`, this client's monotonic time (monotonicNow) when it arrived, from which the Refresh button counts the backend's cooldown down.
+// Number reads before dispatch, not at receipt, so an older in-flight response cannot clear a redemption fence.
 const limitsQueryOptions = (ctx, scope, hours) => ({ queryKey: [...usageScopeKey(scope), 'limits', hours], staleTime: 60_000, refetchInterval: 300_000, retry: false,
   queryFn: () => { const readNumber = nextUsageOrder(); return readUsage(ctx, scope, `/usage/limits?hours=${hours}`, value => ({ ...validUsageLimits(value), readNumber, receivedAt: monotonicNow() })); } });
-// Usage preferences live in plugin storage; this query mirrors them in memory so the footer follows a lookback or provider chosen on an open Limits page (storage itself has no change events).
+// The plugin storage API has no change subscription, so use the query cache to update both views of the preferences.
 const USAGE_PREFERENCES_QUERY = ['hermes-t3sidebar-preferences', 'usage'];
 function useUsagePreferences(ctx) {
   return useQuery({ queryKey: USAGE_PREFERENCES_QUERY, queryFn: () => readUsagePreferences(ctx.storage), initialData: () => readUsagePreferences(ctx.storage), staleTime: Infinity }).data;
 }
-// Two pages can be open at once, so a change is merged into what is stored now rather than into one page's copy, which would overwrite the other page's later choices. A function patch derives nested values (the per-provider account folds) from whichever copy it is merged into.
+// Merge into the latest stored preferences so two open pages cannot overwrite each other’s unrelated choices.
 const resolvePatch = (patch, base) => typeof patch === 'function' ? patch(base) : patch;
 function updateUsagePreferences(ctx, client, patch) {
-  // One base for the write and the in-memory copy, so the two never diverge. When storage cannot be read, the copy on screen stands in for it rather than the defaults, which would reset unrelated choices.
   let base;
   try { base = validUsagePreferences(ctx.storage.get(USAGE_PREFERENCES_KEY, null)); } catch (_) { base = validUsagePreferences(client.getQueryData(USAGE_PREFERENCES_QUERY)); }
   const next = validUsagePreferences({ ...base, ...resolvePatch(patch, base) });
-  // A change that could not be stored is not published either, so every page keeps showing what storage holds; the caller learns it from the null.
   if (!writeUsagePreferences(ctx.storage, next)) return null;
   client.setQueryData(USAGE_PREFERENCES_QUERY, next);
   return next;
 }
-// One component for both route pages; `view` picks the content and the only endpoint that page fetches.
 export function UsagePage({ ctx, view = 'usage' }) {
   useShowPage(view === 'limits' ? LIMITS_ROUTE : USAGE_ROUTE);
   const scope = useScope();
@@ -4231,9 +3931,8 @@ function Segmented({ label, options, value, onChange, showLabel = true, sizing, 
     : h('div', { className: 'su-seg' }, items.map(item => h('button', { key: item.id, type: 'button', 'aria-pressed': item.id === String(value), onClick: () => pick(item.id) }, item.label)));
   return h('div', { className: `su-control ${className}`.trim(), role: 'group', 'aria-label': label }, showLabel ? h('span', { className: 'su-control-label', 'aria-hidden': true }, label) : null, control);
 }
-// Banked-reset redemptions by Source/profile and account. Each request mints a new upstream idempotency key, so a second request is a second spend: a confirmation while one is in flight joins it, and after an outcome that neither confirms nor refuses the reset the account waits for a limits read started after that outcome, whose number its mark holds.
+// Hermes issues a fresh idempotency key per Codex redemption, so retrying an unanswered request can spend a second credit.
 const redeemsInFlight = new Map(), unsettledRedeems = new Map();
-// The Limits page's Refresh asks the backend to read every provider now (POST /usage/limits/collect), then reads the limits again; a click while one is under way joins it. The backend alone decides when the next may start, for all its clients, and says so in every limits payload (`sampler.next_collect_at`), which the button follows.
 const limitsCollects = new Map();
 function collectLimits(ctx, client, scope) {
   const id = JSON.stringify([scope.connectionId, scope.profile]);
@@ -4241,25 +3940,24 @@ function collectLimits(ctx, client, scope) {
   const run = (async () => {
     if (!sameScope(scope, captureScope())) return;
     try { await ctx.rest('/usage/limits/collect', { method: 'POST' }); }
-    catch (_) { /* A backend without the route or without a sampler still has its stored readings, read again below. */ }
-    // Every limits read of this Source/profile, in any activation (a page reconnected meanwhile reads under a new one), is started again once the collection has ended: reads under way are cancelled first, since invalidation alone would join a first read that left before the collection ended. Never rejects: every button that follows this collection only needs to know it ended.
+    catch (_) { /* Stored readings may still be available without manual collection. */ }
+    // Cancel reads across all activations of this source/profile first: TanStack Query can otherwise reuse an in-flight initial request.
     const reads = { queryKey: [USAGE_ROOT, scope.connectionId, scope.profile], predicate: query => query.queryKey[4] === 'limits' };
-    try { await client.cancelQueries(reads); await client.invalidateQueries(reads); } catch (_) { /* the limits query shows its own error */ }
+    try { await client.cancelQueries(reads); await client.invalidateQueries(reads); } catch (_) {  }
   })().finally(() => limitsCollects.delete(id));
   limitsCollects.set(id, run);
   return run;
 }
-// When a limits payload says the next collection may start, on monotonicNow's clock: the backend's wait, counted from when the payload arrived, so a client clock set wrong or changed meanwhile does not shift it. 0 when it may start now or the backend does not say.
+// Apply the server’s cooldown from receipt on the monotonic clock so wall-clock skew cannot shift it.
 export function collectAllowedAt(data) {
   const wait = data?.sampler?.next_collect_at - data?.generated_at;
-  // Whole milliseconds: epoch-sized floats leave a residue (30.000000004 s) that would show one second too many.
+  // Round both this interval and the remaining time at display to avoid showing an extra second from sub-millisecond rounding residue.
   return Number.isFinite(wait) && wait > 0 && Number.isFinite(data?.receivedAt) ? data.receivedAt + Math.round(wait * 1000) : 0;
 }
-// Its own component, so the cooldown's countdown renders only the button.
+// Isolate the countdown so each tick does not rerender the dashboard.
 function UsageRefresh({ ctx, scope, query, collect }) {
   const client = useQueryClient(), id = JSON.stringify([scope.connectionId, scope.profile]);
   const [collecting, setCollecting] = useState(() => collect && limitsCollects.has(id));
-  // A collection started from this page or one closed meanwhile: the button follows it until it ends, whichever component started it.
   useEffect(() => {
     if (!collecting) return undefined;
     const flight = limitsCollects.get(id);
@@ -4268,9 +3966,7 @@ function UsageRefresh({ ctx, scope, query, collect }) {
     void flight.finally(() => { if (mounted) setCollecting(false); });
     return () => { mounted = false; };
   }, [collecting, id]);
-  // Read at render, so the countdown is current whenever anything renders the button; the tick only schedules the next whole second.
   const [tick, setTick] = useState(0), now = monotonicNow();
-  // Whole milliseconds first: performance.now() is fractional, so the sum and difference leave a residue that would show one second too many.
   const until = collect ? collectAllowedAt(query.data) : 0, left = Math.ceil(Math.round(until - now) / 1000);
   useEffect(() => {
     if (left <= 0) return undefined;
@@ -4285,17 +3981,16 @@ function UsageRefresh({ ctx, scope, query, collect }) {
     setCollecting(true);
   };
   const label = busy ? 'Updating…' : cooling ? `Refresh available in ${left} s` : 'Refresh';
-  // A refetch behind data already on screen spins the refresh icon instead of adding text; screen readers hear the busy state. The cooldown only marks the button disabled, so hovering it still shows when it comes back.
+  // Use aria-disabled during cooldown so hover can still explain when Refresh becomes available.
   return pageTipped(label, h('button', { type: 'button', className: 'su-icon su-refresh', 'aria-label': busy ? 'Updating' : label, 'aria-busy': busy, 'aria-disabled': cooling || undefined, 'data-spinning': !!(busy && query.data), disabled: busy, onClick }, icon('RefreshCw', '↻')));
 }
 function ScopedUsagePage({ ctx, scope, view }) {
   const client = useQueryClient(), shared = useUsagePreferences(ctx), tipRoot = useRef(null), pageTips = useRef(null);
-  // Local state applies a change in the same render as the input event: the query cache notifies a tick later, and a controlled range input would snap back in between (two quick arrow presses moved one stop). The shared copy still brings in changes made on the other page.
+  // Apply changes locally because TanStack Query notifies on a later tick; otherwise a controlled range input can snap back between rapid inputs.
   const [prefs, setPrefs] = useState(shared);
-  // The shared copy echoes every local change a tick later as an equal but new object; keeping the current one then spares the charts a redundant render, which would otherwise land in the middle of a range glide.
+  // Ignore an equal cache echo to avoid a redundant chart render during a glide.
   useEffect(() => { setPrefs(previous => JSON.stringify(previous) === JSON.stringify(shared) ? previous : shared); }, [shared]);
   const update = useCallback(patch => {
-    // The page shows the snapshot that was stored and published, and keeps its current choices when the write failed.
     const saved = updateUsagePreferences(ctx, client, patch);
     if (saved) setPrefs(saved);
   }, [ctx, client]);
@@ -4303,19 +3998,17 @@ function ScopedUsagePage({ ctx, scope, view }) {
   const tz = useMemo(() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) { return 'UTC'; } }, []);
   const key = usageScopeKey(scope);
   const history = useQuery({ queryKey: [...key, 'history', prefs.days, tz], enabled: view === 'usage', staleTime: 60_000, refetchInterval: 300_000, retry: false,
-    // Keep the previous period on screen while another one loads.
     placeholderData: previous => previous,
     queryFn: () => readUsage(ctx, scope, `/usage/history?days=${prefs.days}&tz=${encodeURIComponent(tz)}`, validUsageHistory) });
   const limitsHours = limitsHistoryHours(prefs.lookback, prefs.range);
-  // A longer lookback or past range refetches more history; the shorter one stays drawn meanwhile.
   const limits = useQuery({ ...limitsQueryOptions(ctx, scope, limitsHours), enabled: view === 'limits', placeholderData: previous => previous });
   const active = view === 'limits' ? limits : history;
   const redeemScope = JSON.stringify([scope.connectionId, scope.profile]), limitsRead = limits.data?.readNumber ?? 0, limitsReadRef = useRef(0);
   limitsReadRef.current = limitsRead;
-  // Derived from the marks on every render, so any page of this Source/profile, one opened again meanwhile included, shows the account waiting once a render follows the outcome: the limits read the outcome starts renders every page that observes it. The set keeps its identity while the waiting accounts stay the same, sparing the memoised provider sections.
+  // Keep the waiting set stable so unchanged redemption state does not defeat section memoization.
   const waiting = JSON.stringify([...(unsettledRedeems.get(redeemScope) || [])].filter(([, mark]) => !(limitsRead > mark)).map(([id]) => id));
   const unsettled = useMemo(() => new Set(JSON.parse(waiting)), [waiting]);
-  // Spends one banked reset on one account, then reloads the limits so the page shows the restored allowance; any outcome that did not reset throws, which keeps the confirmation open with the reason. `opened` is the number the confirmation took when it was opened: after an unknown outcome only one opened later, once a limits read started later has arrived, may spend.
+  // A confirmation opened before an ambiguous result cannot authorize a retry, even after fresh data arrives.
   const redeem = useCallback((provider, account, opened = 0, grant = null) => {
     const id = JSON.stringify([provider, account]), flight = JSON.stringify([redeemScope, id]);
     if (redeemsInFlight.has(flight)) return redeemsInFlight.get(flight);
@@ -4324,9 +4017,7 @@ function ScopedUsagePage({ ctx, scope, view }) {
       if (!(limitsReadRef.current > mark && opened > mark)) return Promise.reject(new Error(UNCONFIRMED_REDEEM));
       marks.delete(id);
     }
-    // Recorded under the Source/profile rather than this page, so a page opened again or reached through another activation still waits for a newer read.
-    // The map is looked up again here: another account's attempt may have recorded its own uncertainty under this Source/profile meanwhile, and replacing the map would forget it.
-    // Every limits read of this Source/profile, in any activation and with or without a page, is started again so the account is released promptly. Invalidation alone would join a first read still under way rather than start one, so reads under way are cancelled first; a read that cancellation cannot stop any more still carries its older number.
+    // Keep uncertainty across source/profile activations and reacquire the map after the request so another account’s mark is not lost.
     const unsettle = () => {
       if (!unsettledRedeems.has(redeemScope)) unsettledRedeems.set(redeemScope, new Map());
       unsettledRedeems.get(redeemScope).set(id, nextUsageOrder());
@@ -4334,7 +4025,6 @@ function ScopedUsagePage({ ctx, scope, view }) {
       void client.cancelQueries(reads).then(() => client.invalidateQueries(reads));
     };
     const reload = () => client.invalidateQueries({ queryKey: [...usageScopeKey(scope), 'limits'] });
-    // An answer for a Source/profile no longer shown is never reported as a success here: it may have spent a credit there.
     const moved = 'Source/profile changed before the reset was confirmed. Refresh to check whether it was spent.';
     const run = (async () => {
       if (!sameScope(scope, captureScope())) throw new Error('Source/profile changed; refresh before using a reset.');
@@ -4363,19 +4053,15 @@ function ScopedUsagePage({ ctx, scope, view }) {
         h(Segmented, { label: 'Mode', options: [{ id: 'stacked', label: 'Stacked' }, { id: 'independent', label: 'Independent' }], value: prefs.mode, onChange: mode => update({ mode }) }),
         toolbar)),
       h('div', { className: 'su-scroll' }, h('div', { className: 'su-body' }, h(UsageHistoryView, { query: history, prefs, setDays }))))
-      // The shared projection controls head the Limits page, so its refresh control sits at the end of that row.
       : h(LimitsView, { query: limits, prefs, update, toolbar, redeem, unsettled }));
 }
 function UsageState({ error = false, children }) { return h('div', { className: 'su-state', role: error ? 'alert' : 'status' }, children); }
 function QueryProblem({ query, what }) {
   return h(UsageState, { error: true }, `${what} unavailable: ${query.error?.message || 'unknown error'} `, h('button', { type: 'button', className: 'su-link', onClick: () => void query.refetch() }, 'Retry'));
 }
-// Usage periods are the history endpoint's days, offered through the same unfold control as the Limits past range.
 export const USAGE_RANGE_STOPS = Object.freeze([24, 168, 720, 2160]);
-// The time a usage payload draws: its first and last bucket starts sit on the plot's two edges.
 const usageSpan = data => data?.buckets?.length > 1 ? { start: data.buckets[0], end: data.buckets.at(-1) } : null;
 const canGlide = () => typeof globalThis.requestAnimationFrame === 'function' && !reducedMotion();
-// Every usage chart glides through its own plot at once; the handle reports the first one's window and settles them all, and a held glide asks for the redraw only once.
 function glideCharts(root, from, to, drawn, onEnd) {
   let ended = false;
   const end = onEnd && (() => { if (!ended) { ended = true; onEnd(); } });
@@ -4386,7 +4072,7 @@ function UsageHistoryView({ query, prefs, setDays }) {
   const data = query.data;
   const charts = useRef(null), glide = useRef({ last: null, run: null }), latest = useRef(data);
   latest.current = data;
-  // The payload the charts are drawn from. A longer period needs its own payload, so it is drawn when it arrives and the glide widens onto it from the old span. A shorter one keeps the longer drawing while the glide zooms in on the new span, and is drawn once at the end, like a shrinking Limits range.
+  // Hold the wider payload while shrinking so the glide can zoom in on real data rather than a blank area.
   const [drawn, setDrawn] = useState(data);
   let view = drawn;
   if (data !== drawn && !(data && drawn && data.days < drawn.days && usageSpan(data) && usageSpan(drawn) && canGlide())) { view = data; setDrawn(data); }
@@ -4394,18 +4080,15 @@ function UsageHistoryView({ query, prefs, setDays }) {
   const model = useMemo(() => view ? buildUsageCharts(view, prefs.split, prefs.mode) : null, [view, prefs.split, prefs.mode]);
   const target = usageSpan(data), shown = usageSpan(view), held = view !== data;
   const targetKey = target ? `${data.days}|${target.start}|${target.end}` : '', shownKey = shown ? `${shown.start}|${shown.end}` : '';
-  // Only a period change glides; a poll, which shifts the span by a bucket, redraws at once. An interrupted glide restarts from the window it was showing.
   useLayoutEffect(() => {
     const record = glide.current, last = record.last, running = record.run;
     const from = running ? running.shown() : last;
     if (running) { running.cancel(); record.run = null; }
     record.last = target && { ...target, days: data.days };
     if (charts.current && from && target && shown && last && last.days !== data.days && canGlide()) record.run = glideCharts(charts.current, from, target, shown, held ? () => setDrawn(latest.current) : null);
-    // A held drawing with no glide left to show it gives way to the new period at once.
     if (!record.run && held) setDrawn(data);
   }, [targetKey, shownKey]);
   useEffect(() => () => glide.current.run?.cancel(), []);
-  // Stable while the period is, so an inspection or a fetch-state change leaves the memoized charts alone.
   const range = useMemo(() => ({ hours: prefs.days * 24, onChange: hours => setDays(hours / 24) }), [prefs.days, setDays]);
   if (!view) return query.isError ? h(QueryProblem, { query, what: 'Usage history' }) : h(UsageState, null, 'Loading usage…');
   const empty = !model.charts.some(chart => chart.series.length);
@@ -4417,24 +4100,20 @@ function UsageHistoryView({ query, prefs, setDays }) {
       view.pricing_missing.length ? ` No price available for: ${view.pricing_missing.join(', ')} (counted as $0).` : ''));
 }
 const VIEW_W = 1000, VIEW_H = 100;
-// Bucket centers span the full plot width; a single bucket becomes a flat segment across it.
 const bucketX = (index, count) => count > 1 ? index / (count - 1) * VIEW_W : VIEW_W / 2;
 function bucketLabel(model, index) {
   const start = model.buckets[index];
   if (model.bucketMinutes >= 1440) return formatAt(start, { weekday: 'short', month: 'short', day: 'numeric' }, model.tz);
   return `${formatAt(start, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }, model.tz)} – ${formatAt(start + model.lengths[index], { hour: 'numeric', minute: '2-digit' }, model.tz)}`;
 }
-// The keys move from the bucket under inspection when it is one of this chart's, so the update reads the current one rather than the one this render saw.
 function plotKeys(event, count, setHover) {
   const moves = { ArrowLeft: -1, ArrowRight: 1 };
   if (event.key in moves) { event.preventDefault(); setHover(hover => clamp(((hover !== null && hover < count ? hover : null) ?? (moves[event.key] > 0 ? -1 : count)) + moves[event.key], 0, count - 1)); }
   if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); setHover(event.key === 'Home' ? 0 : count - 1); }
   if (event.key === 'Escape') setHover(null);
 }
-// The total names the period it covers ("/ 7 days"); a payload without a known period falls back to "total".
 export const periodTotalLabel = days => days === 1 ? '/ day' : Number.isInteger(days) && days > 1 ? `/ ${days} days` : 'total';
 export const periodMeanLabel = days => days === 1 ? 'mean over 24 h' : Number.isInteger(days) && days > 1 ? `mean over ${days} days` : 'mean';
-// Memoized, so a page render for anything else (a fetch in flight) skips the charts.
 const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHover, range }) {
   const { metric, series, layers, scale } = chart, count = model.buckets.length;
   const hovered = hover !== null && hover < count ? hover : null;
@@ -4444,19 +4123,18 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
     if (!(box.width > 0) || !count) return;
     setHover(clamp(Math.round((event.clientX - box.left) / box.width * (count - 1)), 0, count - 1));
   };
-  // Everything but the inspection overlay depends only on the chart's data, the drawing mode and the period control, so it is built once per change of those. Inspecting a bucket then hands React the same elements, and it skips the legend, totals, axes, gridlines and paths entirely; only the crosshair, dots and tooltip follow the bucket.
+  // Keep SVG, axes, and legend elements stable so hover only reconciles the inspection overlay.
   const parts = useMemo(() => {
     const y = value => VIEW_H - value / scale.max * VIEW_H;
     return {
       head: h('div', { className: 'su-chart-head' }, h('h3', null, metric.title), metric.subtitle ? h('span', { className: 'su-sub' }, metric.subtitle) : null,
-      // The space before the period is in the total's own font: inside the smaller label it read narrower than the space after the slash.
+      // Keep the space in the total’s font so it does not look narrower than the space after the slash.
       h('span', { className: 'su-total' }, `${metric.format(chart.total)} `, h('span', { className: 'su-total-label' }, metric.mean ? periodMeanLabel(model.days) : periodTotalLabel(model.days)))),
-      // The unit (amount per bucket) opens the line under the title and the legend fills it from the right.
       sub: h('div', { className: 'su-chart-sub' }, h('span', { className: 'su-yunit' }, metric.mean ? `${metric.unit}, mean per ${model.unit}` : `${metric.unit} / ${model.unit}`),
       h('div', { className: 'su-legend' }, series.length ? series.map(item => pageTipped(`${item.label}: ${metric.format(item.total)} ${metric.mean ? 'on average' : 'total'} in this period`, h('span', { key: item.key, className: 'su-legend-item', 'data-series': item.key },
         h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', { className: 'su-legend-label' }, item.label), h('b', null, metric.format(item.total)))))
         : h('span', { className: 'su-muted' }, 'Nothing in this period'))),
-      // No 0 label, as on the Limits charts: the range control sits under it, and the 0 gridline stays.
+      // The range control occupies the zero label’s space, but the gridline can stay.
       yaxis: h('div', { className: 'su-yaxis', 'aria-hidden': true }, scale.ticks.filter(tick => tick > 0).map(tick => h('span', { key: tick, style: { bottom: `${tick / scale.max * 100}%` } }, metric.format(tick)))),
       svg: h('svg', { viewBox: `0 0 ${VIEW_W} ${VIEW_H}`, preserveAspectRatio: 'none', 'aria-hidden': true },
           model.dayLines.map(index => h('line', { key: `d${index}`, className: 'su-day-grid', x1: bucketX(index, count), x2: bucketX(index, count), y1: 0, y2: VIEW_H })),
@@ -4467,7 +4145,6 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
               h('path', { className: 'su-area', d: layer.area, style: { fill: color, fillOpacity: mode === 'stacked' ? 0.3 : 0.06 } }),
               h('path', { className: 'su-line', d: layer.line, style: { stroke: color } }));
           })),
-      // Every chart has its own x axis and period control, as on the Limits page; the period is one page-wide preference.
       axis: h('div', { className: 'su-axis-row' }, h(AxisRangeControl, { side: 'past', stops: USAGE_RANGE_STOPS, ...range }),
       h('div', { className: 'su-xaxis', 'aria-hidden': true }, model.labelIndexes.map((index, position) => h('span', { key: index, 'data-edge': index === 0 ? 'start' : index === count - 1 ? 'end' : undefined,
         style: { left: `${bucketX(index, count) / VIEW_W * 100}%` } }, model.labels[position]))))
@@ -4492,23 +4169,17 @@ const rateNumber = rate => rate < 10 ? rate.toFixed(1) : String(Math.round(rate)
 function resetTime(seconds, now) {
   return formatAt(seconds, seconds - now < 6 * DAY_S ? { weekday: 'short', hour: 'numeric', minute: '2-digit' } : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
-// Overview of every provider on one scrollable page: one controls bar applies the lookback and window to all charts, then one section per provider, logged-out ones last as a compact row, and the shared footnotes once at the bottom. The past and future ranges are set beside each chart's x axis but are page-wide too: a change applies to every chart of the same window group.
 function LimitsView({ query, prefs, update, toolbar, redeem, unsettled }) {
   const data = query.data;
-  // Countdowns and the Now line follow successful polls rather than a separate timer.
+  // Advance chart time only with a new snapshot so the countdowns and Now line stay consistent with the data.
   const now = useMemo(() => Date.now() / 1000, [query.dataUpdatedAt]);
   const providers = useMemo(() => limitsProviderOrder(data?.providers || []), [data]);
   const active = useMemo(() => providers.filter(item => item.auth !== 'logged_out'), [providers]);
-  // Each provider's windows are gathered from its accounts and whole history once per data snapshot, then serve both the shared selector and the provider's own fallback on every render.
   const catalogs = useMemo(() => new Map(active.map(provider => [provider, windowCatalog(provider)])), [active]);
   const windows = useMemo(() => sharedWindowCatalog(active, catalogs), [active, catalogs]);
   const selected = chartWindow(windows, prefs.window);
-  // Stable per provider id, so a section's toggle callback survives polls.
   const setExpanded = useCallback((id, open) => update(previous => ({ accounts: { ...previous.accounts, [id]: open } })), [update]);
-  // Merged into the stored ranges, so a change on one chart never resets another group or side chosen elsewhere.
   const setRange = useCallback((group, side, hours) => update(previous => ({ range: { ...previous.range, [group]: { ...previous.range[group], [side]: hours } } })), [update]);
-  // The controls stay put above the scrolling sections, so they remain reachable however far down the page is read.
-  // The lookback is edited from each chart's averaging label rather than this bar; it is still one shared preference.
   const setLookback = useCallback(lookback => update({ lookback }), [update]);
   const controls = h('div', { className: 'su-top' }, h('header', { className: 'su-header su-limits-controls' },
     windows.length > 1 ? h(Segmented, { label: 'Window', sizing: 'content', options: windowOptions(windows), value: selected.key, onChange: value => update({ window: value }) }) : null,
@@ -4520,23 +4191,21 @@ function LimitsView({ query, prefs, update, toolbar, redeem, unsettled }) {
       providers.length ? null : h(UsageState, null, 'No subscription limits recorded yet.'),
       providers.map(provider => {
         if (provider.auth === 'logged_out') return h(LoggedOutProvider, { key: provider.provider, provider });
-        // Each section gets only the preference values it draws, so unfolding one provider's accounts does not re-render every other provider's chart.
+        // Pass only this section’s preferences so another provider’s fold does not defeat memoization.
         const windowKey = chartWindow(catalogs.get(provider), selected?.key)?.key ?? null, range = windowKey ? prefs.range[rangeGroup(windowKey)] : null;
         return h(ProviderLimits, { key: provider.provider, provider, windowKey, lookback: prefs.lookback, verdictWindow: prefs.window, past: range?.past, future: range?.future, now, expanded: prefs.accounts[provider.provider] === true, setExpanded, setRange, setLookback, redeem, unsettled });
       }),
       h(LimitsFootnotes, { providers: active, sampler: data.sampler, now }))));
 }
-// Hermes knows the provider but has no usable credential, so there is nothing to sample or project: one muted row instead of a chart.
 function LoggedOutProvider({ provider }) {
   return h('section', { className: 'su-provider-limits su-logged-out', 'data-provider': provider.provider, 'data-auth': 'logged_out' },
     h('div', { className: 'su-logged-out-row', role: 'status' }, providerMark(provider.provider),
       h('span', { className: 'su-logged-out-text' }, `${provider.label || provider.provider} · logged out in Hermes — sign in to track limits`),
       provider.auth_reason ? h('span', { className: 'su-muted su-logged-out-reason' }, provider.auth_reason) : null));
 }
-// Memoized: its props only change with the data, the clock, the preferences it draws, its own fold or the window, so a page render for anything else (the toolbar's fetching state, the preference echo, another provider's fold) skips the charts.
 const ProviderLimits = memo(function ProviderLimits({ provider, windowKey, lookback, verdictWindow, past, future, now, expanded, setExpanded, setRange, setLookback, redeem, unsettled }) {
   const name = provider.label || provider.provider;
-  // The verdict always looks a week ahead whatever range the chart shows, so it reads the same as the sidebar footer.
+  // Use the sidebar’s verdict preferences, not the chart’s range, so both verdicts agree.
   const verdict = useMemo(() => limitsVerdict(provider, { lookback, window: verdictWindow }, now), [provider, lookback, verdictWindow, now]);
   return h('section', { className: 'su-provider-limits', 'data-provider': provider.provider, style: { '--su-color': providerHueColor(provider.provider) } },
     h('h2', { className: 'su-provider-head' }, providerMark(provider.provider), h('span', null, name)),
@@ -4544,11 +4213,9 @@ const ProviderLimits = memo(function ProviderLimits({ provider, windowKey, lookb
       : h(UsageState, null, 'No limit windows reported for this provider.'),
     h(AccountsDisclosure, { provider, windowKey, now, open: expanded, onToggle: open => setExpanded(provider.provider, open), redeem, unsettled }));
 });
-// Per-account rows (plan, priority, banked resets, window bars) are detail under each chart, folded until asked for; the fold is remembered per provider.
-// The fold is a card whose whole header row is the toggle and which holds the account cards once open: a bare text toggle was easy to miss under the chart.
+// A bare text toggle was easy to miss beneath the chart.
 function AccountsDisclosure({ provider, windowKey, now, open, onToggle, redeem, unsettled }) {
   const id = `su-accounts-${provider.provider.replace(/[^A-Za-z0-9_-]/g, '_')}`, count = provider.accounts.length;
-  // While folded, the account names preview what the card holds; once open, the cards themselves name them.
   const names = open ? '' : provider.accounts.map(account => account.label || account.id).join(' · ');
   return h('div', { className: 'su-accounts-group', 'data-open': open },
     h('button', { type: 'button', className: 'su-disclosure', 'aria-expanded': open, 'aria-controls': open ? id : undefined, 'aria-label': `Accounts (${count})`, onClick: () => onToggle(!open) },
@@ -4559,64 +4226,58 @@ function AccountsDisclosure({ provider, windowKey, now, open, onToggle, redeem, 
       count ? provider.accounts.map(account => h(LimitAccount, { key: account.id, provider: provider.provider, account, selected: windowKey, now, redeem, unsettled }))
         : h(UsageState, null, 'No accounts in this provider pool.')) : null);
 }
-// Shared notes once under every section: how the samples and projections work, what a unit is, and which capacities are guessed.
 function LimitsFootnotes({ providers, sampler, now }) {
   const unknown = providers.flatMap(provider => provider.accounts.filter(account => planUnknown(provider.provider, account.plan)).map(account => `${account.label || account.id} (${planLabel(provider.provider, account.plan) || 'no plan reported'})`));
   return h('div', { className: 'su-footnotes' }, h(SamplerInfo, { sampler, now }),
     unknown.length ? h('p', { className: 'su-footnote su-assumption' }, `* Capacity unknown for ${unknown.join(', ')}: not counted in the pool.`) : null);
 }
-// Longest lookback on the left: moving left reaches further into the past. The native value is the visual position (0 = 30d), so arrow keys follow the visual direction (Right = shorter); the preference itself stores hours, never the position.
 export const lookbackPosition = hours => { const index = LOOKBACK_STOPS.indexOf(hours); return LOOKBACK_STOPS.length - 1 - (index < 0 ? LOOKBACK_STOPS.indexOf(USAGE_DEFAULTS.lookback) : index); };
 export const lookbackAtPosition = position => LOOKBACK_STOPS[LOOKBACK_STOPS.length - 1 - clamp(Math.round(Number(position)) || 0, 0, LOOKBACK_STOPS.length - 1)];
 function LookbackSlider({ hours, onChange }) {
   const last = LOOKBACK_STOPS.length - 1, position = lookbackPosition(hours);
-  // The chosen period sits left of the track: the "Average over …" label above names the period actually averaged, which is shorter when there is less history than chosen, so the label alone made the slider look stuck.
+  // Show the requested lookback here because the chart label reports actual coverage, which can be shorter.
   return h('div', { className: 'su-lookback' },
     h('output', { className: 'su-lookback-value', 'aria-hidden': true }, lookbackLabel(hours)),
     h('input', { type: 'range', className: 'su-range', min: 0, max: last, step: 1, value: position, 'aria-label': 'Averaging period', 'aria-valuetext': lookbackLabel(hours),
-      // The track is filled from the thumb to the right end (the averaged period reaching back from now); Chromium has no themeable progress pseudo-element, so the gradient stop is computed from the thumb position.
+      // Chromium has no progress pseudo-element for range inputs, so the gradient has to track the thumb.
       style: { '--su-share': position / last },
       onChange: event => onChange(lookbackAtPosition(event.target.value)) }));
 }
-// The lookback slider pops up under the averaging arrow so the arrow and its label stay visible while they follow the thumb. The popover is anchored at the arrow's Now end, which does not move with the lookback (the label re-centres on every change), and the pencil after the label only toggles it.
-// Radix's end alignment puts the content's outer right edge on the anchor; shifting it right by the padding and border puts the track's right end there instead.
+// Anchor to the fixed Now end because the label moves when the lookback changes.
+// Radix aligns the popover’s outer edge; offset it by the padding and border to align the track instead.
 const LOOKBACK_POPOVER_PAD_PX = 12, LOOKBACK_POPOVER_BORDER_PX = 1;
 function AverageLookback({ toPct, hours, onChange, children }) {
   const [open, setOpen] = useState(false), pencil = useRef(null), escaped = useRef(false);
-  // Desktop's soft-fill secondary button, restated in the plugin CSS at a size that fits the label row (icon-xs alone is 24px).
   const edit = pageTipped('Edit averaging period', h(sdk.Button, { ref: pencil, type: 'button', variant: 'secondary', size: 'icon-xs', className: 'su-lookback-edit', 'aria-label': 'Edit averaging period', 'aria-haspopup': 'dialog', 'aria-expanded': open,
     onClick: () => setOpen(value => !value) }, sdk.icons?.Pencil ? h(sdk.icons.Pencil, { size: 12, 'aria-hidden': true }) : h('span', { 'aria-hidden': true }, '✎')));
   return h(sdk.Popover, { open, onOpenChange: setOpen },
     children(edit),
     h(sdk.PopoverTrigger, { asChild: true }, h('span', { className: 'su-lookback-anchor', 'aria-hidden': true, tabIndex: -1, style: { left: `${toPct}%` } })),
-    // Portalled outside the page and its sections, so the content sets the slider colour itself (the accent, as in the old controls bar); inline style also beats the SDK's default popover width and padding.
+    // The portalled slider does not inherit the page’s color variable.
     h(sdk.PopoverContent, { side: 'bottom', align: 'end', sideOffset: 2, alignOffset: -(LOOKBACK_POPOVER_PAD_PX + LOOKBACK_POPOVER_BORDER_PX), className: 'su-lookback-popover', 'aria-label': 'Averaging period',
       style: { '--su-color': 'var(--ui-accent)', width: 'auto', padding: `6px ${LOOKBACK_POPOVER_PAD_PX}px` },
-      // The pencil sits outside the content: a press on it must toggle rather than dismiss and immediately reopen.
+      // Without this exception Radix dismisses on the pencil press before its click reopens the popover.
       onInteractOutside: event => { if (pencil.current?.contains(event.target)) event.preventDefault(); },
       onEscapeKeyDown: () => { escaped.current = true; },
-      // The anchor is not focusable, so focus returns to the pencil after Escape; an outside click keeps focus where it landed.
+      // The pencil is the visible trigger; restore focus there on Escape without stealing focus from an outside click.
       onCloseAutoFocus: event => { event.preventDefault(); if (escaped.current) pencil.current?.focus(); escaped.current = false; } },
       h(LookbackSlider, { hours, onChange })));
 }
-// One dimension line under the plot, with arrowheads and end ticks drawn at fixed pixel size. A capped end (`startCap`/`endCap` false) has neither: the line simply runs out at the plot edge.
 function MeasureSpan({ fromPct, toPct, startCap = true, endCap = true }) {
   return h('div', { className: 'su-measure-span', 'aria-hidden': true, 'data-start-cap': startCap, style: { left: `${fromPct}%`, width: `${toPct - fromPct}%` } },
     h('span', { className: 'su-measure-line' }),
     startCap ? h(Fragment, null, h('span', { className: 'su-measure-tick', 'data-end': 'start' }), h('svg', { className: 'su-arrow', 'data-end': 'start', viewBox: '0 0 6 8' }, h('path', { d: 'M6,0.5 L0,4 L6,7.5 Z' }))) : null,
     endCap ? h(Fragment, null, h('span', { className: 'su-measure-tick', 'data-end': 'end' }), h('svg', { className: 'su-arrow', 'data-end': 'end', viewBox: '0 0 6 8' }, h('path', { d: 'M0,0.5 L6,4 L0,7.5 Z' }))) : null);
 }
-// Text labels are centered on their span but clamped to their side of Now (with a gap), so the averaging label left of Now and the time-to-empty label right of it can never overlap or leave the plot. Clamping needs the rendered text width, so it runs as a layout effect; before that (and in DOM-less tests) the label is simply centered.
+// Measure in a layout effect so the two labels do not visibly overlap before clamping.
 const MEASURE_GAP_PX = 12;
-// A span shorter than its two arrowheads draws them outside, pointing in (the usual dimensioning convention for tight spans).
 const TIGHT_SPAN_PX = 16;
 function placeMeasureLabels(row) {
   const width = row.getBoundingClientRect().width;
   if (!(width > 0)) return;
-  // Every measurement is read before the writes that depend on it, so the browser lays out once per phase rather than once per element.
+  // Batch geometry reads and writes to avoid a forced layout per label.
   setTight([...row.querySelectorAll('.su-measure-span')], box => box.width);
   const labels = [...row.querySelectorAll('.su-measure-label')].map(label => {
-    // An end-aligned label (the averaging one, whose edit button ends on the arrow's Now end) sits flush against Now instead of keeping the gap; the label on the other side still keeps its own.
     const end = label.dataset.align === 'end';
     const low = Number(label.dataset.low) / 100 * width + (label.dataset.side === 'right' ? MEASURE_GAP_PX : 0);
     const high = Number(label.dataset.high) / 100 * width - (label.dataset.side === 'left' && !end ? MEASURE_GAP_PX : 0);
@@ -4629,7 +4290,6 @@ function placeMeasureLabels(row) {
     label.style.transform = 'none';
   }
 }
-// A span or mark too small for its caps or text is flagged tight; all sizes are read before any flag is written.
 function setTight(nodes, size) {
   const tight = nodes.map(node => size(node.getBoundingClientRect()) < TIGHT_SPAN_PX);
   nodes.forEach((node, index) => { node.dataset.tight = String(tight[index]); });
@@ -4645,9 +4305,8 @@ function MeasureRow({ nowPct, average, empty, lookback, setLookback }) {
     observer.observe(node);
     return () => observer.disconnect();
   }, [nowPct, average?.fromPct, average?.text, empty?.toPct, empty?.text]);
-  // The label box is what gets positioned and clamped; only its text ellipsizes, so a trailing control stays whole.
+  // Ellipsize the text, not the wrapper, to keep the edit control visible.
   const label = (item, side, low, high, control = null) => h('span', { className: 'su-measure-label', 'data-side': side, 'data-low': low, 'data-high': high, 'data-center': (item.fromPct + item.toPct) / 2, 'data-align': control ? 'end' : undefined, style: { left: `${(item.fromPct + item.toPct) / 2}%` } },
-    // The title restores the full text when a narrow plot ellipsizes it.
     pageTipped(item.title || item.text, h('span', { className: 'su-measure-text' }, item.text)), control);
   const averaged = edit => h('div', { className: 'su-measure', 'data-kind': 'average', 'data-seconds': Math.round(average.seconds), role: 'note', 'aria-label': average.title || average.text },
     h(MeasureSpan, { fromPct: average.fromPct, toPct: average.toPct, startCap: !average.clipped }), label(average, 'left', 0, nowPct, edit));
@@ -4657,30 +4316,23 @@ function MeasureRow({ nowPct, average, empty, lookback, setLookback }) {
       h(MeasureSpan, { fromPct: empty.fromPct, toPct: empty.toPct }), label(empty, 'right', nowPct, 100)) : null);
 }
 const rateShort = rate => rate === null ? 'no drain data' : `~${rateNumber(rate)} units / h`;
-// Verdict glyphs, shared by the Limits page and the sidebar footer: an arrow hitting the floor for a pool that runs dry within the week, Tabler clock-x for quota that expires unused, and a muted Tabler alert-triangle when the verdict cannot be computed (no drain data or only stale readings), so a missing glyph always means on track.
 const VERDICT_ICONS = { short: ['ArrowBarToDownTouching', '⤓'], waste: ['ClockX', '⌛'], unknown: ['AlertTriangle', '⚠'] };
-// The glyph carries the severity colour (muted, yellow, orange or red); the verdict text stays neutral.
 const verdictIcon = verdict => Object.hasOwn(VERDICT_ICONS, verdict?.status) ? h('span', { className: 'su-verdict-icon', 'aria-hidden': true, 'data-verdict-icon': verdict.status, 'data-severity': verdict.severity ?? undefined }, icon(...VERDICT_ICONS[verdict.status])) : null;
 function VerdictLine({ verdict, now, windowKey }) {
-  // The verdict always judges the weekly pool; over another window's chart it says so.
   const prefix = verdict.window && verdict.window !== windowKey ? 'Weekly: ' : '';
   return h('p', { className: 'su-verdict', 'data-status': verdict.status, 'data-severity': verdict.severity ?? undefined, 'data-window': verdict.window ?? undefined, role: 'status' }, verdictIcon(verdict), h('span', null, prefix + verdictText(verdict, now)));
 }
-// Tooltips over chart marks list one fact per line; without the SDK tooltip the same lines become a native title.
 const tipLabel = lines => h('span', { style: { display: 'block', textAlign: 'left' } }, lines.map((line, index) => h('span', { key: index, style: { display: 'block' } }, line)));
 const withTip = (lines, node) => typeof sdk.Tip === 'function' ? h(sdk.Tip, { label: tipLabel(lines), side: 'top' }, node) : node;
 const accountName = item => `${item.label}${item.plan_label ? ` · ${item.plan_label}` : ''}`;
 export const resetMarkLines = (item, now) => [accountName(item), `Resets ${resetTime(item.t, now)}`, `+${unitsText(item.gain)} units restored`, ...(item.lost >= 0.05 ? [`${unitsText(item.lost)} units lost at this reset`] : [])];
 const pastResetLines = (item, now) => [accountName(item), `Reset ${resetTime(item.reset_at, now)}`, `+${unitsText(item.gain)} units restored`];
 export const bankedFlagLines = (flag, now) => flag.credits.map(credit => `${credit.label} · banked reset expires ${resetTime(credit.t, now)}`);
-// Labels next to chart marks go right of their mark, or left when that collides or leaves the plot; one that fits nowhere is hidden while its mark and tooltip stay. Dots and flags are obstacles too, so no label covers another account's marker.
 const MARK_LABEL_GAP_PX = 4;
 const boxesOverlap = (box, other, gap) => !(box.right + gap <= other.left || box.left >= other.right + gap || box.bottom <= other.top || box.top >= other.bottom);
-// Flags whose icons would overlap go on rows above each other, each keeping its pole on its own expiry; rows depend on pixel width, so this runs with the label placement on every resize.
 const FLAG_ROW_GAP_PX = 2;
 function placeFlagRows(layer) {
   const flags = [...layer.querySelectorAll('.su-flag')].sort((a, b) => Number(a.dataset.t) - Number(b.dataset.t));
-  // A row only lifts a flag, so every flag is measured on the base row in one layout before rows are assigned.
   for (const flag of flags) flag.style.setProperty('--su-flag-row', '0');
   const boxes = flags.map(flag => flag.getBoundingClientRect()), rows = [];
   flags.forEach((flag, index) => {
@@ -4698,14 +4350,13 @@ function placeMarkLabels(layer) {
   placeFlagRows(layer);
   setTight([...layer.querySelectorAll('.su-waste')], box => box.height);
   const obstacles = [...layer.querySelectorAll('.su-reset-dot, .su-flag')].map(node => node.getBoundingClientRect()), placed = [];
-  // Waste labels are placed first: what expires matters more than what a reset restores, so it keeps the better spot.
+  // Give loss labels first choice of space because expiring quota is more actionable than restored quota.
   const labels = [...layer.querySelectorAll('.su-waste-text'), ...layer.querySelectorAll('.su-reset-text')];
-  // Labels are positioned absolutely, so one label's side never moves another: every label is measured on its right, then every label on its left, two layouts in all rather than two per label.
+  // Absolute positioning lets all labels be measured on each side in two layouts rather than two per label.
   for (const label of labels) { label.dataset.hidden = 'false'; label.dataset.side = 'right'; }
   const rights = labels.map(label => label.getBoundingClientRect());
   for (const label of labels) label.dataset.side = 'left';
   const lefts = labels.map(label => label.getBoundingClientRect());
-  // The same greedy choice as one label at a time: right first, then left, against the labels placed before it.
   const sides = labels.map((label, index) => {
     for (const [side, box] of [['right', rights[index]], ['left', lefts[index]]]) {
       const inside = box.left >= bounds.left - 0.5 && box.right <= bounds.right + 0.5;
@@ -4715,7 +4366,6 @@ function placeMarkLabels(layer) {
   });
   labels.forEach((label, index) => { label.dataset.side = sides[index] ?? 'right'; label.dataset.hidden = String(sides[index] === null); });
 }
-// Mark the level each account restores with a disc; only the curve connects resets. Past step-ups are quieter: a hollow dot, no label. The label reads ⟳weight +gain: the account's full plan units it returns to, then what that adds to the pool.
 export const resetMarkText = item => `⟳${unitsText(item.weight)} +${unitsText(item.gain)}`;
 function ResetMark({ item, kind, yPct, lines }) {
   const dot = h('span', { className: 'su-reset-dot', role: 'img', 'aria-label': lines.join('. '), title: typeof sdk.Tip === 'function' ? undefined : lines.join('\n') });
@@ -4723,16 +4373,15 @@ function ResetMark({ item, kind, yPct, lines }) {
     withTip(lines, dot),
     kind === 'projected' ? h('span', { className: 'su-reset-text', 'data-side': 'right', 'aria-hidden': true }, resetMarkText(item)) : null);
 }
-// Banked reset credits expiring at one time: a flag above the plot with its pole on the expiry, and ×N when several expire together.
 function BankedFlag({ flag, xPct, now }) {
   const lines = bankedFlagLines(flag, now), count = flag.credits.length;
   return withTip(lines, h('span', { className: 'su-flag', role: 'img', 'aria-label': lines.join('. '), title: typeof sdk.Tip === 'function' ? undefined : lines.join('\n'), 'data-t': Math.round(flag.t), 'data-account': flag.credits.map(item => item.account).join(), 'data-count': count, style: { left: `${xPct(flag.t)}%` } },
     icon('Flag', '⚑'), count > 1 ? h('span', { className: 'su-flag-count', 'aria-hidden': true }, `×${count}`) : null));
 }
-// Everything drawn at a time x over the plot, as HTML so dots, arrowheads and labels keep their pixel size over the stretched SVG: waste measurements (vertical dimension lines from the level before a reset down by the units that expire, in the Now line's neutral colour), reset markers and banked-credit flags.
+// Use HTML overlays so labels and marks retain their pixel size when the SVG stretches.
 function ChartMarks({ waste, resets, past, flags, xPct, start, end, cap, now }) {
   const layer = useRef(null);
-  // Placement depends on where the marks sit and on their label texts (a reset's weight and gain, a waste's loss): the displayed range moves marks without changing them, so it is a dependency of its own (the x mapping callback is new on every render and would place them each time).
+  // Track the range separately: it can move marks without changing their signature, and `xPct` is recreated on every render.
   const signature = JSON.stringify([waste.map(mark => [mark.t, mark.before, mark.lost]), [...past, ...resets].map(group => [group.t, group.accounts.map(item => [item.id, item.base, item.gain, item.weight])]), flags.map(flag => [flag.t, flag.credits.map(item => item.account).join()]), cap]);
   useLayoutEffect(() => {
     const node = layer.current;
@@ -4763,7 +4412,6 @@ function ChartMarks({ waste, resets, past, flags, xPct, start, end, cap, now }) 
     }),
     flags.map(flag => h(BankedFlag, { key: Math.floor(flag.t / 60), flag, xPct, now })));
 }
-// One end of the x axis: an arrow button either side of a dashed crease, together reading as an unfold glyph. Each arrow moves that end of the axis its own way, so on the past side ← reaches further back and on the future side → projects further ahead; the arrow past the last stop is disabled.
 function AxisRangeControl({ side, hours, stops, onChange }) {
   const index = Math.max(0, stops.indexOf(hours)), past = side === 'past';
   const step = delta => stops[index + delta] ?? null;
@@ -4777,29 +4425,24 @@ function AxisRangeControl({ side, hours, stops, onChange }) {
     h('span', { className: 'su-axis-crease', 'aria-hidden': true }, icon('UnfoldCrease', '┆')),
     past ? arrow('right', -1, 'Shortest past shown') : arrow('right', 1, 'Longest projection shown'));
 }
-// A range change glides instead of jumping: one animation-frame loop moves the visible time window from the old range to the new one. The SVG follows through its viewBox, because a CSS scale would thicken its non-scaling strokes (measured: a 2px vertical line drew 6px at scale 3), and every HTML mark, the Now line and the axis labels slide with `translate`, which costs no layout. The measurement row's arrows and labels follow the same mapping. Each frame only sets one attribute and a few dozen translates; nothing re-renders.
+// CSS scaling made a 2px non-scaling SVG stroke render at 6px at 3×, so animate the viewBox instead.
 const RANGE_MOTION_MS = 220;
 const easeOutCubic = progress => 1 - (1 - progress) ** 3;
-// `drawn` is the time range React drew the chart for: the new range when it grows (drawn on the click), or the wider range still on screen when it shrinks, so the glide zooms in on real content; `onEnd` then asks React to draw the new range, and the next layout effect cancels the glide, which settles it.
 function glideRange(grid, from, to, drawn, onEnd) {
   const frame = globalThis.requestAnimationFrame, cancelFrame = globalThis.cancelAnimationFrame;
   const plot = grid.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg'), span = drawn.end - drawn.start;
   if (!svg || typeof frame !== 'function' || !(span > 0) || !(from.end > from.start) || !(to.end > to.start)) return null;
   const width = plot.getBoundingClientRect().width;
-  // Every glider is positioned by a left percentage of the plot width, so its time follows from it.
   const gliders = [...grid.querySelectorAll('.su-plot > .su-now, .su-plot > .su-empty-dot, .su-marks > *, .su-xaxis > span, .su-measures > .su-lookback-anchor')]
     .map(node => ({ node, share: parseFloat(node.style.left) / 100 })).filter(item => Number.isFinite(item.share));
-  // Screen share of the plot where a share of the drawn range lands in the window being shown.
   const at = (share, start, end) => (drawn.start + share * span - start) / (end - start);
-  // The measurement row glides too: each span's ends follow the time mapping, which also changes its width, so span boxes are set per frame (a handful of small boxes); each label keeps placeMeasureLabels' rule, centred on its span and clamped to its side of Now, with its full text width measured once. Bounds at 0 or 100% are the plot's edges, not times.
+  // Measurement bounds at 0% or 100% are viewport edges, not timestamps to remap during the glide.
   const row = grid.querySelector('.su-measures');
   const spans = row ? [...row.querySelectorAll('.su-measure-span')].map(node => ({ node, left: node.style.left, size: node.style.width, tight: node.dataset.tight, from: parseFloat(node.style.left) / 100, to: (parseFloat(node.style.left) + parseFloat(node.style.width)) / 100 })) : [];
-  // The label wrapper is what placeMeasureLabels positions (its text ellipsizes inside, a trailing edit button stays whole); its unclamped width is the text's full width plus the rest of the wrapper.
   const labels = row ? [...row.querySelectorAll('.su-measure-label')].map(node => {
     const text = node.querySelector('.su-measure-text'), box = node.getBoundingClientRect().width;
     return { node, side: node.dataset.side, end: node.dataset.align === 'end', low: Number(node.dataset.low) / 100, high: Number(node.dataset.high) / 100, center: Number(node.dataset.center) / 100, full: box + (text ? Math.max(0, text.scrollWidth - text.clientWidth) : 0) };
   }) : [];
-  // Should the window ever show past the drawn range's ends, the horizontal gridlines, which hold no data, still stretch over it.
   const gridlines = [...svg.querySelectorAll(':scope > line.su-grid')];
   let shown = { ...from }, handle = 0, started = null, done = false;
   const show = (start, end) => {
@@ -4819,7 +4462,6 @@ function glideRange(grid, from, to, drawn, onEnd) {
       item.node.style.maxWidth = `${room}px`; item.node.style.left = `${item.end ? Math.max(low, high - own) : clamp(center - own / 2, low, Math.max(low, high - own))}px`;
     }
   };
-  // Runs once, after React has drawn the new range when it was not drawn yet. The measurement row remounts whenever the drawn range changes, so a span still in the page has the props it had when captured and gets them back (React only writes styles whose props change); both label layers are then placed again for the final geometry.
   const settle = () => {
     if (done) return;
     done = true; handle = 0; shown = { ...to };
@@ -4834,26 +4476,23 @@ function glideRange(grid, from, to, drawn, onEnd) {
   const step = time => {
     started ??= time;
     const progress = Math.min(1, (time - started) / RANGE_MOTION_MS);
-    // At the end the window is exactly the new range: settle now if it is what React drew, else hold this frame until React draws it.
     if (progress >= 1) { if (onEnd) { show(to.start, to.end); handle = 0; onEnd(); } else settle(); return; }
     const eased = easeOutCubic(progress);
     show(from.start + (to.start - from.start) * eased, from.end + (to.end - from.end) * eased);
     handle = frame(step);
   };
-  // Content entering from beyond the old range is clipped to the plot; marks above it (flags, the Now label) stay visible.
   grid.dataset.gliding = 'true';
   show(from.start, from.end);
   handle = frame(step);
   return { shown: () => shown, cancel: () => { if (handle) cancelFrame?.(handle); settle(); } };
 }
-// Hover lookups binary-search the chart's points, which are already in time order, instead of scanning them on every pointer move.
-// A step series' value at t: the last point at or before t, null before the first.
+// Hover lookups rely on time-sorted points and binary-search them to avoid a scan per pointer move.
 function stepValueAt(points, t) {
   let low = 0, high = points.length;
   while (low < high) { const mid = (low + high) >> 1; if (points[mid].t > t) high = mid; else low = mid + 1; }
   return low ? points[low - 1].value : null;
 }
-// A piecewise-linear series' value at t, null outside it. The segment is the first one ending at or after t, as a forward scan finds it: at a reset's repeated time that is the segment arriving at the reset, before its step up.
+// Projection points repeat timestamps at resets; use the first segment ending there to inspect the pre-reset value.
 function linearValueAt(points, t) {
   let low = 1, high = points.length;
   while (low < high) { const mid = (low + high) >> 1; if (points[mid].t < t) low = mid + 1; else high = mid; }
@@ -4861,12 +4500,11 @@ function linearValueAt(points, t) {
   const a = points[low - 1], b = points[low];
   return b.t === a.t ? b.value : a.value + (b.value - a.value) * (t - a.t) / (b.t - a.t);
 }
-// The pooled chart's plot holds the inspection state, so a pointer move or arrow key redraws only the crosshair and its tooltip; the chart drawn inside it comes in as children that keep their identity until the chart itself changes.
+// Keep inspection state here so pointer moves redraw the crosshair and tooltip without rerendering the chart children.
 function LimitPlot({ start, end, now, nowPct, cap, pastAt, projectedAt, children }) {
   const [hover, setHover] = useState(null);
   const hoverT = hover === null ? null : start + hover * (end - start);
   const hoverValue = hoverT === null ? null : hoverT <= now ? pastAt(hoverT) : projectedAt(hoverT);
-  // Over a mark its own tooltip speaks, so the crosshair and its inline tooltip step aside.
   const move = event => {
     if (event.target?.closest?.('.su-reset-dot, .su-flag, .su-waste')) { setHover(null); return; }
     const box = event.currentTarget.getBoundingClientRect();
@@ -4881,12 +4519,11 @@ function LimitPlot({ start, end, now, nowPct, cap, pastAt, projectedAt, children
       h('div', { className: 'su-tip su-tip-inline', style: hover > 0.6 ? { right: `calc(${100 - hover * 100}% + 10px)` } : { left: `calc(${hover * 100}% + 10px)` } },
         `${formatAt(hoverT, { weekday: 'short', hour: 'numeric', minute: '2-digit' })} · ${unitsText(hoverValue)} units left${hoverT > now ? ' (projected)' : ''}`)));
 }
-// "Business: 20, Pro 100: 100": what each account adds to the pool's capacity, an asterisk marking a guessed one.
 function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, setLookback, onRange }) {
   const lookbackS = lookback * HOUR_S, providerId = provider.provider, stops = LIMITS_RANGE_STOPS[rangeGroup(windowKey)];
   const target = { past: range.past * HOUR_S, future: range.future * HOUR_S }, targetKey = `${windowKey}|${range.past}|${range.future}`;
   const grid = useRef(null), glide = useRef({ last: null, run: null });
-  // What the chart is drawn for, in seconds before and after Now. A grown range is drawn on the click. A shrunk one keeps the wider range on screen drawn while the glide zooms in, and is drawn once at its end. The change is derived while rendering (React's adjust-state-during-render pattern), so the click still renders once.
+  // Keep the wider drawing during the glide so zooming never reveals missing data; deriving it during render avoids an extra commit.
   const [drawn, setDrawn] = useState(() => ({ key: targetKey, windowKey, ...target }));
   let view = drawn;
   if (drawn.key !== targetKey) {
@@ -4901,7 +4538,6 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
   const past = useMemo(() => pooledHistory(samples), [samples]);
   const projection = useMemo(() => projectPool(provider.accounts, provider.history, windowKey, now, horizonS, { lookbackS, provider: providerId, samples }), [provider, windowKey, now, horizonS, lookbackS, providerId, samples]);
   const start = now - view.past, end = now + view.future, targetStart = now - target.past, targetEnd = now + target.future;
-  // Only a past or future change of the same window glides; a poll moving Now, a window switch or reduced motion redraw at once. An interrupted glide restarts from the window it was showing.
   useLayoutEffect(() => {
     const record = glide.current, last = record.last, running = record.run, node = grid.current;
     const from = running ? running.shown() : last && { start: last.start, end: last.end };
@@ -4911,7 +4547,6 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
       const key = targetKey, final = { key, windowKey, ...target };
       record.run = glideRange(node, from, { start: targetStart, end: targetEnd }, { start, end }, held ? () => setDrawn(current => current.key === key ? final : current) : null);
     }
-    // A wider drawing with no glide left to show it (a poll or a cancelled glide) gives way to the range at once.
     if (!record.run && held) setDrawn({ key: targetKey, windowKey, ...target });
   }, [start, end, targetStart, targetEnd, windowKey, targetKey]);
   useEffect(() => () => glide.current.run?.cancel(), []);
@@ -4919,14 +4554,13 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
   const resets = useMemo(() => resetMarkers(projection, now, end), [projection, now, end]);
   const pastResets = useMemo(() => pastResetMarkers(provider.accounts, samples, start, now, providerId, past), [provider, samples, start, now, providerId, past]);
   const flags = useMemo(() => bankedFlags(provider.accounts, now, end), [provider, now, end]);
-  // The axis tops out at the pool's capacity in units (or above it if an older reading held more, e.g. before a plan change).
+  // An older reading can exceed today’s capacity after a plan change.
   const cap = Math.max(projection.capacity || BASE_PLAN_UNITS, ...past.map(point => point.value));
   const ticks = unitTicks(cap);
   const axis = useMemo(() => { const midnights = localMidnights(start, end), times = timeAxisTicks(start, end, undefined, 10, midnights); return { ...times, labels: axisLabels(times.times, undefined, times.resolution), midnights }; }, [start, end]);
   const x = t => (t - start) / (end - start) * VIEW_W, y = value => VIEW_H - value / cap * VIEW_H;
   const pastAt = t => stepValueAt(past, t);
   const projectedAt = t => linearValueAt(projection.points, t);
-  // The past is a step series (each reading holds until the next) from the axis start, or the first reading after it, to Now.
   const initial = pastAt(start), inside = past.filter(point => point.t > start && point.t <= now);
   const sequence = initial !== null ? [{ t: start, value: initial }, ...inside] : inside;
   let pastLine = null, pastArea = null;
@@ -4937,18 +4571,16 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
   const projectedLine = projection.points.map((point, index) => `${index ? 'L' : 'M'}${x(point.t).toFixed(2)},${y(point.value).toFixed(2)}`).join(' ');
   const projectedArea = `${projectedLine} V${VIEW_H} H${x(now).toFixed(2)} Z`;
   const nowPct = x(now) / VIEW_W * 100;
-  // A pool with no readings is unknown rather than empty, so only a measured pool gets a time to empty.
+  // Zero modeled capacity is not proof that the pool is empty.
   const emptyAt = projection.capacity > 0 ? firstEmpty(projection.points) : null;
   const emptyPct = emptyAt === null ? null : x(emptyAt) / VIEW_W * 100;
   const emptyText = emptyAt === null ? null : emptyAt - now < 60 ? 'Empty now' : `Empty in ${formatDurationShort(emptyAt - now)} · ${resetTime(emptyAt, now)}`;
   const emptyMeasured = emptyPct !== null && emptyPct - nowPct > 0.05;
-  // The averaged period spans the time the rate is actually based on: the requested lookback, or only the covered time when the history holds less (the arrow must not claim 7d for a rate measured over 16 minutes). When it reaches back past the plot it is cut at the plot edge without a left arrowhead, since its true start is not on the chart.
   const averageS = projection.partial ? projection.coveredS : lookbackS;
   const averageClipped = now - averageS < start, averagePct = averageClipped ? 0 : x(now - averageS) / VIEW_W * 100;
   const averageText = `Average over ${projection.partial ? coverageText(averageS) : lookbackLabel(lookback)} · ${rateShort(projection.rate)}`;
   const average = nowPct - averagePct > 0.05 ? { fromPct: averagePct, toPct: nowPct, clipped: averageClipped, text: averageText, seconds: averageS,
     title: projection.partial ? `${averageText} (all the data in the last ${lookbackLabel(lookback)})` : averageText } : null;
-  // The averaged drain drawn backwards: from the units left at Now, rising at the average rate over the averaged period, so the slope the label quotes can be read against the past curve. Cut at the plot edge and at the axis bounds.
   let trendLine = null;
   if (average && projection.capacity > 0 && Number.isFinite(projection.rate)) {
     const perS = projection.rate / HOUR_S, valueAt = t => projection.current + perS * (now - t);
@@ -4957,19 +4589,17 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
     if (bound !== null && (valueAt(from) - bound) * Math.sign(perS) > 0) from = now - (bound - projection.current) / perS;
     if (from < now) trendLine = `M${x(from).toFixed(2)},${y(valueAt(from)).toFixed(2)} L${x(now).toFixed(2)},${y(projection.current).toFixed(2)}`;
   }
-  // Reset times now show as markers in the chart; the notes keep only what the chart cannot show.
   const notes = [
     projection.nextReset ? null : h('span', { key: 'none' }, 'No reset time reported'),
     emptyText && !emptyMeasured ? h('span', { key: 'empty', className: 'su-empty-note' }, emptyText) : null,
     projection.unknownAccounts.length ? h('span', { key: 'unknown' }, `${projection.unknownAccounts.length} account${projection.unknownAccounts.length === 1 ? '' : 's'} without a reading left out of the pool`) : null].filter(Boolean);
   return h('div', { className: 'su-chart su-pooled', 'data-window': windowKey, 'data-past': range.past, 'data-future': range.future, 'data-capacity': projection.capacity, role: 'group', 'aria-label': `${provider.label || providerId} pooled remaining quota` },
     h('div', { className: 'su-headline' },
-      // Without any account reading, or with only accounts whose plan capacity is unknown, the pool is unknown, not empty.
       h('span', { className: 'su-pool' }, projection.capacity ? unitsText(projection.current) : '—'),
       pageTipped(PLAN_UNITS_NOTE, h('span', { className: 'su-capacity' }, projection.capacity ? `/ ${unitsText(projection.capacity)} units` : projection.members.length ? 'capacity unknown' : 'no account readings yet'))),
     verdict ? h(VerdictLine, { verdict, now, windowKey }) : null,
     h('div', { className: 'su-limits-grid', ref: grid },
-      // No unit caption (the headline already says units) and no 0 label, which would sit on the past range control under it; the 0 gridline stays.
+      // The zero tick label would overlap the past-range control; keep only its gridline.
       h('div', { className: 'su-yaxis su-yaxis-tall', 'aria-hidden': true }, ticks.filter(tick => tick > 0).map(tick => h('span', { key: tick, style: { bottom: `${tick / cap * 100}%` } }, unitsText(tick)))),
       h(LimitPlot, { start, end, now, nowPct, cap, pastAt, projectedAt },
         h('svg', { viewBox: `0 0 ${VIEW_W} ${VIEW_H}`, preserveAspectRatio: 'none', 'aria-hidden': true },
@@ -4989,21 +4619,18 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
         return h('span', { key: t, 'data-edge': share < 3 ? 'start' : share > 97 ? 'end' : undefined, style: { left: `${share}%` } }, axis.labels[index]);
       })),
       h(AxisRangeControl, { side: 'future', hours: range.future, stops, onChange: hours => onRange('future', hours) }),
-      // Keyed by the drawn range, so a redraw at the end of a glide gets fresh nodes rather than ones the glide restyled.
+      // Remount after a range change because React does not rewrite imperatively changed styles whose prop values stayed the same.
       h(MeasureRow, { key: `${view.past}|${view.future}`, nowPct, average, empty: emptyMeasured ? { fromPct: nowPct, toPct: emptyPct, text: emptyText } : null, lookback, setLookback })),
     notes.length ? h('div', { className: 'su-chart-foot' }, h('div', { className: 'su-chart-notes' }, notes)) : null);
 }
 function Badge({ tone, title, children }) { return pageTipped(title, h('span', { className: 'su-badge', 'data-tone': tone }, children)); }
-// One pill split in two: the subject keeps the plain badge look and the detail half carries the colour.
 function SplitBadge({ kind, tone, title, subject, detail }) {
   return pageTipped(title, h('span', { className: 'su-badge su-badge-split', 'data-badge': kind }, h('span', null, subject), h('span', { className: 'su-badge-half', 'data-tone': tone }, detail)));
 }
 function LimitAccount({ provider, account, selected, now, redeem, unsettled }) {
-  // While a reset button is hovered or focused, the bars it would refill show what it gives back, hatched in the bar's own colour: `preview` maps a window to the percentage that reset would add.
   const [preview, setPreview] = useState(null);
   const setPreviewing = useCallback(on => setPreview(on ? () => codexResetGain : null), []);
   const windows = [...account.windows].sort((a, b) => windowRank(a.key) - windowRank(b.key) || a.key.localeCompare(b.key));
-  // The plan label and the capacity this account adds to the pool in the selected window; T3 Code's names, not the raw enum.
   const label = planLabel(provider, account.plan), units = planWeight(provider, account.plan, selected || 'weekly'), unknown = planUnknown(provider, account.plan);
   return h('div', { className: 'su-account', 'data-account': account.id },
     h('div', { className: 'su-account-head' },
@@ -5021,29 +4648,25 @@ function LimitAccount({ provider, account, selected, now, redeem, unsettled }) {
     h(BankedResets, { provider, account, windows, now, redeem, unsettled: unsettled?.has(JSON.stringify([provider, account.id])) === true, setPreviewing }),
     h(LimitResets, { provider, account, windows, now, redeem, unsettled: unsettled?.has(JSON.stringify([provider, account.id])) === true, setPreview }));
 }
-// OpenAI lets a banked reset be redeemed manually once any allowance it covers has less than 80% left (help.openai.com/en/articles/20001498). The account-wide windows shown are exactly the covered ones (weekly on Pro, 5-hour and weekly on Plus/Business), so the rule applies to the whole account. Codex's own applicable_available_count follows the assistant's stricter 10% rule and would call a manually redeemable reset unusable.
+// OpenAI allows manual redemption below 80% in any covered account-wide window; `applicable_available_count` uses the assistant’s stricter 10% threshold (help.openai.com/en/articles/20001498).
 const BANKED_REDEEM_BELOW_PERCENT = 80;
 export function bankedRedeemable(windows) {
-  // One known allowance below the threshold is enough; claiming every one is at or above it needs every account-wide reading.
   const account = windows.filter(win => win.scope !== 'model');
   if (account.some(win => Number.isFinite(win.remaining_percent) && win.remaining_percent < BANKED_REDEEM_BELOW_PERCENT)) return true;
   return account.length && account.every(win => Number.isFinite(win.remaining_percent)) ? false : null;
 }
-// The window a redeemed reset is judged by: weekly, because once it is empty what is left of the 5-hour window has no value; plans without one fall back to their longest account-wide window instead.
+// Use the weekly allowance to value a reset because exhausting it makes any remaining five-hour quota unusable.
 export function redeemWindow(windows) {
   const account = (windows || []).filter(win => win.scope !== 'model');
   return account.find(win => win.key === 'weekly') || [...account].sort((a, b) => (b.window_seconds ?? 0) - (a.window_seconds ?? 0))[0] || null;
 }
-// What one redeemed reset loses: the share of that window still left now, which expires unused like at a normal reset, and the units it stands for on this plan.
 export function redeemLoss(provider, account, windows, win = redeemWindow(windows)) {
   if (!win || !Number.isFinite(win.remaining_percent)) return win ? { win, percent: null, units: null } : null;
   const percent = clamp(Math.round(win.remaining_percent), 0, 100);
   return { win, percent, units: planWeight(provider, account.plan, win.key) * percent / 100 };
 }
-// Statuses from the backend's redeem route (Hermes's own outcome codes): the reasons a confirmed reset did not happen, or null when it did.
 const UNCONFIRMED_REDEEM = 'Codex could not confirm the reset. Refresh to check whether it was spent.';
 const UNCONFIRMED_ANTHROPIC = 'Anthropic could not confirm the reset. Refresh to check whether it was used.';
-// Anthropic's claim outcomes (and the backend's own reasons for sending nothing): the reason a confirmed reset did not happen, or null when it did.
 const ANTHROPIC_FAILURES = {
   not_limited: 'Anthropic refused: this reset only works once you reach a limit it refills. It was not used.',
   cooldown: 'Anthropic asks to wait before using another reset. It was not used; try again in a minute.',
@@ -5060,7 +4683,6 @@ export function redeemFailure(result, provider = 'openai-codex') {
   if (status === 'no_credit' || status === 'no_credits_banked') return 'Codex reports no banked reset on this account.';
   return UNCONFIRMED_REDEEM;
 }
-// One line per banked reset credit under the account's bars, soonest expiry first (a credit expiring within a day turns orange, its countdown grey like the bars' reset times), and on their right one button spanning the list: Codex picks the credit, so the action belongs to the account, not to a line.
 const bankedCreditLine = (credit, index, now) => h('li', { key: `${credit.expires_at}:${index}`, className: 'su-banked-credit', 'data-soon': credit.expires_at !== null && credit.expires_at - now < DAY_S },
   credit.expires_at === null ? 'Banked reset · no expiry reported' : [`Banked reset · expires ${resetTime(credit.expires_at, now)} `, h('span', { key: 'in', className: 'su-banked-in' }, `in ${formatDurationShort(credit.expires_at - now)}`)]);
 function BankedResets({ provider, account, windows, now, redeem, unsettled = false, setPreviewing }) {
@@ -5079,23 +4701,18 @@ function BankedResets({ provider, account, windows, now, redeem, unsettled = fal
       confirmLabel: 'Use reset', busyLabel: 'Using reset…', doneLabel: 'Reset used', destructive: !!loss?.percent,
       onConfirm: () => redeem(provider, account.id, opened.current) }, h(RedeemLoss, { loss })) : null);
 }
-// Usable: an outline in the success green. Refused: still names the reset, but dashed and padlocked so it reads as unavailable rather than dangerous, with the scope of the refusal (every bar) on a second line.
 function RedeemButton({ usable, unsettled, onClick, setPreviewing }) {
-  // While an earlier attempt's outcome is unknown the reset is unavailable for another reason than the 80% rule, so the lock keeps the attempt's own message instead of that rule.
   if (unsettled) return pageTipped(UNCONFIRMED_REDEEM, h('button', { type: 'button', className: 'su-redeem-use', 'data-state': 'locked', 'aria-disabled': true },
     h('span', { className: 'su-redeem-use-row' }, icon('TicketLocked', '⊘'), 'Use one')));
   if (usable === false) return pageTipped(`Codex only accepts a banked reset once an allowance has less than ${BANKED_REDEEM_BELOW_PERCENT}% left; every one here has ${BANKED_REDEEM_BELOW_PERCENT}% or more.`,
     h('button', { type: 'button', className: 'su-redeem-use', 'data-state': 'locked', 'aria-disabled': true },
       h('span', { className: 'su-redeem-use-row' }, icon('TicketLocked', '⊘'), 'Use one'), h('small', null, `all ≥${BANKED_REDEEM_BELOW_PERCENT}% left`)));
   return pageTipped('Use one banked reset now. Codex picks which credit is spent.', h('button', { type: 'button', className: 'su-redeem-use', 'data-state': usable ? 'usable' : 'unknown', 'aria-haspopup': 'dialog', onClick,
-    // A Codex reset refills every account-wide window; a locked one (above) gives nothing back, so it previews nothing.
     onPointerEnter: () => setPreviewing?.(true), onPointerLeave: () => setPreviewing?.(false), onFocus: () => setPreviewing?.(true), onBlur: () => setPreviewing?.(false) },
     h('span', { className: 'su-redeem-use-row' }, icon('Ticket', '◇'), 'Use one')));
 }
-// The confirmation's only content: how much of the weekly allowance the reset throws away, as a figure and as a bar whose hatched part is lost and whose plain part is restored.
-// What a Codex reset gives back: every account-wide window refills.
 export const codexResetGain = win => win.scope === 'model' || !Number.isFinite(win.remaining_percent) ? 0 : 100 - clamp(win.remaining_percent, 0, 100);
-// What one Anthropic reset gives back on one window, as Claude Code reads a grant: the limits it clears refill, and a Fable reset refills Fable's own window and gives back only what Fable took of the weekly one.
+// A Fable reset restores only its share of account-wide weekly usage; `weeklyShare` is in percentage points of that allowance.
 const RESET_KIND_CLEARS = { session: ['five_hour'], weekly: ['seven_day'], full: ['five_hour', 'seven_day'], fable: [] };
 export function anthropicResetGain(grant, win, weeklyShare = null) {
   if (!grant || !Number.isFinite(win?.remaining_percent)) return 0;
@@ -5109,14 +4726,12 @@ export function anthropicResetGain(grant, win, weeklyShare = null) {
   const clears = grant.clears.length ? grant.clears : RESET_KIND_CLEARS[grant.kind] || [];
   return claim !== null && clears.includes(claim) ? missing : 0;
 }
-// The window a confirmation weighs an Anthropic reset by: Fable's own window for a Fable reset, the 5-hour one for a 5-hour reset, else the weekly one.
 export function resetWindow(grant, windows) {
   const find = test => (windows || []).find(test) || null;
   if (grant.kind === 'fable') return find(win => win.scope === 'model' && win.model === 'fable') || find(win => win.key === 'weekly');
   if (grant.kind === 'session') return find(win => win.key === 'five_hour');
   return find(win => win.key === 'weekly');
 }
-// Why Anthropic would refuse a reset now, as Claude Code words it: the short line under the padlocked button, like Codex's `all ≥80% left`, and the tip's sentence.
 const RESET_UNUSABLE = {
   needs_limit: ['at a limit only', 'Anthropic accepts this reset only once you reach a limit it refills.'],
   cooldown: ['wait a minute', 'Anthropic asks to wait a moment before using another reset.'],
@@ -5125,7 +4740,6 @@ const RESET_UNUSABLE = {
   cannot_clear: ['does not refill yours', 'This reset does not refill the limit you have reached.']
 };
 const RESET_UNUSABLE_DEFAULT = ['not accepted now', 'Anthropic does not accept this reset right now.'];
-// One line per Anthropic limit reset under the account's bars, formatted like Codex's banked resets, each with its own Use button the height of its line: unlike Codex, Anthropic spends the reset named.
 function LimitResets({ provider, account, windows, now, redeem, unsettled = false, setPreview }) {
   const grants = (account.reset_grants?.grants || []).filter(grant => grant.ends_at === null || grant.ends_at > now);
   if (provider !== 'anthropic' || !grants.length) return null;
@@ -5140,7 +4754,6 @@ function LimitResetLine({ provider, account, grant, windows, now, redeem, unsett
   const locked = unsettled || !grant.usable;
   const preview = on => setPreview?.(on && !locked ? () => win => anthropicResetGain(grant, win, weeklyShare) : null);
   const [short, why] = RESET_UNUSABLE[grant.reason] ?? RESET_UNUSABLE_DEFAULT;
-  // Locked exactly as Codex's button is: padlocked and dashed, the reason on a second line; while an earlier attempt's outcome is unknown, that attempt's message instead.
   const button = unsettled
     ? pageTipped(UNCONFIRMED_ANTHROPIC, h('button', { type: 'button', className: 'su-redeem-use', 'data-state': 'locked', 'aria-disabled': true }, h('span', { className: 'su-redeem-use-row' }, icon('TicketLocked', '⊘'), 'Use one')))
     : locked ? pageTipped(why, h('button', { type: 'button', className: 'su-redeem-use', 'data-state': 'locked', 'aria-disabled': true },
@@ -5178,7 +4791,7 @@ function LimitWindowRow({ win, now, selected, gain = 0 }) {
     pageTipped(win.label || win.key, h('span', { className: 'su-window-label' }, win.label || win.key)),
     pageTipped(pace === null ? summary : `${summary}. The tick marks where an even spend would be.`, h('div', { className: 'su-bar', role: 'img', 'aria-label': summary },
       h('span', { className: 'su-bar-track' }),
-      // Under the fill, so the fill's rounded end sits on the green rather than leaving a notch.
+      // Overlap the preview under the fill so their rounded ends do not leave a notch.
       gain > 0 && remaining !== null && remaining < 100 ? h('span', { className: 'su-bar-gain', 'data-gain': Math.round(Math.min(gain, 100 - remaining)), style: { left: 0, width: `${Math.min(100, remaining + gain)}%` } }) : null,
       remaining ? h('span', { className: 'su-bar-fill', style: { width: `${remaining}%` } }) : null,
       pace === null ? null : h('span', { className: 'su-pace', style: { left: `clamp(1px, ${pace}%, calc(100% - 1px))` } }))),
@@ -5192,7 +4805,6 @@ function SamplerInfo({ sampler, now }) {
   return h('p', { className: 'su-footnote' }, `${parts.join(' · ')}. Projections assume the pooled drain averaged over the selected period continues and accounts are used in pool priority order. ${PLAN_UNITS_NOTE}`,
     sampler.last_error ? h('span', { className: 'su-error', role: 'alert' }, ` Last sampler error: ${sampler.last_error}`) : null);
 }
-// The page renders in the workspace pane, outside the sidebar stylesheet, so it carries its own theme-variable styles.
 const USAGE_CSS = `
 .su{position:relative;isolation:isolate;box-sizing:border-box;display:flex;flex-direction:column;height:100%;overflow:hidden;font:12px/1.45 var(--font-sans,inherit);color:var(--ui-text-primary)}
 /* The top bar sits outside the scrolling pane. Both reserve the same scrollbar gutter, so the centred bar and sections share their edges whether or not the page overflows. */
@@ -5396,14 +5008,13 @@ export default {
     let disposed = false, pending = null;
     const sound = createSoundPlayer();
     const controller = createController(ctx);
-    // Desktop's Mute interface sounds silences automatic cues; this is one.
     const attention = cues => { const choice = readCompletionSound(ctx); if (choice !== 'none' && !readNativeSound()?.muted) for (let cue = 0; cue < cues; cue++) void sound.queue(choice); };
     ctx.register({ id: 'sidebar', area: 'panes', title: 't3sidebar', order: 0,
       data: { placement: 'left', width: '290px' }, render: () => h(HermesT3Sidebar, { ctx, controller, onAttention: attention }) });
     ctx.registerSettingsPage({ id: 'settings', title: 'T3 sidebar', icon: 'layout-sidebar-left', render: () => h(Settings, { ctx, sound }) });
     ctx.register({ id: 'usage', area: sdk.ROUTES_AREA ?? 'routes', title: 'Usage', data: { path: USAGE_ROUTE }, render: () => h(UsagePage, { ctx, view: 'usage' }) });
     ctx.register({ id: 'limits', area: sdk.ROUTES_AREA ?? 'routes', title: 'Limits', data: { path: LIMITS_ROUTE }, render: () => h(UsagePage, { ctx, view: 'limits' }) });
-    // Browsers start audio suspended until a gesture; Desktop clients without tracked listeners just rely on Electron's autoplay.
+    // Electron chat windows permit autoplay, so an older SDK can work without a tracked unlock listener.
     if (typeof ctx.addEventListener === 'function' && typeof window !== 'undefined') for (const type of ['pointerdown', 'keydown']) {
       ctx.addEventListener(window, type, () => { if (readCompletionSound(ctx) !== 'none') sound.unlock(); }, { capture: true, passive: true });
     }
@@ -5414,26 +5025,24 @@ export default {
       if (event.connectionId != null && event.connectionId !== (scope.connectionId ?? 'local')
         || event.profile != null && event.profile !== scope.profile) return;
       const type = event.type || '';
-      // Streaming and usage ticks never invalidate history, runtime or drafts.
       if (/\.(delta|text|thinking|usage)$/.test(type)) return;
       const history = /^(message\.complete|gateway\.(ready|connected|reconnected)|sessions\.changed|session\.(title|created|deleted|archived|unarchived|stored|saved|compressed|reset|imported))$/.test(type)
         || type === 'session.updated' && !!event.payload?.operation;
       const runtime = history || /^(session\.|approval\.|question\.|server_request\.)/.test(type)
         || /^(message\.start|subagent\.(start|complete))$/.test(type)
-        // A manual compaction marks the session busy without a turn; the backend times it from its first observation.
+        // Manual compaction can mark a session busy without emitting `message.start`.
         || type === 'status.update' && ['compressing', 'compacting'].includes(event.payload?.kind);
       if (!runtime) return;
       if (pending && sameScope(pending.scope, scope)) { pending.history ||= history; return; }
       const work = pending = { scope, history };
-      // Coalesce a turn's lifecycle burst without a timer. Query dedupes a
-      // still-running read instead of cancelling/restarting it on the next burst.
+      // Coalesce event bursts in a microtask; `cancelRefetch: false` lets TanStack Query reuse a read still in flight.
       void Promise.resolve().then(() => {
         if (disposed || pending !== work) return;
         pending = null;
         if (!sameScope(scope, captureScope())) return;
         const resources = work.history ? ['sessions', 'expanded', 'page', 'archives', 'archive-page', 'metadata', 'runtime', 'stats'] : ['runtime'];
         return queryClient.invalidateQueries({ queryKey: scopeKey(scope), predicate: query => resources.includes(query.queryKey[4]), refetchType: 'active' }, { cancelRefetch: false });
-      }).catch(() => { /* Query retains errors for the pane's normal recovery UI. */ });
+      }).catch(() => { /* The pane handles errors stored by TanStack Query. */ });
     });
     ctx.onDispose(() => { disposed = true; pending = null; sound.dispose(); controller.dispose(); disposeEvent(); for (const root of ['hermes-t3sidebar', 'hermes-t3sidebar-drafts', 'hermes-t3sidebar-draft-sync', 'hermes-t3sidebar-preferences', 'hermes-t3sidebar-settings', USAGE_ROOT]) { void queryClient.cancelQueries({ queryKey: [root] }); queryClient.removeQueries({ queryKey: [root] }); } });
   }

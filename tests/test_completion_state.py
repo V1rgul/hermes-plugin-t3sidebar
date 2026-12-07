@@ -1,4 +1,3 @@
-"""Shared backend markers: scratch SQLite, offline producers and independent apps."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import ast
@@ -60,7 +59,6 @@ class CompletionTests(unittest.TestCase):
 		return {"done_at": self.now if when is None else when, "done_token": token}
 
 	def test_offline_producer_creates_only_ledger_then_reopen(self):
-		# No HTTP app or client exists when the lifecycle producer writes.
 		self.assertTrue(self.producer.record("same", "turn-1"))
 		with closing(sqlite3.connect(self.path)) as connection:
 			self.assertEqual({row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")},
@@ -93,17 +91,14 @@ class CompletionTests(unittest.TestCase):
 		self.producer.begin_run("same", "user", 1000.0)
 		self.producer.end_run("user", pending=True)
 		self.assertEqual(runs(), {"started_at": 1000.0, "ended_at": self.now, "pending": True})
-		# The background work's wake-up continues; its own end has nothing left pending.
 		self.producer.begin_run("same", "notice", 1001.0)
 		self.assertEqual(runs(), {"started_at": 1000.0, "ended_at": None, "pending": False})
 		self.producer.end_run("notice")
-		# A heartbeat fired since that end continues too; an older firing does not.
 		self.producer.begin_run("same", "heartbeat", 1002.0, heartbeat_fired_at=self.now + 1)
 		self.assertEqual(runs()["started_at"], 1000.0)
 		self.producer.end_run("heartbeat")
 		self.producer.begin_run("same", "next-user", 1003.0, heartbeat_fired_at=self.now - 1)
 		self.assertEqual(runs()["started_at"], 1003.0)
-		# A turn whose end never arrived is no evidence of a wake-up.
 		self.producer.begin_run("same", "unended-successor", 1004.0, heartbeat_fired_at=self.now + 1)
 		self.assertEqual(runs()["started_at"], 1004.0)
 		for invalid in (1, "x", None):
@@ -133,7 +128,6 @@ class CompletionTests(unittest.TestCase):
 		self.producer.record("same", "turn-1")
 		client = self.client()
 		self.act(client, "ack_done", done_token="turn-1")
-		# Durable receipt works in a wholly new producer, without consulting time.
 		replay = CompletionStore(self.path, lambda: self.fail("duplicate consulted clock"))
 		self.assertFalse(replay.record("same", "turn-1"))
 		self.assertEqual(self.state(client)["completions"], {})
@@ -261,7 +255,6 @@ class CompletionTests(unittest.TestCase):
 				response = client.post("/sessions/same", json=body)
 				self.assertEqual(response.status_code, 422, response.text)
 				self.assertEqual(self.state(client), expected)
-		# Boundary token is exact, not stripped or converted.
 		token = "x" * 256
 		self.producer.record("same", token)
 		self.assertEqual(self.act(client, "ack_done", done_token=token)["completions"], {})
@@ -355,7 +348,6 @@ class CompletionTests(unittest.TestCase):
 			self.assertEqual(connection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
 
 	def test_offline_stdlib_subprocess_and_concurrent_sqlite_producers(self):
-		# A separate Python process imports only the pure ledger, not FastAPI.
 		source = '''import importlib.util, json, sys
 spec = importlib.util.spec_from_file_location("offline_ledger", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
@@ -371,7 +363,6 @@ print(json.dumps([store.record("process-shared", "same-turn"), *[store.record("p
 		client = self.client()
 		with ThreadPoolExecutor(max_workers=6) as pool:
 			futures = [pool.submit(run, i) for i in range(6)]
-			# Concurrent organization writes use the very same SQLite file.
 			for i in range(6):
 				self.act(client, "pin", f"process-{i}")
 			results = [future.result() for future in futures]

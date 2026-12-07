@@ -1,4 +1,3 @@
-"""/state checks the transport's profile assertion like every other listing route."""
 
 from pathlib import Path
 import tempfile
