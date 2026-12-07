@@ -334,8 +334,10 @@ test('shared native project names leave multi-folder move targets distinguishabl
   mock.control.projects.push({ id: 'p_multi', label: 'Multi', path: '/multi/first', repos: [{ path: '/multi/first' }, { path: '/multi/second' }] });
   await mountSidebar();
   await click(button('Actions for Sidebar layout')); await click(button('Move to project'));
-  assert.ok(button('Move to Multi · /multi/first'));
-  assert.ok(button('Move to Multi · /multi/second'));
+  // Shared picker grouping: the name is a non-selectable heading over each selectable folder.
+  assert.ok(button('Project Multi'));
+  assert.ok(button('Move to Multi: /multi/first'));
+  assert.ok(button('Move to Multi: /multi/second'));
   assert.equal(mock.calls.some(call => call[2] === 'session.workspace.move'), false);
 });
 
