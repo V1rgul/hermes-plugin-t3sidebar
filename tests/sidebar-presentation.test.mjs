@@ -72,6 +72,20 @@ test('a list-wide runtime outage hides the per-card "?" through the list, while 
 	assert.match($('.sf-strip-summary').textContent, /Runtime status unavailable/);
 });
 
+test('a backend failure leads the strip without dropping the unresolved gateway warning', async () => {
+	mock.host.state.focusedSessionOwner.set(null);
+	await mount();
+	assert.match($('.sf-strip-summary').textContent, /Session gateway unresolved/);
+	mock.control.backendMissing = true;
+	await refresh();
+	assert.equal($('.sf-strip-summary').textContent, 'Backend unavailable, read-only browsing');
+	await click($('.sf-strip-toggle'));
+	assert.match($('.sf-strip-details:not([hidden])').textContent, /Desktop could not identify the gateway for the focused session/);
+	mock.control.backendMissing = false;
+	await click(button('Retry'));
+	assert.equal($('.sf-strip-summary').textContent, 'Session gateway unresolved');
+});
+
 test('a search without loaded matches says so under the search field and offers only older history, with its scope', async () => {
 	mock.control.rows = Array.from({ length: 500 }, (_, index) => ({ id: `s${index}`, title: `Recent ${index}` }));
 	mock.control.extra = [{ id: 'older', title: 'Forgotten experiment', cwd: '/older' }];

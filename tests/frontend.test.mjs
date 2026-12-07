@@ -1626,6 +1626,39 @@ test('an older delayed open cannot acknowledge a newer backend completion genera
   } finally { mock.host.openSession = original; }
 });
 
+test('unresolved focused gateway marks a candidate and explains it without acknowledging Done', async () => {
+  mock.control.rows.find(item => item.id === 'readme').unread = false;
+  mock.control.metadata.completions = { readme: { done_token: 'unseen-result', done_at: Date.now() / 1000 } };
+  mock.host.state.focusedStoredSessionId.set('readme');
+  mock.host.state.focusedSessionOwner.set(null);
+  await mount();
+  assert.match($('.sf-strip[role=alert]')?.textContent ?? '', /Session gateway unresolved/);
+  assert.deepEqual(all('.sf-row[data-focus-unresolved=true]').map(node => node.dataset.sessionId), ['readme']);
+  assert.equal(row('readme').dataset.current, 'false');
+  const trigger = row('readme').querySelector('.sf-open');
+  assert.equal(trigger.hasAttribute('aria-current'), false);
+  assert.equal(trigger.dataset.sfTip.split('\n')[Number(trigger.dataset.sfTipCard)], '/projects/docs', 'only the tooltip folder path is dimmed');
+  assert.equal(row('readme').querySelector('.sf-status')?.dataset.status, 'done');
+  assert.equal(mock.calls.some(call => call[2]?.body?.action === 'ack_done'), false);
+
+  await act(async () => mock.host.state.focusedStoredSessionId.set('not-in-this-list')); await tick();
+  assert.equal($('.sf-strip[role=alert]'), null);
+  assert.equal($('.sf-row[data-focus-unresolved=true]'), null);
+
+  await act(async () => {
+    mock.host.state.focusedStoredSessionId.set('readme');
+    mock.host.state.focusedSessionOwner.set({ connectionId: 'foreign', profile: 'default' });
+  }); await tick();
+  assert.equal($('.sf-strip[role=alert]'), null);
+  assert.equal($('.sf-row[data-focus-unresolved=true]'), null);
+  assert.equal(row('readme').dataset.current, 'false');
+  assert.equal(mock.control.metadata.completions.readme.done_token, 'unseen-result');
+
+  await act(async () => mock.host.state.focusedSessionOwner.set({ connectionId: 'source-a', profile: 'default' })); await tick();
+  assert.equal(row('readme').querySelector('.sf-open').getAttribute('aria-current'), 'page');
+  assert.deepEqual(mock.control.metadata.completions, {});
+});
+
 test('Done acknowledgments require confirmed readback and a matching focused owner', async () => {
   mock.control.rows.find(item => item.id === 'readme').unread = false;
   mock.control.metadata.completions = { readme: { done_token: 'read-me', done_at: Date.now() / 1000 } };
