@@ -27,4 +27,4 @@ Installing files, enabling the plugin, loading backend routes and seeing the pan
 
 The plugin was previously named **Session Flow** (`session-flow`). Remove the old agent and Desktop installations and enabled entries through Hermes's plugin management before installing `hermes-t3sidebar`, so both versions do not run together.
 
-Existing `plugin-data/session-flow/state.sqlite3` metadata is not automatically migrated or deleted. The renamed plugin uses `plugin-data/hermes-t3sidebar/state.sqlite3`; native conversation history is unchanged. See the [rename verification](rename-verification.md) for the original migration boundary.
+Existing `plugin-data/session-flow/state.sqlite3` metadata is not automatically migrated or deleted. The renamed plugin uses `plugin-data/hermes-t3sidebar/state.sqlite3`; native conversation history is unchanged.

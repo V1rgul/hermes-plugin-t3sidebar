@@ -108,9 +108,8 @@ Remote backend or upgrade: [installation guide](docs/installation.md), including
 ## Documentation
 
 - [Installation](docs/installation.md): remote backends, local checkouts, the old Session Flow name.
-- [Sidebar behavior](docs/behavior.md): controls, status badges, search, compatibility limits.
-- [Usage and Limits](docs/usage.md): data sources, timing approximation, cost, limits sampling.
-- [Architecture](docs/architecture.md): backend storage, package layout, performance.
-- [Development](docs/development.md): tests, browser harness, test Webapp container, screenshots.
+- [Sidebar behavior](docs/behavior.md): shelves, cards, actions, settings, compatibility limits.
+- [Usage and Limits](docs/usage.md): what the charts show and how limits are sampled.
+- [Development](docs/development.md): tests, test Webapp container, benchmarks.
 
 The Desktop UI uses the public plugin SDK; some backend reads depend on version-sensitive Hermes internals: [limitations and compatibility](docs/behavior.md#limitations-and-compatibility).
