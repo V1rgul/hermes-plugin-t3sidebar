@@ -536,6 +536,10 @@ class CollectorTests(unittest.TestCase):
 					(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1, credits_fetcher=lambda *args: self.fail("credit list fetched"))
 				self.assertEqual((reading["error"], reading["accounts"], fetched), ("unavailable", [], []))
 
+	def test_every_native_symbol_resolves_in_the_hermes_under_test(self):
+		# A Hermes update that moves one of them silently costs the sampler a provider or a feature, such as the xAI refresh, instead of failing.
+		self.assertEqual([name for name, value in limits.native_symbols().items() if value is None], [])
+
 	def test_default_collector_only_uses_vetted_native_functions(self):
 		tree = ast.parse((ROOT / "usage_limits.py").read_text(encoding="utf-8"))
 		taken = {
@@ -552,7 +556,7 @@ class CollectorTests(unittest.TestCase):
 			("agent.account_usage", "_codex_backend_urls"),
 			("agent.account_usage", "_codex_headers"),
 			("agent.account_usage", "fetch_account_usage"),
-			("tools.xai_http", "hermes_xai_user_agent"),
+			("hermes_cli.version_info", "hermes_user_agent"),
 			("hermes_cli.auth_xai", "_xai_access_token_is_expiring"),
 			("agent.credential_pool", "load_pool"),
 			("agent.credential_pool", "STATUS_EXHAUSTED"),
@@ -1427,7 +1431,7 @@ def collect_xai(pool, body=lambda token: XAI_BODY, plan=lambda token: "X Premium
 	symbols = CollectorTests.symbols(CollectorTests(), pool, hermes_calls)
 	symbols.update({
 		"_pool_entry_route_base_url": lambda provider, entry: entry.runtime_base_url, "_pool_entry_host": lambda provider, entry: entry.runtime_base_url,
-		"hermes_xai_user_agent": lambda: "Hermes-Agent/9.9.9", "_xai_access_token_is_expiring": lambda token, skew_seconds=0: token in expired,
+		"hermes_user_agent": lambda product: f"{product}/9.9.9", "_xai_access_token_is_expiring": lambda token, skew_seconds=0: token in expired,
 		"STATUS_EXHAUSTED": "exhausted", "list_profile_names": lambda: ["default"], **overrides})
 	with patch.object(limits, "native_symbols", return_value=symbols), patch.object(limits, "_default_home", return_value=Path("/hermes-root" if root else "/hermes-root/profiles/work")), \
 			patch("hermes_constants.get_default_hermes_root", return_value=Path("/hermes-root")):
@@ -1665,13 +1669,13 @@ class XaiLimitsTests(NoNetworkTestCase):
 		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
 		sent = []
 		with patch.object(limits, "_fetch_xai_usage", side_effect=lambda token, user_agent: sent.append(user_agent) or XAI_BODY):
-			for version in ("Hermes-Agent/0.23.1", "Hermes-Agent/0.24.0"):
-				collect_xai(pool, body=None, hermes_xai_user_agent=lambda version=version: version)
+			for version in ("0.23.1", "0.24.0"):
+				collect_xai(pool, body=None, hermes_user_agent=lambda product, version=version: f"{product}/{version}")
 		self.assertEqual(sent, ["Hermes-Agent/0.23.1", "Hermes-Agent/0.24.0"])
 
 	def test_without_hermes_xai_helpers_or_a_sane_identity_nothing_is_sent(self):
 		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
-		for overrides in ({"hermes_xai_user_agent": None}, {"_xai_access_token_is_expiring": None}, {"hermes_xai_user_agent": lambda: "Hermes\r\nX-Injected: 1"}, {"hermes_xai_user_agent": lambda: ""}):
+		for overrides in ({"hermes_user_agent": None}, {"_xai_access_token_is_expiring": None}, {"hermes_user_agent": lambda product: "Hermes\r\nX-Injected: 1"}, {"hermes_user_agent": lambda product: ""}):
 			with self.subTest(overrides=sorted(overrides)):
 				sent = []
 				(reading,) = collect_xai(pool, lambda token: sent.append(token) or XAI_BODY, **overrides)

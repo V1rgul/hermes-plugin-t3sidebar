@@ -2,13 +2,13 @@
 
 Hermes keeps provider limit snapshots only in process memory and only fetches them on demand, so the page would have no history while Desktop is closed. A sampler therefore reads every account every few minutes, and on the page's Refresh at most once per ``COLLECT_COOLDOWN_S``, Codex through Hermes's public per-credential fetch and Anthropic with one read of its own, and records the readings.
 
-Read-only toward credentials, by construction, except that an expired Claude Code login is handed to Hermes's own refresh (below):
-- Pool rows come from ``read_credential_pool`` (a plain auth.json read), never ``load_pool`` (which can seed, heal and persist the store) or ``pool.select()``.
+Read-only toward credentials, by construction, except that an expired Claude Code login or xAI Grok entry is handed to Hermes's own refresh (below):
+- Pool rows come from ``read_credential_pool`` (a plain auth.json read), never ``load_pool`` (which can seed, heal and persist the store) outside that xAI refresh, nor ``pool.select()``.
 - Each Codex account is read by Hermes's public ``fetch_account_usage(read_only=True)`` with that entry's own token and an ``identity_id``, one thread per account, exactly as Hermes's model picker reads its pool: the Codex read-only fetcher reports a 401 instead of refreshing or rotating, the Anthropic fetcher with an explicit token never resolves or refreshes one, and a reading with an ``identity_id`` lands only in that account's slot of Hermes's cache, never in its single-account gauge. The provider-wide ``refresh_account_usage_async`` is deliberately not used because its Codex path resolves runtime credentials with ``refresh_if_expiring`` and force-refreshes on 401.
 - Only providers in ``VETTED_PROVIDERS`` are refreshed: plugin usage hooks are arbitrary code and OpenRouter issues two GETs.
 - Each Anthropic account (pool entry or Claude Code login) is read with one GET of its own: Anthropic's usage URL with ``cedar_ember=1``, whose body carries the 5-hour and weekly windows Hermes maps, the model-scoped limits of its ``limits`` list (a weekly cap on one model, such as Fable) and the account's limit resets (the ``cedar_ember`` block), none of which Hermes passes on. Reading through Hermes as well sent the same GET twice. The token goes only to ``api.anthropic.com`` and only when it is OAuth-shaped, Hermes's own rule for that endpoint; it is never refreshed or stored, and the body is dropped once read. The reading no longer lands in Hermes's in-memory Anthropic gauge, which Hermes's own reads (model picker, ``/usage``) keep. Anthropic lists resets only to Claude Code, so this read names itself as the Claude Code CLI installed on the host (``claude-cli/<version> (external, cli)``, as T3 Code does); without an installed CLI it goes out as Hermes's own usage fetch does (``claude-code/2.1.0``) and the resets read as none. Every other Anthropic request names itself ``claude-code/2.1.0`` too, never httpx.
 - Anthropic falls back to Claude Code's own login when Hermes's anthropic pool is empty: Claude sessions that run through the Claude Code CLI (claude-subscription-directsdk) consume that login's account, not a Hermes pool entry. Its plan comes from Anthropic's OAuth profile, read at the sampler's first collection and then hourly (every ``PLAN_RETRY_S`` after a failure, keeping the last plan). An expired token is refreshed by calling ``fetch_account_usage("anthropic")`` without a token, which resolves one through Hermes's Claude Code resolver and writes the new pair back to Claude Code's credentials, then read again.
-- Each xAI Grok OAuth account (SuperGrok / X Premium subscription) is read with one GET of its own: the Grok CLI's billing surface (``XAI_BILLING_URL``), whose ``format=credits`` body carries the subscription's weekly pool, shared by every Grok product; Hermes has no xAI usage fetch. The surface is unofficial and the token goes only there, only for an entry Hermes routes to ``api.x.ai`` and only when it is JWT-shaped (an xAI API key never is). An access token that has expired is not sent: the entry is handed to Hermes's own pool refresh (``load_pool("xai-oauth").try_refresh_matching``, the path a failed Grok request takes), which rotates and persists the pair under Hermes's auth lock, then the pool is read again. A failed refresh is retried no sooner than ``XAI_REFRESH_RETRY_S`` and the account reads ``token_expired`` meanwhile. Only the root home's sampler refreshes, only while no named profile exists, and never an exhausted entry (see ``_xai_refresh_is_serialized`` and ``_refresh_xai_entries``). The requests carry the Grok CLI's own ``x-xai-token-auth`` header, which the surface requires, and name themselves as Hermes names its xAI requests (``hermes_xai_user_agent``). The plan comes from the same surface's settings, read like Anthropic's.
+- Each xAI Grok OAuth account (SuperGrok / X Premium subscription) is read with one GET of its own: the Grok CLI's billing surface (``XAI_BILLING_URL``), whose ``format=credits`` body carries the subscription's weekly pool, shared by every Grok product; Hermes has no xAI usage fetch. The surface is unofficial and the token goes only there, only for an entry Hermes routes to ``api.x.ai`` and only when it is JWT-shaped (an xAI API key never is). An access token that has expired is not sent: the entry is handed to Hermes's own pool refresh (``load_pool("xai-oauth").try_refresh_matching``, the path a failed Grok request takes), which rotates and persists the pair under Hermes's auth lock, then the pool is read again. A failed refresh is retried no sooner than ``XAI_REFRESH_RETRY_S`` and the account reads ``token_expired`` meanwhile. Only the root home's sampler refreshes, only while no named profile exists, and never an exhausted entry (see ``_xai_refresh_is_serialized`` and ``_refresh_xai_entries``). The requests carry the Grok CLI's own ``x-xai-token-auth`` header, which the surface requires, and name themselves as Hermes names its xAI requests (``hermes_user_agent("Hermes-Agent")``). The plan comes from the same surface's settings, read like Anthropic's.
 - Codex banked reset credit expiries (the usage payload only carries their count) are read at most every ``CREDITS_INTERVAL_S``. Every pool account's list is read with its own token through Hermes's private Codex helpers (its URL and headers, so the request is named as Hermes names its Codex reads); a 401 or any failure keeps the previous list and never refreshes the token. Without those helpers no list is read, and the page shows only each account's banked reset count.
 
 Nothing secret is stored or logged: tokens, identities and base URLs stay in local variables of one collection; the store keeps pool entry id + label, plan, window numbers, banked reset count, banked credit status/grant/expiry times, Anthropic limit resets (Anthropic's reset id, kind, count, expiry, usability and the limit names they clear) and a closed set of error classes.
@@ -600,7 +600,7 @@ def native_symbols():
 	take("agent.account_usage", "_codex_backend_urls")
 	take("agent.account_usage", "_codex_headers")
 	take("agent.account_usage", "fetch_account_usage")
-	take("tools.xai_http", "hermes_xai_user_agent")
+	take("hermes_cli.version_info", "hermes_user_agent")
 	take("hermes_cli.auth_xai", "_xai_access_token_is_expiring")
 	take("agent.credential_pool", "load_pool")
 	take("agent.credential_pool", "STATUS_EXHAUSTED")
@@ -775,7 +775,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 	# Fail closed without Hermes's route for each entry: a guessed URL can send a key to the wrong host (a proxy key to chatgpt.com, Hermes issue #121486), so then nothing is sent at all.
 	required = ("fetch_account_usage", "PooledCredential", "_pool_entry_route_base_url", "_pool_entry_host")
 	# xAI also needs Hermes's own xAI identity and its token-expiry rule; without them no Grok token is sent.
-	xai_required = ("hermes_xai_user_agent", "_xai_access_token_is_expiring")
+	xai_required = ("hermes_user_agent", "_xai_access_token_is_expiring")
 
 	def xai_expiring(token):
 		# Checked again right before every xAI request: a token valid when the collection began can expire during the reads before it.
@@ -813,7 +813,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 			continue
 		if provider == "xai-oauth":
 			try:
-				xai_agent = str(symbols["hermes_xai_user_agent"]())
+				xai_agent = str(symbols["hermes_user_agent"]("Hermes-Agent"))
 			except Exception:
 				xai_agent = None
 			if not xai_agent or len(xai_agent) > 128 or not xai_agent.isascii() or not xai_agent.isprintable():
