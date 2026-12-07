@@ -38,7 +38,7 @@
 ### Usage page
 
 - Footer chart button → **Usage** page; click it again to return to your session.
-- Charts on one time axis: tokens, API-equivalent cost, human user messages, as amounts per bucket sized to the period.
+- Charts on one time axis: tokens, API-equivalent cost, human user messages, as amounts per bucket sized to the period, and parallel agents with a dotted line for the most running at once.
 - Configurable period, per-provider or per-model series, stacking.
 - Read-only from Hermes's `session_model_usage`; no extra storage.
 

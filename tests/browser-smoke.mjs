@@ -2090,7 +2090,7 @@ try {
       const heads = await usage.evaluate(() => {
         const r = el => el.getBoundingClientRect(), charts = [...document.querySelectorAll('.su-chart[data-metric]')], mid = box => (box.top + box.bottom) / 2;
         return { sizes: charts.map(chart => `${getComputedStyle(chart.querySelector('h3')).fontSize}|${getComputedStyle(chart.querySelector('.su-total')).fontSize}`), gaps: charts.slice(1).map((chart, index) => Math.round(r(chart.querySelector('h3')).top - r(charts[index].querySelector('.su-xaxis')).bottom)),
-          lines: charts.map(chart => { const unit = r(chart.querySelector('.su-chart-sub .su-yunit')), items = [...chart.querySelectorAll('.su-legend-item')].map(r), head = r(chart.querySelector('h3')), section = r(chart);
+          lines: charts.map(chart => { const unit = r(chart.querySelector('.su-chart-sub .su-yunit')), items = [...chart.querySelectorAll('.su-legend-item, .su-peak-toggle')].map(r), head = r(chart.querySelector('h3')), section = r(chart);
             return { below: unit.top >= head.bottom - 0.5, sameLine: items.every(item => Math.abs(mid(item) - mid(unit)) <= 3), left: Math.abs(unit.left - section.left) <= 0.5, right: Math.abs(Math.max(...items.map(item => item.right)) - section.right) <= 1 }; }),
           zeros: [...document.querySelectorAll('.su-yaxis span')].filter(span => /^\$?0(\.00)?$/.test(span.textContent)).length,
           controls: document.querySelectorAll('.su-axis-range').length, beside: charts.every(chart => { const control = r(chart.querySelector('.su-axis-range')), xaxis = r(chart.querySelector('.su-xaxis')), plot = r(chart.querySelector('.su-plot')); return control.right <= plot.left + 0.5 && Math.abs(mid(control) - mid(xaxis)) <= 3; }),
@@ -2100,6 +2100,15 @@ try {
       check('Usage chart titles and totals are 16px with at least 30px between a chart\'s x axis and the next title', heads.sizes.every(size => size === '16px|16px') && heads.gaps.every(gap => gap >= 30));
       check('Usage totals name the period shown (/ 7 days), and the agents mean the period it averages', heads.totals.join() === '/ 7 days,/ 7 days,/ 7 days,mean over 7 days');
       check('Usage per-day units sit under each title with the legend right-aligned on the same line', heads.lines.every(line => line.below && line.sameLine && line.left && line.right));
+      const peaks = await usage.evaluate(() => {
+        const chart = document.querySelector('.su-chart[data-metric="agents"]'), line = chart.querySelector('.su-peak-line'), style = getComputedStyle(line), chip = chart.querySelector('.su-peak-toggle');
+        const plot = chart.querySelector('.su-plot').getBoundingClientRect(), box = line.getBoundingClientRect(), legend = chart.querySelector('.su-legend');
+        return { chips: document.querySelectorAll('.su-peak-toggle').length, lines: document.querySelectorAll('.su-peak-line').length, dash: style.strokeDasharray, cap: style.strokeLinecap, inside: box.top >= plot.top - 2 && box.bottom <= plot.bottom + 2,
+          chip: chip.textContent, pressed: chip.getAttribute('aria-pressed'), last: legend.lastElementChild === chip.closest('.su-legend > *'), fill: getComputedStyle(chip).backgroundColor };
+      });
+      console.log(`USAGE PEAKS: ${JSON.stringify(peaks)}`);
+      check('The agents chart draws one dotted peak line inside its plot, and a filled peak chip ends its legend', peaks.chips === 1 && peaks.lines === 1 && /^0(px)?,? 4(px)?$/.test(peaks.dash) && peaks.cap === 'round' && peaks.inside && /^peak\d+$/.test(peaks.chip) && peaks.pressed === 'true' && peaks.last && peaks.fill !== 'rgba(0, 0, 0, 0)');
+      await usage.locator('.su-chart[data-metric="agents"]').screenshot({ path: join(screenshotDir, 'usage-agents-peaks.png') });
       check('Usage charts have no 0 tick label, and every chart has the unfold period control beside its x axis instead of a header selector', heads.zeros === 0 && heads.controls === 4 && heads.beside && heads.periodButtons === 0);
     }
     const tokensPlot = usage.locator('.su-chart[data-metric="tokens"] .su-plot');
@@ -2618,6 +2627,38 @@ try {
       console.log(`USAGE PERIOD GLIDE 30D→7D: ${JSON.stringify({ frames: shrink.samples.length, widths: shrink.samples.map(item => Math.round(item.width)), days: shrink.samples.map(item => item.days), boxes: shrink.boxes })}`);
       check('Usage 30d → 7d zooms in on the 30-day drawing, then draws the seven days once', shrink.samples.length >= 5 && shrink.samples.every(item => item.shared && item.days === 30) && shrink.samples.every((item, index, all) => index === 0 || item.width <= all[index - 1].width + 1e-6) && shrink.samples.at(-1).width < 300
         && shrink.boxes === settled && shrink.translates === 0 && shrink.days === 7);
+      const zoomRecord = () => glide.evaluate(() => {
+        const samples = window.__peakZoom = [];
+        const loop = () => {
+          const chart = document.querySelector('.su-chart[data-metric="agents"]');
+          if (chart?.dataset.zooming) {
+            const [, top, , height] = chart.querySelector('.su-plot > svg').getAttribute('viewBox').split(' ').map(Number);
+            samples.push({ top, height, opacity: Number(getComputedStyle(chart.querySelector('.su-peak-line')).opacity), clip: getComputedStyle(chart.querySelector('.su-plot')).overflowY });
+          }
+          if (samples.length < 60) requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+      });
+      const zoomState = () => glide.evaluate(() => { const chart = document.querySelector('.su-chart[data-metric="agents"]');
+        return { samples: window.__peakZoom, box: chart.querySelector('.su-plot > svg').getAttribute('viewBox'), zooming: !!chart.dataset.zooming, moved: chart.querySelectorAll('.su-yaxis span[style*="translate"]').length,
+          top: Math.max(...[...chart.querySelectorAll('.su-yaxis span')].map(node => Number(node.dataset.tick))), pressed: chart.querySelector('.su-peak-toggle').getAttribute('aria-pressed'), opacity: Number(getComputedStyle(chart.querySelector('.su-peak-line')).opacity) }; });
+      const tall = await zoomState();
+      await zoomRecord();
+      await glide.locator('.su-peak-toggle').click();
+      await glide.waitForFunction(() => !document.querySelector('.su-chart[data-zooming]'), null, { timeout: 3000 });
+      await glide.waitForTimeout(300);
+      const hidden = await zoomState();
+      console.log(`USAGE PEAK ZOOM HIDE: ${JSON.stringify({ frames: hidden.samples.length, heights: hidden.samples.map(item => Math.round(item.height)), opacity: hidden.samples.map(item => Math.round(item.opacity * 100) / 100), top: [tall.top, hidden.top], box: hidden.box })}`);
+      check('Hiding peaks zooms the agents y range in from the taller scale, clipped, while the dotted line fades, then settles on the means', hidden.samples.length >= 5 && hidden.samples.every(item => item.clip === 'clip') && hidden.samples[0].height > 100
+        && hidden.samples.every((item, index, all) => index === 0 || item.height <= all[index - 1].height + 1e-6) && hidden.samples.some(item => item.opacity > 0 && item.opacity < 1) && hidden.box === '0 0 1000 100' && hidden.moved === 0 && !hidden.zooming && hidden.top < tall.top && hidden.pressed === 'false' && hidden.opacity === 0);
+      await zoomRecord();
+      await glide.locator('.su-peak-toggle').click();
+      await glide.waitForFunction(() => !document.querySelector('.su-chart[data-zooming]'), null, { timeout: 3000 });
+      await glide.waitForTimeout(300);
+      const shown = await zoomState();
+      console.log(`USAGE PEAK ZOOM SHOW: ${JSON.stringify({ frames: shown.samples.length, heights: shown.samples.map(item => Math.round(item.height)), opacity: shown.samples.map(item => Math.round(item.opacity * 100) / 100), top: shown.top, box: shown.box })}`);
+      check('Showing peaks zooms the agents y range out from the means while the dotted line fades in, back to the first scale', shown.samples.length >= 5 && shown.samples[0].height < 100 && shown.samples.every((item, index, all) => index === 0 || item.height >= all[index - 1].height - 1e-6)
+        && shown.box === '0 0 1000 100' && shown.moved === 0 && shown.top === tall.top && shown.pressed === 'true' && shown.opacity === 1);
       await glide.close();
     }
     {

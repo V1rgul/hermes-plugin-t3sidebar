@@ -48,6 +48,9 @@ def reference_render(days, tz, now, buckets, window_end, series, missing):
 		entry["cost_usd"] = [round(value, 6) for value in entry["cost_usd"]]
 		entry["agents"] = [round(value, 6) for value in entry["agents"]]
 
+	for entry in (*by_model, *by_provider):
+		entry["agents_peak"] = [0] * width
+
 	def order(entry):
 		return (-sum(entry["tokens"]), entry["key"])
 
@@ -63,6 +66,7 @@ def reference_render(days, tz, now, buckets, window_end, series, missing):
 		"window_end": int(round(window_end)),
 		"by_provider": by_provider,
 		"by_model": by_model,
+		"agents_peak": [0] * width,
 		"totals": {
 			"tokens": sum(sum(entry["tokens"]) for entry in by_provider),
 			"cost_usd": round(sum(sum(entry["cost_usd"]) for entry in by_provider), 6),

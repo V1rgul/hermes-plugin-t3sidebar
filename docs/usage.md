@@ -13,7 +13,7 @@ Four charts on one time axis: tokens, API-equivalent cost, user messages and par
 - **Timing is approximate.** Hermes stores token totals per session and model, not per call, so each total is spread over the calls that produced it. Totals are exact; their placement in time is not.
 - **Cost** is the list price of the matching API, including subscription traffic that Hermes records as $0. Models without a known price count as $0 and are named under the charts.
 - **User messages** counts only messages typed by a person: cron, internal and subagent sessions, and notifications Hermes injects, are excluded.
-- **Parallel agents** is the mean number of agents running at once in each bucket, subagents, cron and Kanban included. Time waiting for you is not counted.
+- **Parallel agents** is the mean number of agents running at once in each bucket, subagents, cron and Kanban included. Time waiting for you is not counted. A dotted line shows the peak, the most agents running at the same instant in each bucket: one line for the total when stacked, since peaks of different series do not add up, and one per series otherwise. The **peak** chip in the legend shows or hides it, and the chart rescales to what it shows.
 
 ## Limits tab
 

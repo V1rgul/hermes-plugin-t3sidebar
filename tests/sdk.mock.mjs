@@ -392,14 +392,18 @@ export function syntheticUsageHistory(days = 7, tz = 'UTC') {
       // The wire reports a bucket mean for `agents`, unlike additive counters.
       agents: buckets.map(t => Math.round(wave(t, seriesIndex) * weight * 150) / 100) };
   });
+  // Peaks are whole agents at one instant, at least the bucket mean, and never the sum of the series below.
+  const peakOf = (values, spread) => values.map((value, index) => value > 0 ? Math.ceil(value * spread + (index % 5 === 2 ? 2 : 0)) : 0);
+  for (const item of by_model) item.agents_peak = peakOf(item.agents, 1.6);
   const sum = (list, field) => buckets.map((_, index) => list.reduce((total, item) => total + item[field][index], 0));
   const fields = ['tokens', 'input', 'output', 'cache_read', 'cache_write', 'reasoning', 'cost_usd', 'user_messages', 'agents'];
   const by_provider = [...new Set(by_model.map(item => item.provider))].map(provider => {
     const members = by_model.filter(item => item.provider === provider);
-    return { key: provider, label: provider, provider, model: null, ...Object.fromEntries(fields.map(field => [field, sum(members, field)])) };
+    const entry = { key: provider, label: provider, provider, model: null, ...Object.fromEntries(fields.map(field => [field, sum(members, field)])) };
+    return { ...entry, agents_peak: peakOf(entry.agents, 1.4) };
   });
   const total = field => by_model.reduce((all, item) => all + item[field].reduce((a, b) => a + b, 0), 0);
-  return { generated_at: now, days, tz, resolution: `${bucketMinutes}m`, bucket_minutes: bucketMinutes, buckets, window_end, by_provider, by_model,
+  return { generated_at: now, days, tz, resolution: `${bucketMinutes}m`, bucket_minutes: bucketMinutes, buckets, window_end, by_provider, by_model, agents_peak: peakOf(sum(by_model, 'agents'), 1.3),
     totals: { tokens: total('tokens'), cost_usd: total('cost_usd'), user_messages: total('user_messages') }, pricing_missing: [], approximate: true };
 }
 // The mixed workload is tuned to exercise stacked resets and both waste and run-out markers.

@@ -337,6 +337,7 @@ def _compute(conn, tables, days, tz, now, buckets, window_end, price, db_key):
 	missing = set()
 	rates = {}
 	user_owner = {}
+	agent_spans = []
 
 	def bucket_of(timestamp):
 		if timestamp < start or timestamp >= window_end:
@@ -383,6 +384,7 @@ def _compute(conn, tables, days, tz, now, buckets, window_end, price, db_key):
 			low, high = max(begin, start), min(end, window_end)
 			if high <= low:
 				continue
+			agent_spans.append((low, high, rows[owner].provider, rows[owner].model))
 			target = series_for(rows[owner]).agent_seconds
 			index = bisect.bisect_right(buckets, low) - 1
 			while low < high:
@@ -408,7 +410,7 @@ def _compute(conn, tables, days, tz, now, buckets, window_end, price, db_key):
 		for _, bucket, row in user_owner.values():
 			series_for(row).user_messages[bucket] += 1
 
-	return _render(days, tz, now, buckets, window_end, series, missing)
+	return _render(days, tz, now, buckets, window_end, series, missing, agent_spans)
 
 
 def _message_query(conn):
@@ -566,7 +568,48 @@ def _round_preserving_sum(values):
 	return [int(value) for value in floors]
 
 
-def _render(days, tz, now, buckets, window_end, series, missing):
+def _agent_peaks(spans, buckets):
+	"""Most agents running at once in each bucket, per provider, per model and in total: peaks do not add up across series."""
+	width = len(buckets)
+	ids = {}
+	pairs = {}
+	events = []
+	for begin, end, provider, model in spans:
+		pair = pairs.get((provider, model))
+		if pair is None:
+			pair = pairs[(provider, model)] = (ids.setdefault(("provider", provider or "unknown"), len(ids)), ids.setdefault(("model", model), len(ids)))
+		events.append((begin, 1, pair))
+		events.append((end, -1, pair))
+	if not events:
+		return {}
+	# Ends sort before starts at the same instant, so a run starting as another ends adds no overlap.
+	events.sort()
+	total = len(ids)
+	levels = [0] * (total + 1)
+	peaks = [[0] * width for _ in levels]
+	bucket = 0
+	edge = buckets[1] if width > 1 else math.inf
+	for when, delta, (provider, model) in events:
+		# A level carried across a bucket edge counts in the new bucket only if it lasts past the edge: ends at the edge are applied first.
+		while when > edge or delta > 0 and when == edge:
+			bucket += 1
+			edge = buckets[bucket + 1] if bucket + 1 < width else math.inf
+			for index, level in enumerate(levels):
+				if level > peaks[index][bucket]:
+					peaks[index][bucket] = level
+		first = levels[provider] = levels[provider] + delta
+		second = levels[model] = levels[model] + delta
+		third = levels[total] = levels[total] + delta
+		if delta > 0:
+			for index, level in ((provider, first), (model, second), (total, third)):
+				if level > peaks[index][bucket]:
+					peaks[index][bucket] = level
+	result = {key: peaks[index] for key, index in ids.items()}
+	result[("total", None)] = peaks[total]
+	return result
+
+
+def _render(days, tz, now, buckets, window_end, series, missing, agent_spans=()):
 	width = len(buckets)
 	models = {}
 	providers = {}
@@ -610,6 +653,11 @@ def _render(days, tz, now, buckets, window_end, series, missing):
 	def order(entry):
 		return (-sum(entry["tokens"]), entry["key"])
 
+	peaks = _agent_peaks(agent_spans, buckets)
+	for kind, entries in (("model", by_model), ("provider", by_provider)):
+		for entry in entries:
+			entry["agents_peak"] = peaks.get((kind, entry["key"]), [0] * width)
+
 	by_model.sort(key=order)
 	by_provider.sort(key=order)
 	return {
@@ -623,6 +671,7 @@ def _render(days, tz, now, buckets, window_end, series, missing):
 		"window_end": int(round(window_end)),
 		"by_provider": by_provider,
 		"by_model": by_model,
+		"agents_peak": peaks.get(("total", None), [0] * width),
 		"totals": {
 			"tokens": sum(sum(entry["tokens"]) for entry in by_provider),
 			"cost_usd": round(sum(sum(entry["cost_usd"]) for entry in by_provider), 6),

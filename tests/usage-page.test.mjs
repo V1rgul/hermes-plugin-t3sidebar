@@ -492,6 +492,21 @@ test('parallel agents read as a mean: per bucket on the chart, over the time ela
   assert.deepEqual([usage.periodMeanLabel(1), usage.periodMeanLabel(30), usage.periodMeanLabel(undefined)], ['mean over 24 h', 'mean over 30 days', 'mean']);
 });
 
+test('agent peaks draw one total line when stacked and one per series when independent, and stretch the y scale only while shown', () => {
+  const agents = { buckets: [0, H, 2 * H], window_end: 3 * H, generated_at: 2.5 * H, resolution: '60m', bucket_minutes: 60, tz: 'UTC', days: 1, pricing_missing: [], agents_peak: [3, 9, 1],
+    by_provider: [{ key: 'anthropic', label: 'anthropic', tokens: [1, 1, 1], agents: [2, 1, 0.5], agents_peak: [3, 2, 1] }, { key: 'openai-codex', label: 'openai-codex', tokens: [9, 9, 9], agents: [0.5, 0, 0], agents_peak: [1, 8, 0] }], by_model: [] };
+  const chart = (mode, shown) => usage.buildUsageCharts(agents, 'provider', mode, shown).charts.find(item => item.metric.key === 'agents');
+  const anchors = line => [...line.matchAll(/(?:^M| )(-?[\d.]+),(-?[\d.]+)(?= C|$)/g)].map(match => Number(match[2]));
+  const stacked = chart('stacked', true), independent = chart('independent', true), hidden = chart('stacked', false);
+  assert.deepEqual(stacked.peaks.lines.map(line => [line.key, anchors(line.line)]), [[null, [70, 10, 90]]], 'the total peak, not the sum of 3 and 1, on a 0–10 scale');
+  assert.deepEqual(independent.peaks.lines.map(line => [line.key, anchors(line.line)]), [['anthropic', [62.5, 75, 87.5]], ['openai-codex', [87.5, 0, 100]]], 'each series its own peaks, on a 0–8 scale');
+  assert.deepEqual([stacked.scale.max, independent.scale.max, hidden.scale.max, stacked.peaks.value, hidden.peaks.shown], [10, 8, 3, 9, false], 'hidden peaks leave the scale to the means');
+  assert.deepEqual(anchors(hidden.peaks.lines[0].line), [0, -200, 66.66666666666667].map(value => Math.round(value * 100) / 100), 'hidden peaks are still drawn, above the plot');
+  const legacy = usage.buildUsageCharts({ ...agents, agents_peak: undefined }, 'provider', 'stacked', true).charts.find(item => item.metric.key === 'agents');
+  assert.deepEqual([legacy.peaks, legacy.scale.max], [null, 3], 'a backend without peaks keeps the mean chart');
+  assert.deepEqual(usage.buildUsageCharts(agents, 'provider', 'stacked', true).charts.filter(item => item.peaks).map(item => item.metric.key), ['agents']);
+});
+
 test('sub-day buckets over several days keep their own length and are labelled by day', () => {
   // The fall-back transition makes a six-hour wall-clock bucket span seven elapsed hours.
   const at = text => Date.parse(text) / 1000;
@@ -545,9 +560,9 @@ test('scales, formats and colors are compact and stable per series key', () => {
 test('preferences validate every field and fall back to safe defaults', () => {
   assert.deepEqual(usage.validUsagePreferences(null), usage.USAGE_DEFAULTS);
   const range = { weekly: { past: 720, future: 24 }, session: { past: 168, future: 5 } };
-  assert.deepEqual(usage.validUsagePreferences({ days: 30, split: 'model', mode: 'independent', lookback: 72, window: 'five_hour', range, accounts: { 'openai-codex': true, anthropic: false } }),
-    { days: 30, split: 'model', mode: 'independent', lookback: 72, window: 'five_hour', range, accounts: { 'openai-codex': true, anthropic: false } });
-  assert.deepEqual(usage.validUsagePreferences({ days: '7', split: 1, mode: 'stack', lookback: 6, window: '', range: 'wide', accounts: 'open' }), usage.USAGE_DEFAULTS);
+  assert.deepEqual(usage.validUsagePreferences({ days: 30, split: 'model', mode: 'independent', peaks: false, lookback: 72, window: 'five_hour', range, accounts: { 'openai-codex': true, anthropic: false } }),
+    { days: 30, split: 'model', mode: 'independent', peaks: false, lookback: 72, window: 'five_hour', range, accounts: { 'openai-codex': true, anthropic: false } });
+  assert.deepEqual(usage.validUsagePreferences({ days: '7', split: 1, mode: 'stack', peaks: 'no', lookback: 6, window: '', range: 'wide', accounts: 'open' }), usage.USAGE_DEFAULTS);
   // Legacy stored preferences may include `tab`, `provider`, and `horizon`.
   const legacy = usage.validUsagePreferences({ tab: 'limits', provider: 'anthropic' });
   assert.deepEqual([Object.hasOwn(legacy, 'tab'), Object.hasOwn(legacy, 'provider')], [false, false]);
@@ -687,6 +702,49 @@ test('a usage period change glides all four charts: a longer period widens once 
   reduce = true;
   await step('left');
   assert.deepEqual([gliding(), boxes().join(), days(), frames.size], [',,,', settled, 30, 0]);
+});
+
+test('the peak chip shows and hides the dotted peaks, zooming the agents y scale, and is remembered', async t => {
+  let reduce = false;
+  const { frames, run } = fakeFrames(t, () => reduce);
+  plugin.register(mock.ctx); await render(page());
+  const agents = () => $('.su-chart[data-metric="agents"]'), chip = () => agents().querySelector('.su-peak-toggle');
+  const box = () => agents().querySelector('.su-plot > svg').getAttribute('viewBox').split(' ').map(Number), top = () => Math.max(...[...agents().querySelectorAll('.su-yaxis span')].map(node => Number(node.dataset.tick)));
+  const lines = () => [...agents().querySelectorAll('.su-peak-line')].map(node => `${node.dataset.series ?? 'total'}:${node.dataset.shown}`).join();
+  const moved = () => [...agents().querySelectorAll('.su-yaxis span')].filter(node => node.style.translate !== '').length;
+  assert.deepEqual([chip().getAttribute('aria-pressed'), /^peak\d+$/.test(chip().textContent), lines(), $$('.su-peak-toggle').length, $$('.su-peak-line').length], ['true', true, 'total:true', 1, 1], 'one chip and one merged line, on the agents chart only');
+  assert.match(tipText(chip().closest('[data-sf-tip],[title]') ?? chip()), /^Most agents running at once, per h\. Click to show or hide\.$/);
+  const tall = top();
+  await click(chip());
+  assert.deepEqual([chip().getAttribute('aria-pressed'), lines(), mock.ctx.storage.get('usage-preferences').peaks, agents().dataset.zooming], ['false', 'total:false', false, 'true']);
+  assert.ok(top() < tall, `the scale shrinks to the means (${tall} → ${top()})`);
+  let [, y, , height] = box();
+  assert.ok(y < 0 && height > 100 && moved() > 0, `the zoom opens on the old, taller range (${box()})`);
+  await run(1000); await run(1110);
+  const half = box()[3];
+  assert.ok(half > 100 && half < height, `half way the range is between the scales (${half})`);
+  await run(1300);
+  assert.deepEqual([agents().dataset.zooming, box().join(' '), moved(), frames.size], [undefined, '0 0 1000 100', 0, 0], 'settled on the new scale');
+  await click(button('Independent'));
+  assert.equal(lines(), 'openai-codex:false,anthropic:false', 'independent mode has one line per series');
+  const means = top();
+  await click(chip());
+  [, y, , height] = box();
+  assert.deepEqual([lines(), agents().dataset.zooming, Math.abs(height - 100 * means / top()) < 1e-6, Math.abs(y + height - 100) < 1e-6], ['openai-codex:true,anthropic:true', 'true', true, true],
+    `showing zooms out from the independent means drawn just before, not from the finished zoom's stacked scale (${means} → ${top()}: ${box()})`);
+  await click(button('Stacked'));
+  assert.deepEqual([agents().dataset.zooming, box().join(' ')], [undefined, '0 0 1000 100'], 'a mode change mid-zoom redraws on its own scale and stops the zoom');
+  await run(2000); await run(2300);
+  assert.deepEqual([agents().dataset.zooming, box().join(' ')], [undefined, '0 0 1000 100']);
+  reduce = true;
+  await click(chip());
+  assert.deepEqual([chip().getAttribute('aria-pressed'), agents().dataset.zooming, box().join(' '), frames.size], ['false', undefined, '0 0 1000 100', 0], 'reduced motion switches at once');
+  await key(agents().querySelector('.su-plot'), 'End');
+  assert.equal(agents().querySelector('.su-tip').classList.contains('su-tip-peaks'), false, 'hidden peaks leave the tooltip as it was');
+  await click(chip());
+  await key(agents().querySelector('.su-plot'), 'End');
+  const tip = agents().querySelector('.su-tip');
+  assert.deepEqual([tip.classList.contains('su-tip-peaks'), tip.querySelector('.su-tip-cols').textContent, [...tip.querySelectorAll('.su-tip-row i')].every(node => /^\d+$/.test(node.textContent))], [true, 'meanpeak', true]);
 });
 
 test('hovering a bucket synchronizes the crosshair and tooltip across all four charts', async () => {

@@ -396,6 +396,27 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertTrue(all(value > 0 for value in models))
 		self.assertAlmostEqual(series(payload, "p", "by_provider")["agents"][index], sum(models), delta=2e-6)
 
+	def test_agent_peaks_are_the_most_running_at_once_per_series_and_in_total(self):
+		hour = self.day[6] + 3600
+		# s2 ends the instant s3 starts, so the total never reaches three; s0 ends on the bucket edge, so it leaves the next bucket alone.
+		for session, model, provider, begin, end in (("s0", "m0", "r", -1800, 0), ("s1", "m1", "p", 0, 1800), ("s2", "m2", "p", 600, 1200), ("s3", "m1", "q", 1200, 4000)):
+			self.db.session(session)
+			self.db.message(session, "user", hour + begin, "go")
+			self.db.message(session, "assistant", hour + end, "done")
+			self.db.usage(session, model, provider, hour + end, hour + end, calls=1, input=10)
+		payload = self.payload()
+		index = payload["buckets"].index(int(hour))
+		window = slice(index - 1, index + 3)
+		self.assertEqual(payload["agents_peak"][window], [1, 2, 1, 0])
+		self.assertEqual(series(payload, "p", "by_provider")["agents_peak"][window], [0, 2, 0, 0])
+		self.assertEqual(series(payload, "r", "by_provider")["agents_peak"][window], [1, 0, 0, 0])
+		self.assertEqual(series(payload, "m0")["agents_peak"][window], [1, 0, 0, 0])
+		self.assertEqual(series(payload, "q", "by_provider")["agents_peak"][window], [0, 1, 1, 0])
+		self.assertEqual(series(payload, "m1")["agents_peak"][window], [0, 2, 1, 0], "the same model on two providers overlaps in the model split")
+		self.assertEqual(series(payload, "m2")["agents_peak"][window], [0, 1, 0, 0])
+		self.assertEqual(series(payload, "p", "by_provider")["agents"][index], round(2400 / 3600, 6), "peaks leave the means unchanged")
+		self.assertEqual(len(payload["agents_peak"]), len(payload["buckets"]))
+
 	def test_unanswered_user_message_goes_to_the_dominant_main_model(self):
 		call = self.day[6] + 600
 		self.db.session("s1")

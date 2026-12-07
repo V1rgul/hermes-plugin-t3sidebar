@@ -3203,12 +3203,13 @@ export function limitsHistoryHours(lookback, range = LIMITS_RANGE_DEFAULTS) {
   const valid = validLimitsRange(range), past = Math.max(...Object.values(valid).map(item => item.past));
   return Math.min(840, Math.max(168, past, Number.isFinite(lookback) ? lookback : 0));
 }
-export const USAGE_DEFAULTS = Object.freeze({ days: 7, split: 'provider', mode: 'stacked', lookback: 12, window: 'weekly', range: LIMITS_RANGE_DEFAULTS, accounts: Object.freeze({}) });
+export const USAGE_DEFAULTS = Object.freeze({ days: 7, split: 'provider', mode: 'stacked', peaks: true, lookback: 12, window: 'weekly', range: LIMITS_RANGE_DEFAULTS, accounts: Object.freeze({}) });
 const USAGE_CHOICES = { days: [1, 7, 30, 90], split: ['provider', 'model'], mode: ['stacked', 'independent'], lookback: LOOKBACK_STOPS };
 export function validUsagePreferences(value) {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   const result = { ...USAGE_DEFAULTS };
   for (const [key, choices] of Object.entries(USAGE_CHOICES)) if (choices.includes(source[key])) result[key] = source[key];
+  if (typeof source.peaks === 'boolean') result.peaks = source.peaks;
   result.range = validLimitsRange(source.range);
   // Window keys are backend-defined; a frontend allowlist would reject new or model-scoped windows.
   const chosen = source.window;
@@ -3274,7 +3275,7 @@ export const USAGE_METRICS = [
   { key: 'tokens', title: 'Tokens', unit: 'tokens', format: value => compactNumber.format(value), integer: true },
   { key: 'cost_usd', title: 'Cost', subtitle: 'API-equivalent', unit: '$', format: value => usdNumber.format(value), integer: false },
   { key: 'user_messages', title: 'User messages', unit: 'messages', format: value => integerNumber.format(value), integer: true },
-  { key: 'agents', title: 'Parallel agents', subtitle: 'subagents included', unit: 'agents', format: value => agentNumber.format(value), integer: false, mean: true }
+  { key: 'agents', title: 'Parallel agents', subtitle: 'subagents included', unit: 'agents', format: value => agentNumber.format(value), integer: false, mean: true, peak: true }
 ];
 export function validUsageHistory(value) {
   if (!value || typeof value !== 'object' || !Array.isArray(value.buckets) || !value.buckets.every(Number.isFinite)) throw new Error('Unsupported usage history response.');
@@ -3324,13 +3325,15 @@ export function validBankedCredits(value) {
   }).sort((a, b) => (a.expires_at === null) - (b.expires_at === null) || (a.expires_at ?? 0) - (b.expires_at ?? 0));
   return { fetched_at: finiteOrNull(value.fetched_at), applicable_count: Number.isInteger(value.applicable_count) && value.applicable_count >= 0 ? value.applicable_count : null, credits };
 }
+const peakValues = (list, count) => Array.from({ length: count }, (_, index) => { const value = Number(list[index]); return Number.isFinite(value) && value > 0 ? value : 0; });
 // The backend's model split combines the same model across providers.
 export function usageSeries(history, split, metric) {
   const count = history?.buckets?.length || 0;
   const list = history?.[split === 'model' ? 'by_model' : 'by_provider'];
   return (Array.isArray(list) ? list : []).map(item => {
     const values = Array.from({ length: count }, (_, index) => { const value = Number(item?.[metric]?.[index]); return Number.isFinite(value) && value > 0 ? value : 0; });
-    return { key: String(item?.key ?? ''), label: String(item?.label || item?.key || 'Unknown'), provider: item?.provider ?? null, model: item?.model ?? null, values, total: values.reduce((sum, value) => sum + value, 0) };
+    const peaks = Array.isArray(item?.[`${metric}_peak`]) ? peakValues(item[`${metric}_peak`], count) : null;
+    return { key: String(item?.key ?? ''), label: String(item?.label || item?.key || 'Unknown'), provider: item?.provider ?? null, model: item?.model ?? null, values, peaks, total: values.reduce((sum, value) => sum + value, 0) };
   }).filter(series => series.key && series.total > 0);
 }
 // Limit the centered slopes with the Fritsch–Carlson bound to prevent overshoot between samples.
@@ -3422,7 +3425,17 @@ function usagePath(values, slopes, max, backwards = false) {
     return ` C${(xs[from] + third).toFixed(2)},${(y(points[from]) + slope(from) * third).toFixed(2)} ${(xs[index] - third).toFixed(2)},${(y(points[index]) - slope(index) * third).toFixed(2)} ${at(index)}`;
   }).join('');
 }
-export function buildUsageCharts(history, split, mode) {
+// Peaks do not add up across series, so a stack gets one line for the total.
+function peakLines(history, series, metric, mode) {
+  const total = history[`${metric}_peak`];
+  if (!Array.isArray(total)) return null;
+  const all = peakValues(total, history.buckets.length);
+  const lines = mode === 'stacked' ? [{ key: null, values: all }] : series.filter(item => item.peaks).map(item => ({ key: item.key, values: item.peaks }));
+  let max = 0;
+  for (const line of lines) for (const value of line.values) if (value > max) max = value;
+  return { total: all, value: Math.max(0, ...all), max, lines };
+}
+export function buildUsageCharts(history, split, mode, showPeaks = true) {
   const bucketMinutes = historyBucketMinutes(history), tz = typeof history.tz === 'string' && history.tz ? history.tz : undefined;
   const lengths = bucketLengths(history.buckets, history.window_end, bucketMinutes);
   // Hour labels fit only about a day, even when a longer period still uses sub-day buckets.
@@ -3436,9 +3449,12 @@ export function buildUsageCharts(history, split, mode) {
   // Share colors across metrics so an absent series does not shift the colors of the others.
   const colors = seriesColors(all.flatMap(chart => chart.series), split);
   return { buckets: history.buckets, days: history.days, bucketMinutes, unit: bucketUnit(bucketMinutes), lengths, tz, colors, ...usageAxis(history.buckets, axis, tz), charts: all.map(({ metric, series }) => {
-    const { layers, max } = chartLayers([...series].reverse(), mode), scale = niceScale(max, 4, metric.integer);
+    const { layers, max } = chartLayers([...series].reverse(), mode), peaks = metric.peak ? peakLines(history, series, metric.key, mode) : null;
+    const scale = niceScale(Math.max(max, showPeaks && peaks ? peaks.max : 0), 4, metric.integer);
     const drawn = layers.map(layer => { const line = usagePath(layer.upper, layer.upperSlope, scale.max); return { ...layer, line, area: `${line} ${usagePath(layer.lower, layer.lowerSlope, scale.max, true)} Z` }; });
-    return { metric, series, layers: drawn, scale, total: series.reduce((sum, item) => sum + item.total, 0) };
+    // Hidden peaks are still drawn so that hiding can fade them out during the zoom.
+    const peakDrawn = peaks && { shown: showPeaks, total: peaks.total, value: peaks.value, lines: peaks.lines.map(item => ({ key: item.key, line: usagePath(item.values, curveSlopes(item.values), scale.max) })) };
+    return { metric, series, layers: drawn, scale, peaks: peakDrawn, total: series.reduce((sum, item) => sum + item.total, 0) };
   }) };
 }
 const formatterCache = new Map();
@@ -3995,6 +4011,7 @@ function ScopedUsagePage({ ctx, scope, view }) {
     if (saved) setPrefs(saved);
   }, [ctx, client]);
   const setDays = useCallback(days => update({ days }), [update]);
+  const togglePeaks = useCallback(() => update(value => ({ peaks: !value.peaks })), [update]);
   const tz = useMemo(() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (_) { return 'UTC'; } }, []);
   const key = usageScopeKey(scope);
   const history = useQuery({ queryKey: [...key, 'history', prefs.days, tz], enabled: view === 'usage', staleTime: 60_000, refetchInterval: 300_000, retry: false,
@@ -4052,7 +4069,7 @@ function ScopedUsagePage({ ctx, scope, view }) {
         h(Segmented, { label: 'Split', options: [{ id: 'provider', label: 'Provider' }, { id: 'model', label: 'Model' }], value: prefs.split, onChange: split => update({ split }) }),
         h(Segmented, { label: 'Mode', options: [{ id: 'stacked', label: 'Stacked' }, { id: 'independent', label: 'Independent' }], value: prefs.mode, onChange: mode => update({ mode }) }),
         toolbar)),
-      h('div', { className: 'su-scroll' }, h('div', { className: 'su-body' }, h(UsageHistoryView, { query: history, prefs, setDays }))))
+      h('div', { className: 'su-scroll' }, h('div', { className: 'su-body' }, h(UsageHistoryView, { query: history, prefs, setDays, togglePeaks }))))
       : h(LimitsView, { query: limits, prefs, update, toolbar, redeem, unsettled }));
 }
 function UsageState({ error = false, children }) { return h('div', { className: 'su-state', role: error ? 'alert' : 'status' }, children); }
@@ -4068,7 +4085,7 @@ function glideCharts(root, from, to, drawn, onEnd) {
   const runs = [...root.querySelectorAll('.su-chart[data-metric]')].map(chart => glideRange(chart, from, to, drawn, end)).filter(Boolean);
   return runs.length ? { shown: () => runs[0].shown(), cancel: () => runs.forEach(run => run.cancel()) } : null;
 }
-function UsageHistoryView({ query, prefs, setDays }) {
+function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   const data = query.data;
   const charts = useRef(null), glide = useRef({ last: null, run: null }), latest = useRef(data);
   latest.current = data;
@@ -4077,7 +4094,7 @@ function UsageHistoryView({ query, prefs, setDays }) {
   let view = drawn;
   if (data !== drawn && !(data && drawn && data.days < drawn.days && usageSpan(data) && usageSpan(drawn) && canGlide())) { view = data; setDrawn(data); }
   const [hover, setHover] = useState(null);
-  const model = useMemo(() => view ? buildUsageCharts(view, prefs.split, prefs.mode) : null, [view, prefs.split, prefs.mode]);
+  const model = useMemo(() => view ? buildUsageCharts(view, prefs.split, prefs.mode, prefs.peaks) : null, [view, prefs.split, prefs.mode, prefs.peaks]);
   const target = usageSpan(data), shown = usageSpan(view), held = view !== data;
   const targetKey = target ? `${data.days}|${target.start}|${target.end}` : '', shownKey = shown ? `${shown.start}|${shown.end}` : '';
   useLayoutEffect(() => {
@@ -4085,17 +4102,39 @@ function UsageHistoryView({ query, prefs, setDays }) {
     const from = running ? running.shown() : last;
     if (running) { running.cancel(); record.run = null; }
     record.last = target && { ...target, days: data.days };
-    if (charts.current && from && target && shown && last && last.days !== data.days && canGlide()) record.run = glideCharts(charts.current, from, target, shown, held ? () => setDrawn(latest.current) : null);
+    if (charts.current && from && target && shown && last && last.days !== data.days && canGlide()) { zoom.current.run?.cancel(); zoom.current.run = null; record.run = glideCharts(charts.current, from, target, shown, held ? () => setDrawn(latest.current) : null); }
     if (!record.run && held) setDrawn(data);
   }, [targetKey, shownKey]);
   useEffect(() => () => glide.current.run?.cancel(), []);
+  // Showing or hiding peaks changes only the y scale, so zoom vertically from the previous scale; a range glide already in flight keeps its own drawing.
+  const zoom = useRef({ peaks: prefs.peaks, scales: null, run: null });
+  useLayoutEffect(() => {
+    const record = zoom.current, before = record.scales, scales = new Map(model ? model.charts.map(chart => [chart.metric.key, chart.scale.max]) : []);
+    record.scales = scales;
+    if (record.peaks === prefs.peaks) {
+      // Another redraw (mode, split, new data) moved the scale: a running zoom would ease toward a stale drawing, and a finished one would open the next zoom from it.
+      if (record.run && before && [...scales].some(([key, max]) => before.get(key) !== max)) { record.run.cancel(); record.run = null; }
+      return;
+    }
+    record.peaks = prefs.peaks;
+    const shown = record.run?.shown();
+    record.run?.cancel(); record.run = null;
+    if (!charts.current || !before || !canGlide()) return;
+    const runs = [...charts.current.querySelectorAll('.su-chart[data-metric]')].flatMap(node => {
+      const key = node.dataset.metric, to = scales.get(key), from = shown?.get(key) ?? before.get(key);
+      const run = to > 0 && from > 0 && from !== to && !node.dataset.gliding ? glideScale(node, from, to) : null;
+      return run ? [[key, run]] : [];
+    });
+    if (runs.length) record.run = { shown: () => new Map(runs.map(([key, run]) => [key, run.shown()])), cancel: () => runs.forEach(([, run]) => run.cancel()) };
+  });
+  useEffect(() => () => zoom.current.run?.cancel(), []);
   const range = useMemo(() => ({ hours: prefs.days * 24, onChange: hours => setDays(hours / 24) }), [prefs.days, setDays]);
   if (!view) return query.isError ? h(QueryProblem, { query, what: 'Usage history' }) : h(UsageState, null, 'Loading usage…');
   const empty = !model.charts.some(chart => chart.series.length);
   return h(Fragment, null,
     query.isError ? h(QueryProblem, { query, what: 'Latest usage' }) : null,
     empty ? h(Fragment, null, h(UsageState, null, 'No usage recorded in this period.'), h('div', { className: 'su-axis-row' }, h(AxisRangeControl, { side: 'past', stops: USAGE_RANGE_STOPS, ...range })))
-      : h('div', { className: 'su-charts', ref: charts }, model.charts.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, hover, setHover, range }))),
+      : h('div', { className: 'su-charts', ref: charts }, model.charts.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, hover, setHover, range, togglePeaks }))),
     h('p', { className: 'su-footnote' }, 'Per-call timing is reconstructed from message timestamps, so placement within a bucket is approximate. Cost is the API-equivalent price of the same usage, not what a subscription bills. Parallel agents count subagents, not a parent waiting for them or for your answer.',
       view.pricing_missing.length ? ` No price available for: ${view.pricing_missing.join(', ')} (counted as $0).` : ''));
 }
@@ -4114,8 +4153,9 @@ function plotKeys(event, count, setHover) {
 }
 export const periodTotalLabel = days => days === 1 ? '/ day' : Number.isInteger(days) && days > 1 ? `/ ${days} days` : 'total';
 export const periodMeanLabel = days => days === 1 ? 'mean over 24 h' : Number.isInteger(days) && days > 1 ? `mean over ${days} days` : 'mean';
-const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHover, range }) {
-  const { metric, series, layers, scale } = chart, count = model.buckets.length;
+const PeakGlyph = () => h('svg', { className: 'su-peak-glyph', viewBox: '0 0 16 10', 'aria-hidden': true }, h('path', { d: 'M1,8 C4,8 5,2 8,2 S12,6 15,4' }));
+const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHover, range, togglePeaks }) {
+  const { metric, series, layers, scale, peaks } = chart, count = model.buckets.length, withPeaks = !!(peaks?.shown && peaks.lines.length);
   const hovered = hover !== null && hover < count ? hover : null;
   const pct = hovered === null ? null : bucketX(hovered, count) / VIEW_W * 100;
   const move = event => {
@@ -4133,9 +4173,11 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
       sub: h('div', { className: 'su-chart-sub' }, h('span', { className: 'su-yunit' }, metric.mean ? `${metric.unit}, mean per ${model.unit}` : `${metric.unit} / ${model.unit}`),
       h('div', { className: 'su-legend' }, series.length ? series.map(item => pageTipped(`${item.label}: ${metric.format(item.total)} ${metric.mean ? 'on average' : 'total'} in this period`, h('span', { key: item.key, className: 'su-legend-item', 'data-series': item.key },
         h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', { className: 'su-legend-label' }, item.label), h('b', null, metric.format(item.total)))))
-        : h('span', { className: 'su-muted' }, 'Nothing in this period'))),
+        : h('span', { className: 'su-muted' }, 'Nothing in this period'),
+      series.length && peaks?.lines.length ? pageTipped(`Most ${metric.unit} running at once, per ${model.unit}. Click to show or hide.`,
+        h('button', { type: 'button', className: 'su-peak-toggle', 'aria-pressed': peaks.shown, onClick: togglePeaks }, h(PeakGlyph), h('span', { className: 'su-peak-label' }, 'peak'), h('b', null, integerNumber.format(peaks.value)))) : null)),
       // The range control occupies the zero label’s space, but the gridline can stay.
-      yaxis: h('div', { className: 'su-yaxis', 'aria-hidden': true }, scale.ticks.filter(tick => tick > 0).map(tick => h('span', { key: tick, style: { bottom: `${tick / scale.max * 100}%` } }, metric.format(tick)))),
+      yaxis: h('div', { className: 'su-yaxis', 'aria-hidden': true }, scale.ticks.filter(tick => tick > 0).map(tick => h('span', { key: tick, 'data-tick': tick, style: { bottom: `${tick / scale.max * 100}%` } }, metric.format(tick)))),
       svg: h('svg', { viewBox: `0 0 ${VIEW_W} ${VIEW_H}`, preserveAspectRatio: 'none', 'aria-hidden': true },
           model.dayLines.map(index => h('line', { key: `d${index}`, className: 'su-day-grid', x1: bucketX(index, count), x2: bucketX(index, count), y1: 0, y2: VIEW_H })),
           scale.ticks.map(tick => h('line', { key: tick, className: 'su-grid', x1: 0, x2: VIEW_W, y1: y(tick), y2: y(tick) })),
@@ -4144,12 +4186,13 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
             return h('g', { key: layer.key, 'data-series': layer.key },
               h('path', { className: 'su-area', d: layer.area, style: { fill: color, fillOpacity: mode === 'stacked' ? 0.3 : 0.06 } }),
               h('path', { className: 'su-line', d: layer.line, style: { stroke: color } }));
-          })),
+          }),
+          peaks ? peaks.lines.map(item => h('path', { key: `peak:${item.key ?? ''}`, className: 'su-peak-line', 'data-shown': String(peaks.shown), 'data-series': item.key ?? undefined, d: item.line, style: item.key ? { stroke: model.colors.get(item.key) } : undefined })) : null),
       axis: h('div', { className: 'su-axis-row' }, h(AxisRangeControl, { side: 'past', stops: USAGE_RANGE_STOPS, ...range }),
       h('div', { className: 'su-xaxis', 'aria-hidden': true }, model.labelIndexes.map((index, position) => h('span', { key: index, 'data-edge': index === 0 ? 'start' : index === count - 1 ? 'end' : undefined,
         style: { left: `${bucketX(index, count) / VIEW_W * 100}%` } }, model.labels[position]))))
     };
-  }, [chart, model, mode, range]);
+  }, [chart, model, mode, range, togglePeaks]);
   return h('section', { className: 'su-chart', 'data-metric': metric.key, 'aria-label': `${metric.title} chart` },
     parts.head, parts.sub,
     h('div', { className: 'su-plot-row' }, parts.yaxis,
@@ -4159,10 +4202,13 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
         hovered === null ? null : h(Fragment, null,
           h('div', { className: 'su-cross', style: { left: `${pct}%` } }),
           layers.map(layer => h('span', { key: layer.key, className: 'su-dot', style: { left: `${pct}%`, bottom: `${layer.upper[hovered] / scale.max * 100}%`, background: model.colors.get(layer.key) } })),
-          h('div', { className: 'su-tip', 'data-side': pct > 60 ? 'left' : 'right', style: pct > 60 ? { right: `calc(${100 - pct}% + 10px)` } : { left: `calc(${pct}% + 10px)` } },
+          h('div', { className: withPeaks ? 'su-tip su-tip-peaks' : 'su-tip', 'data-side': pct > 60 ? 'left' : 'right', style: pct > 60 ? { right: `calc(${100 - pct}% + 10px)` } : { left: `calc(${pct}% + 10px)` } },
             h('div', { className: 'su-tip-head' }, bucketLabel(model, hovered)),
-            series.map(item => h('div', { key: item.key, className: 'su-tip-row' }, h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', null, item.label), h('b', null, metric.format(item.values[hovered])))),
-            h('div', { className: 'su-tip-row su-tip-total' }, h('span'), h('span', null, 'Total'), h('b', null, metric.format(series.reduce((sum, item) => sum + item.values[hovered], 0)))))))),
+            withPeaks ? h('div', { className: 'su-tip-cols' }, h('span'), h('span'), h('b', null, 'mean'), h('i', null, 'peak')) : null,
+            series.map(item => h('div', { key: item.key, className: 'su-tip-row' }, h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', null, item.label), h('b', null, metric.format(item.values[hovered])),
+              withPeaks ? h('i', null, item.peaks ? integerNumber.format(item.peaks[hovered]) : '–') : null)),
+            h('div', { className: 'su-tip-row su-tip-total' }, h('span'), h('span', null, 'Total'), h('b', null, metric.format(series.reduce((sum, item) => sum + item.values[hovered], 0))),
+              withPeaks ? h('i', null, integerNumber.format(peaks.total[hovered])) : null))))),
     parts.axis);
 });
 const rateNumber = rate => rate < 10 ? rate.toFixed(1) : String(Math.round(rate));
@@ -4483,6 +4529,45 @@ function glideRange(grid, from, to, drawn, onEnd) {
   };
   grid.dataset.gliding = 'true';
   show(from.start, from.end);
+  handle = frame(step);
+  return { shown: () => shown, cancel: () => { if (handle) cancelFrame?.(handle); settle(); } };
+}
+// The chart is already drawn on the new scale; the viewBox opens on the old y range and eases to the new one, so curves keep their stroke and tick labels follow their gridlines.
+function glideScale(chart, from, to) {
+  const frame = globalThis.requestAnimationFrame, cancelFrame = globalThis.cancelAnimationFrame;
+  const plot = chart.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg');
+  if (!svg || typeof frame !== 'function') return null;
+  const height = plot.getBoundingClientRect().height, days = [...svg.querySelectorAll(':scope > line.su-day-grid')];
+  const ticks = [...chart.querySelectorAll('.su-yaxis > span')].map(node => ({ node, tick: Number(node.dataset.tick) })).filter(item => item.tick > 0);
+  let shown = from, handle = 0, started = null, done = false;
+  const show = max => {
+    shown = max;
+    const visible = VIEW_H * max / to, top = VIEW_H - visible;
+    svg.setAttribute('viewBox', `0 ${top} ${VIEW_W} ${visible}`);
+    for (const line of days) line.setAttribute('y1', String(Math.min(0, top)));
+    for (const { node, tick } of ticks) {
+      const share = tick / max;
+      node.style.translate = `0 ${((tick / to - share) * height).toFixed(2)}px`;
+      node.style.opacity = share > 1 ? String(clamp((1.1 - share) / 0.1, 0, 1)) : '';
+    }
+  };
+  const settle = () => {
+    if (done) return;
+    done = true; handle = 0; shown = to;
+    svg.setAttribute('viewBox', `0 0 ${VIEW_W} ${VIEW_H}`);
+    for (const line of days) line.setAttribute('y1', '0');
+    for (const { node } of ticks) { node.style.translate = ''; node.style.opacity = ''; }
+    delete chart.dataset.zooming;
+  };
+  const step = time => {
+    started ??= time;
+    const progress = Math.min(1, (time - started) / RANGE_MOTION_MS);
+    if (progress >= 1) { settle(); return; }
+    show(from + (to - from) * easeOutCubic(progress));
+    handle = frame(step);
+  };
+  chart.dataset.zooming = 'true';
+  show(from);
   handle = frame(step);
   return { shown: () => shown, cancel: () => { if (handle) cancelFrame?.(handle); settle(); } };
 }
@@ -4842,6 +4927,16 @@ ${SEGMENTED_FALLBACK_CSS}
 .su-plot{min-width:0;touch-action:pan-y;cursor:crosshair}.su-plot>svg{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
 .su-grid{stroke:var(--ui-stroke-secondary);stroke-width:1;vector-effect:non-scaling-stroke}
 .su-line{fill:none;stroke-width:1.5;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+/* Round caps on zero-length dashes draw dots; peaks fade while the y scale zooms. */
+.su-peak-line{fill:none;stroke:var(--ui-text-secondary);stroke-width:2;stroke-dasharray:0 4;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke;transition:opacity 220ms ease-out}.su-peak-line[data-shown=false]{opacity:0}
+.su-chart[data-zooming] .su-plot{overflow:clip;overflow-clip-margin:3px}
+@media (prefers-reduced-motion: reduce){.su-peak-line{transition:none}}
+.su-peak-toggle{display:inline-flex;align-items:center;gap:5px;margin:-3px 0;padding:2px 7px;border:1px solid transparent;border-radius:5px;background:color-mix(in srgb,var(--ui-text-primary) 10%,transparent);font:inherit;font-size:11px;color:var(--ui-text-secondary);cursor:pointer;white-space:nowrap}
+.su-peak-toggle:hover{background:color-mix(in srgb,var(--ui-text-primary) 17%,transparent)}.su-peak-toggle:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.su-peak-toggle b{font-weight:500;color:var(--ui-text-primary);font-variant-numeric:tabular-nums}
+.su-peak-toggle[aria-pressed=false]{background:transparent;border:1px dashed var(--ui-stroke-secondary);color:var(--ui-text-quaternary)}.su-peak-toggle[aria-pressed=false]:hover{background:color-mix(in srgb,var(--ui-text-primary) 7%,transparent)}
+.su-peak-toggle[aria-pressed=false] b{font-weight:400;color:var(--ui-text-quaternary)}.su-peak-toggle[aria-pressed=false] .su-peak-label{text-decoration:line-through}
+.su-peak-glyph{width:16px;height:10px;flex:none;overflow:visible}.su-peak-glyph path{fill:none;stroke:currentColor;stroke-width:2;stroke-dasharray:0 3.6;stroke-linecap:round}.su-peak-toggle[aria-pressed=false] .su-peak-glyph{opacity:.45}
 .su-past.su-area{fill:var(--su-color);fill-opacity:.22}.su-past.su-line{stroke:var(--su-color)}
 .su-projected.su-area{fill:var(--su-color);fill-opacity:.06}.su-projected.su-line{stroke:var(--su-color);stroke-dasharray:5 4}
 /* The averaging trendline takes the measurement arrow's neutral colour, which ties it to the "Average over" label, and a finer dash than the projection so the two never read as one curve. */
@@ -4854,6 +4949,8 @@ ${SEGMENTED_FALLBACK_CSS}
 .su-tip-head{margin-bottom:3px;color:var(--ui-text-secondary)}
 .su-tip-row{display:grid;grid-template-columns:8px minmax(0,1fr) auto;align-items:center;gap:6px}.su-tip-row>span:nth-child(2){overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.su-tip-row b{font-weight:500;font-variant-numeric:tabular-nums}
 .su-tip-total{margin-top:3px;padding-top:3px;border-top:1px solid var(--ui-stroke-secondary)}
+.su-tip-cols{display:grid;align-items:center;gap:6px;color:var(--ui-text-quaternary)}.su-tip-peaks .su-tip-row,.su-tip-cols{grid-template-columns:8px minmax(0,1fr) auto minmax(2.4em,auto)}
+.su-tip-row i,.su-tip-cols i{font-style:normal;text-align:right;font-variant-numeric:tabular-nums}.su-tip-row i{color:var(--ui-text-tertiary)}.su-tip-cols b{font-weight:400;text-align:right}
 .su-day-grid{stroke:var(--ui-stroke-secondary);stroke-opacity:.6;stroke-width:1;stroke-dasharray:2 3;vector-effect:non-scaling-stroke}
 .su-total-label{font-size:12px;font-weight:400;color:var(--ui-text-tertiary)}
 .su-xaxis{position:relative;height:16px;margin-left:56px;font-size:10px;color:var(--ui-text-quaternary)}
