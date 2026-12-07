@@ -131,13 +131,16 @@ export const host = {
     }
     if (method === 'command.dispatch') {
       if (!control.autotitler || params.name !== 'autotitler') throw new Error(`not a quick/plugin/bundle/skill command: ${params.name}`);
+      // The gateway (default) runs a command inside a session: no session_id is not_found, and its reply type is exec. The dashboard backend answers plugin.
+      const type = control.dispatchBackend === 'dashboard' ? 'plugin' : 'exec';
+      if (type === 'exec' && !params.session_id) throw new Error('not_found');
       const [, id] = params.arg.split(' ');
       control.afterAutotitle?.();
-      if (control.autotitlerOutput !== undefined) return { type: 'plugin', output: control.autotitlerOutput };
+      if (control.autotitlerOutput !== undefined) return { type, output: control.autotitlerOutput };
       const row = [...control.rows, ...(control.extra || [])].find(item => item.id === id);
-      if (!row) return { type: 'plugin', output: `  ${id.slice(0, 8)} skipped no messages` };
+      if (!row) return { type, output: `  ${id.slice(0, 8)} skipped no messages` };
       row.title = 'Regenerated title';
-      return { type: 'plugin', output: `  ${id.slice(0, 8)} renamed ${row.title}` };
+      return { type, output: `  ${id.slice(0, 8)} renamed ${row.title}` };
     }
     throw new Error(`Unexpected profile RPC ${method}`);
   },

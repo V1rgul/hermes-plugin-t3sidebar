@@ -1826,7 +1826,7 @@ test('Rename with AutoTitler dispatches rename-now for the surfaced tip and refr
   assert.equal(action.disabled, false);
   await click(action); await tick();
   const dispatch = mock.calls.filter(call => call[0] === 'requestProfile' && call[2] === 'command.dispatch');
-  assert.deepEqual(dispatch.map(call => call[3]), [{ name: 'autotitler', arg: 'rename-now tip' }]);
+  assert.deepEqual(dispatch.map(call => call[3]), [{ name: 'autotitler', arg: 'rename-now tip', session_id: 'tip' }]);
   assert.equal(dispatch[0][1].connectionId, 'source-a');
   assert.equal(row('root').querySelector('.sf-row-title').textContent, 'Regenerated title');
   assert.equal($('.sf-session-menu .sf-menu-heading').textContent, 'Regenerated title', 'the menu stays open and shows the new title');
@@ -1842,6 +1842,9 @@ test('Rename with AutoTitler reports skipped, foreign and switched-source result
   await assert.rejects(controller.autotitlerRename(flow.captureScope(), item), /AutoTitler:/);
   mock.control.autotitlerOutput = '  tip keep Runtime classification';
   assert.deepEqual(await controller.autotitlerRename(flow.captureScope(), item), { outcome: 'keep', title: 'Runtime classification' });
+  mock.control.dispatchBackend = 'dashboard';
+  assert.deepEqual(await controller.autotitlerRename(flow.captureScope(), item), { outcome: 'keep', title: 'Runtime classification' }, 'the dashboard backend answers plugin');
+  delete mock.control.dispatchBackend;
   delete mock.control.autotitlerOutput;
   mock.control.afterAutotitle = () => mock.switchScope();
   await assert.rejects(controller.autotitlerRename(flow.captureScope(), item), /Source\/profile changed/);

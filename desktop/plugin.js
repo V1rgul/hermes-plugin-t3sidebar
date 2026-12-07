@@ -1098,8 +1098,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       try {
         const route = await routeFor(scope);
         // Do not block list reads for the duration of a model call.
-        const result = await fenced(scope, () => env.host.requestProfile(route, 'command.dispatch', { name: 'autotitler', arg: `rename-now ${id}` }, 120_000));
-        const output = result?.type === 'plugin' && typeof result.output === 'string' ? result.output.trim() : '';
+        // The gateway runs a command inside a session and refuses one without `session_id` as not_found; the dashboard backend ignores a session it has not opened. The gateway answers `exec`, the dashboard `plugin`.
+        const result = await fenced(scope, () => env.host.requestProfile(route, 'command.dispatch', { name: 'autotitler', arg: `rename-now ${id}`, session_id: id }, 120_000));
+        const output = (result?.type === 'exec' || result?.type === 'plugin') && typeof result.output === 'string' ? result.output.trim() : '';
         // AutoTitler replies "<first 8 id chars> <action> <title or reason>".
         const [, prefix, outcome, detail = ''] = /^(\S+)\s+(\S+)\s*([\s\S]*)$/.exec(output) || [];
         if (!prefix || !id.startsWith(prefix)) throw new Error(output ? `AutoTitler: ${output}` : 'AutoTitler did not report a result.');
