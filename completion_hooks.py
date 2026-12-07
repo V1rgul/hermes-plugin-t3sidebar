@@ -20,6 +20,8 @@ from .gateway_processes import gateway_runner, owed_processes
 
 log = logging.getLogger(__name__)
 NON_HUMAN = frozenset({"cron", "subagent", "delegate", "internal", "unknown", "kanban", "tool", "oneshot"})
+# A row the person typed has no display kind, or `steer` when sent during a turn; heartbeats, process and delegation notices, auto-continue and compaction rows each carry their own.
+TYPED_DISPLAY_KINDS = frozenset({"steer"})
 TERMINAL_DELEGATIONS = frozenset({"completed", "success", "error", "failed", "interrupted", "cancelled", "canceled"})
 # Mirrors native `OWED_SQL` (persistence/sqlite/authority/subagents.py): auto-resume can mark the stopped unit delivered while its report is still owed to the parent on that unit's route.
 OWED_RESUME_SQL = (
@@ -127,6 +129,39 @@ def heartbeat_fired_at(home, aliases):
 	return max(fired, default=None)
 
 
+def typed_turn(messages):
+	"""Hermes persists the turn's user row only after `pre_llm_call`, so classify the staged message it passes: before turn-start compaction the last user row is this turn's, and it already carries the display kind it will be stored with."""
+	try:
+		current = next((message for message in reversed(messages) if isinstance(message, dict) and message.get("role") == "user"), None)
+		if current is None or (current.get("display_kind") is not None and current.get("display_kind") not in TYPED_DISPLAY_KINDS):
+			return False
+		content = current.get("content")
+		text = content if isinstance(content, str) else ""
+	except Exception:
+		return False
+	# Desktop's own backend submits a /heartbeat tick as a plain prompt, and older notices carry no display kind; both are recognised by their opening text.
+	try:
+		from hermes_cli.heartbeat import HEARTBEAT_PROMPT_TEMPLATE
+		if text.startswith(HEARTBEAT_PROMPT_TEMPLATE.split("{", 1)[0]):
+			return False
+		from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+		return not is_user_role_scaffolding({"role": "user", "content": text})
+	except Exception:
+		return True
+
+
+def steered_since(home, aliases, since):
+	"""A steer typed during a turn is appended to it without a new `pre_llm_call`, so the turn end looks for one."""
+	ids = sorted(aliases)
+	try:
+		with closing(sqlite3.connect((home / "state.db").as_uri() + "?mode=ro", uri=True, timeout=1)) as connection:
+			return connection.execute(
+				f"SELECT 1 FROM messages WHERE role = 'user' AND display_kind = 'steer' AND timestamp >= ? AND session_id IN ({','.join('?' for _ in ids)}) LIMIT 1",
+				[since, *ids]).fetchone() is not None
+	except Exception:
+		return False
+
+
 def awaits_processes(owners):
 	try:
 		runner = gateway_runner()
@@ -190,8 +225,8 @@ class CompletionObserver:
 	def _key(task_id, turn_id):
 		return (_identifier(task_id), _identifier(turn_id))
 
-	def on_pre_llm_call(self, *, session_id=None, task_id=None, turn_id=None, platform=None, **_ignored):
-		# Ignore native payload content; receipts may contain only identifiers, timestamps and lifecycle flags.
+	def on_pre_llm_call(self, *, session_id=None, task_id=None, turn_id=None, platform=None, conversation_history=None, **_ignored):
+		# The staged prompt is only classified, never kept; receipts may contain only identifiers, timestamps and lifecycle flags.
 		try:
 			started = self.clock()
 			started_wall = time.time()
@@ -209,6 +244,7 @@ class CompletionObserver:
 				self._receipts[key] = pending
 			snapshot = native_snapshot(self.home, sid, dispatched_before=started_wall)
 			fired = heartbeat_fired_at(self.home, snapshot.aliases) if snapshot is not None else None
+			typed = snapshot is not None and typed_turn(conversation_history)
 			with self._lock:
 				now = self.clock()
 				self._prune(now)
@@ -221,12 +257,33 @@ class CompletionObserver:
 					if snapshot is not None and snapshot.archived:
 						if not restore_archived_activity(self.home, sid, snapshot):
 							snapshot = None
+					if snapshot is not None and typed:
+						self._resume(snapshot.root)
 					recorded = snapshot is not None and self._begin_run(snapshot.root, key[1], started_wall, fired)
-					self._receipts[key] = (started, snapshot, recorded)
+					self._receipts[key] = (started, snapshot, recorded, started_wall)
 					self._prune(now)
 		except Exception as exc:
 			log.debug("Completion begin observation unavailable (%s)", type(exc).__name__)
 		return None
+
+	def on_human_input_resolved(self, *, kind=None, outcome=None, session_id=None, platform=None, **_ignored):
+		# Approvals, sudo prompts and MCP forms also wait on the person but are not part of the conversation; a cancelled or timed-out question was not answered.
+		try:
+			if kind != "clarify" or outcome != "submitted" or not self._same_home() or (platform and not _human(platform)):
+				return None
+			snapshot = native_snapshot(self.home, _identifier(session_id))
+			with self._lock:
+				if snapshot is not None and not self._closed and self._same_home():
+					self._resume(snapshot.root)
+		except Exception as exc:
+			log.debug("Answer observation unavailable (%s)", type(exc).__name__)
+		return None
+
+	def _resume(self, root):
+		try:
+			self.store.resume(root)
+		except Exception as exc:
+			log.debug("Snooze resume unavailable (%s)", type(exc).__name__)
 
 	def _begin_run(self, root, turn_id, started_wall, heartbeat_fired_at):
 		try:
@@ -269,6 +326,10 @@ class CompletionObserver:
 					self.store.end_run(key[1], pending)
 				except Exception as exc:
 					log.debug("Turn end unavailable (%s)", type(exc).__name__)
+			if receipt is not None and before is not None and steered_since(self.home, before.aliases, receipt[3]):
+				with self._lock:
+					if not self._closed and self._same_home():
+						self._resume(before.root)
 			if (completed is not True or failed is not False or interrupted is not False
 					or (platform and not _human(platform)) or receipt is None):
 				return None
@@ -298,4 +359,5 @@ def register_completion_hooks(ctx):
 	observer = CompletionObserver(get_hermes_home())
 	ctx.register_hook("pre_llm_call", observer.on_pre_llm_call)
 	ctx.register_hook("on_session_end", observer.on_session_end)
+	ctx.register_hook("on_human_input_resolved", observer.on_human_input_resolved)
 	ctx.on_unload(observer.close)

@@ -2,8 +2,10 @@ import * as sdk from '@hermes/plugin-sdk';
 import { cloneElement, createContext, createElement as h, Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useContext, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 const { host, useValue, useQuery, useMutation, useQueryClient, queryClient, gatewayActivationEpoch } = sdk;
-export const SECTIONS = ['pinned', 'active', 'working', 'snoozed', 'archived'];
-const LABELS = { active: 'Ready', pinned: 'Pinned', working: 'Working', snoozed: 'Snoozed', archived: 'Archived' };
+export const SECTIONS = ['pinned', 'active', 'working', 'snoozed', 'parked', 'archived'];
+const LABELS = { active: 'Ready', pinned: 'Pinned', working: 'Working', snoozed: 'Snoozed', parked: 'Parked', archived: 'Archived' };
+// Shelves below Ready, each with a heading and a remembered fold.
+const SHELVES = ['working', 'snoozed', 'parked', 'archived'];
 const EMPTY_STATE = { version: 1, sessions: {} };
 const EMPTY_ROWS = [];
 const DEFAULT_META = { state: 'active', pinned: false };
@@ -252,6 +254,8 @@ export function useShownPage() {
   return host.state.focusedSessionId && focused !== primary ? null : pages.at(-1) ?? null;
 }
 export const durableId = row => row._lineage_root_id || row.id;
+// A parked session is an active one with no wake time; the backend keeps its state 'active' so older plugin versions can still read it.
+export const parked = meta => meta?.state === 'active' && Number.isFinite(meta.parked_at) && meta.parked_at > 0;
 export const aliases = row => [...new Set([row.id, row.resolved_id, durableId(row), ...(row._lineage_ids || [])].filter(Boolean))];
 const hasAlias = (row, id) => !!id && (row.id === id || row.resolved_id === id || durableId(row) === id || !!row._lineage_ids?.includes(id));
 export function seconds(value) {
@@ -273,7 +277,7 @@ const foldStorageKey = scope => JSON.stringify(['folds', scope.connectionId, sco
 function readFolds(ctx, scope) {
   try {
     const value = ctx.storage.get(foldStorageKey(scope), {});
-    return Object.fromEntries(['working', 'snoozed', 'archived'].filter(key => typeof value?.[key] === 'boolean').map(key => [key, value[key]]));
+    return Object.fromEntries(SHELVES.filter(key => typeof value?.[key] === 'boolean').map(key => [key, value[key]]));
   } catch (_) { return {}; }
 }
 export function sameScope(a, b) { return a.connectionId === b.connectionId && a.profile === b.profile && a.epoch === b.epoch; }
@@ -300,6 +304,7 @@ export function validState(value) {
   for (const item of Object.values(value.sessions)) {
     if (!item || !['active', 'settled', 'snoozed'].includes(item.state) || typeof item.pinned !== 'boolean' ||
       (item.state === 'snoozed' && !(Number.isFinite(item.wake_at) && item.wake_at > 0)) ||
+      (item.parked_at != null && !(item.state === 'active' && Number.isFinite(item.parked_at) && item.parked_at > 0)) ||
       (item.woke_at != null && !(Number.isFinite(item.woke_at) && item.woke_at > 0))) throw new Error('Invalid hermes-t3sidebar metadata.');
   }
   if (value.completions !== undefined) {
@@ -495,6 +500,7 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
       : row.archived === true ? observed === 'working' ? 'working' : 'archived'
       : observed === 'unknown' ? 'active'
       : meta.state === 'snoozed' && !woke ? 'snoozed'
+      : parked(meta) ? 'parked'
       : meta.pinned ? 'pinned'
       : observed === 'working' ? 'working' : 'active';
     const newSession = isEmptySession(row, runtimeKnown ? matches : [], ids);
@@ -554,8 +560,9 @@ export function verifyAction(state, id, payload) {
   const item = state.sessions[id];
   const expected = payload.action === 'ack_done' ? !!state.completions && state.completions[id]?.done_token !== payload.done_token
     : payload.action === 'ack_wake' ? item?.woke_at !== payload.woke_at : payload.action === 'settle' ? item?.state === 'settled'
-    : payload.action === 'restore' ? item?.state === 'active'
+    : payload.action === 'restore' ? item?.state === 'active' && !parked(item)
     : payload.action === 'snooze' ? item?.state === 'snoozed' && item?.wake_at === payload.wake_at
+    : payload.action === 'park' ? parked(item)
     : payload.action === 'pin' ? item?.pinned === true : item?.pinned === false;
   if (!expected) throw new Error('The server did not confirm this change. Refresh and retry.');
   return state;
@@ -898,8 +905,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           try {
             state = validState(await fenced(scope, () => ctx.rest('/state')));
             const meta = state.sessions[id];
-            // Without a metadata entry, the companion cannot backfill an older conversation restored to Ready.
-            const metadataPayload = !archived && (!meta || meta.state !== 'active') ? { action: 'restore' } : null;
+            // Without a metadata entry, the companion cannot backfill an older conversation restored to Ready. A park ends with the archive, so an unarchive from Desktop's own Archived Chats also lands in Ready.
+            const metadataPayload = (!archived && (!meta || meta.state !== 'active')) || parked(meta) ? { action: 'restore' } : null;
             if (metadataPayload) {
               await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}`, { method: 'POST', body: metadataPayload }));
               state = verifyAction(validState(await fenced(scope, () => ctx.rest('/state'))), id, metadataPayload);
@@ -914,7 +921,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           const body = /(?:^|error:\s*)409:\s*(\{.*\})\s*$/is.exec(String(error?.message ?? error))?.[1];
           let detail;
           try { detail = body && JSON.parse(body).detail; } catch (_) {  }
-          if (['pin', 'snooze'].includes(payload.action) && detail === 'native_session_archived') throw new Error('Unarchive this session before pinning or snoozing it.');
+          if (['pin', 'snooze', 'park'].includes(payload.action) && detail === 'native_session_archived') throw new Error('Unarchive this session before pinning, snoozing or parking it.');
           throw error;
         }
         const value = verifyAction(validState(await fenced(scope, () => ctx.rest('/state'))), id, payload);
@@ -1376,8 +1383,8 @@ const CSS = `
 .sf-search input::-webkit-search-cancel-button{-webkit-appearance:none}.sf-search .sf-clear{width:20px;height:20px;padding:2px;visibility:visible;opacity:1}
 .sf-header input{font-size:14px}.sf-menu select{max-width:260px;background:var(--ui-bg-quaternary);color:var(--ui-text-primary);border:1px solid var(--ui-stroke-secondary)}
 .sf-scroll{overflow:hidden;flex:1;min-height:0;display:flex;flex-direction:column;padding:0 6px;gap:1px}
-.sf{interpolate-size:allow-keywords}.sf-shelves{display:flex;flex-direction:column;flex:1;min-height:0;gap:1px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--ui-text-primary) 28%,transparent) transparent}.sf-shelves>.sf-section{flex:1 1 0;transition:flex-grow .22s ease,min-height .22s ease,max-height .22s ease}.sf-shelves>.sf-section[data-section=active]{min-height:max(calc(min(var(--sf-count),1) * var(--sf-card-stride)),min(40%,calc(var(--sf-count) * var(--sf-card-stride)),calc(100% - 93px - var(--sf-floor-cards,0) * var(--sf-card-stride))));max-height:max-content;margin-bottom:auto}.sf-shelves>.sf-section:is([data-section=working],[data-section=snoozed],[data-section=archived]){min-height:max(calc(30px + min(var(--sf-count),1) * var(--sf-card-stride)),min(calc(30px + min(var(--sf-count),2) * var(--sf-card-stride)),calc(20% - 1px)));max-height:max-content}.sf-shelves>.sf-section[data-section=archived]{max-height:40%;max-height:calc-size(max-content,min(size,40%))}.sf-shelves>.sf-section[data-closed=true]{flex-grow:0;min-height:30px;max-height:30px}
-/* Shelves are a flex column: every section starts from zero and takes an equal share (flex-grow), bounded by its min/max heights, so constrained sections end up the same height. The 20% minima give up 1px each for the gaps, so 40% + 3 × 20% fits exactly. Ready takes up to 40% first (its minimum) and absorbs unused space below its cards (auto margin) so headings stay at the bottom. Working and Snoozed keep up to two cards (20% in short panes) and can grow to all their cards; Archived stops at 40%. No shelf holding a card ever drops below its header and one whole card, whatever the share: a title is never cut to its metadata line. Ready's 40% gives way first to the other shelves' floors (three 30px headings, their gaps and one card per open populated shelf, counted in --sf-floor-cards); only when the floors alone exceed a short pane does the shelves area scroll as a whole instead of clipping the lowest shelves. Folding transitions flex-grow plus min/max-height (interpolate-size makes max-content animatable), so the edge moves from the first frame whether the section is squeezed or fits its cards. */
+.sf{interpolate-size:allow-keywords}.sf-shelves{display:flex;flex-direction:column;flex:1;min-height:0;gap:1px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--ui-text-primary) 28%,transparent) transparent}.sf-shelves>.sf-section{flex:1 1 0;transition:flex-grow .22s ease,min-height .22s ease,max-height .22s ease}.sf-shelves>.sf-section[data-section=active]{min-height:max(calc(min(var(--sf-count),1) * var(--sf-card-stride)),min(40%,calc(var(--sf-count) * var(--sf-card-stride)),calc(100% - var(--sf-shelves,3) * 31px - var(--sf-floor-cards,0) * var(--sf-card-stride))));max-height:max-content;margin-bottom:auto}.sf-shelves>.sf-section:is([data-section=working],[data-section=snoozed],[data-section=parked],[data-section=archived]){min-height:max(calc(30px + min(var(--sf-count),1) * var(--sf-card-stride)),min(calc(30px + min(var(--sf-count),2) * var(--sf-card-stride)),calc(60% / var(--sf-shelves,3) - 1px)));max-height:max-content}.sf-shelves>.sf-section[data-section=archived]{max-height:40%;max-height:calc-size(max-content,min(size,40%))}.sf-shelves>.sf-section[data-closed=true]{flex-grow:0;min-height:30px;max-height:30px}
+/* Shelves are a flex column: every section starts from zero and takes an equal share (flex-grow), bounded by its min/max heights, so constrained sections end up the same height. The other shelves' minima split the remaining 60% (20% each for three shelves, 15% for four while Parked shows, counted in --sf-shelves) and give up 1px each for the gaps, so it fits exactly. Ready takes up to 40% first (its minimum) and absorbs unused space below its cards (auto margin) so headings stay at the bottom. Working, Snoozed and Parked keep up to two cards (their share of 60% in short panes) and can grow to all their cards; Archived stops at 40%. No shelf holding a card ever drops below its header and one whole card, whatever the share: a title is never cut to its metadata line. Ready's 40% gives way first to the other shelves' floors (a 30px heading and gap per shelf and one card per open populated shelf, counted in --sf-floor-cards); only when the floors alone exceed a short pane does the shelves area scroll as a whole instead of clipping the lowest shelves. Folding transitions flex-grow plus min/max-height (interpolate-size makes max-content animatable), so the edge moves from the first frame whether the section is squeezed or fits its cards. */
 .sf-section{display:flex;flex-direction:column;min-height:0;overflow:hidden}/* Pinned sessions are meant to stay in sight: the group keeps its natural height and Ready shrinks first. Oversized groups scroll past 60% of the list or what leaves 450px for Ready and the shelves; short sidebars fall back to 18% so every shelf keeps a body. */.sf-section[data-section=pinned]{flex:none;max-height:max(18%,min(60%,calc(100% - 450px)))}
 /* Pinned cards form one outlined group marked by a single pin on its top border, rather than a pin per card. The outline runs exactly along the cards' backgrounds (inside their transparent margin border, with the same inner corner radii) and under them: cards keep Ready's width, and a hovered or selected card covers its part of the outline, including the gap the outline's mask leaves behind the pin, so the pin needs no background colour of its own. */
 .sf-section[data-section=pinned][data-populated=true]{position:relative;isolation:isolate;padding-top:calc(7px - var(--sf-card-margin,1px))}
@@ -1450,6 +1457,7 @@ const CSS = `
 /* Two lines per button: the choice in primary text at Desktop's button weight, then where it lands, smaller, regular and tertiary, so the two read apart at a glance. */.sf-snooze-label{font-size:12px;font-weight:500;color:var(--ui-text-primary)}.sf-snooze-detail{font-size:11px;font-weight:400;color:var(--ui-text-tertiary)}
 /* The custom field takes the buttons' fill, corners (Desktop's Button is rounded-[2.5px]) and hover instead of an input border; Desktop's select chevron is laid over the native picker button, which stays clickable but transparent. */.sf-snooze-field{position:relative;display:flex;min-width:0}.sf-menu .sf-snooze-field input{flex:1;height:28px;padding:0 8px 0 10px;border:0;border-radius:2.5px;background:color-mix(in srgb,var(--ui-text-primary) 6%,transparent);font-size:12px;font-variant-numeric:tabular-nums;color-scheme:inherit;transition:background-color 100ms cubic-bezier(.4,0,.2,1)}.sf-menu .sf-snooze-field input:hover:not(:disabled){background:var(--ui-control-hover-background,color-mix(in srgb,var(--ui-text-primary) 12%,transparent))}.sf-snooze-field input::-webkit-calendar-picker-indicator{width:16px;height:16px;margin:0;padding:0;opacity:0;cursor:pointer}.sf-snooze-chevron{position:absolute;right:8px;top:50%;transform:translateY(-50%);display:inline-flex;pointer-events:none;color:var(--ui-text-primary);opacity:.6}.sf-snooze-field:hover .sf-snooze-chevron{opacity:1}
 /* The snooze menu's title line keeps the session menu's 24px height, set there by its buttons. */.sf-menu .sf-snooze-head{min-height:24px}
+/* Indefinitely reads on one line, its destination beside it, in the presets' icon column and fill. */.sf-menu .sf-snooze-park{display:grid;grid-template-columns:28px minmax(0,1fr);gap:4px;align-items:center}.sf-menu .sf-snooze-park .sf-snooze-choice{display:flex;flex-direction:row;flex-wrap:wrap;align-content:center;align-items:baseline;gap:6px}
 .sf-project-choice{display:flex;align-items:center;gap:7px;min-width:0}.sf-project-choice[aria-expanded=true]{background:var(--chrome-action-hover,var(--ui-bg-quaternary));color:var(--ui-text-primary)}.sf-project-picker .sf-project-choice[aria-pressed=true]{background:var(--sf-active-fill);color:var(--ui-text-primary)}
 .sf-project-picker{box-sizing:border-box;width:min(440px,calc(100vw - 18px));min-width:0;max-width:none;max-height:min(720px,calc(100dvh - 24px),calc(var(--radix-popover-content-available-height,100dvh) - 2px));overflow:hidden}.sf-project-picker>strong,.sf-project-picker>input{flex-shrink:0}.sf-project-picker>input{box-sizing:border-box;min-width:0}.sf-menu.sf-project-picker>.sf-project-options{gap:0;overflow-y:auto;overscroll-behavior:contain;min-height:0}.sf-project-picker .sf-project-choice{box-sizing:border-box;flex-shrink:0;width:100%;height:24px;min-height:24px;padding:4px 8px;font-size:12px;line-height:16px;gap:8px;border:0}.sf-project-picker .sf-project-icon{width:14px;height:14px}.sf-project-details{display:flex;align-items:center;gap:12px;flex:1;min-width:0;text-align:left}.sf-project-details>.sf-project-name,.sf-project-path{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}.sf-project-details>.sf-project-name{max-width:55%}.sf-project-path{flex:1;margin-left:auto;text-align:right;font-size:11px;font-weight:400;line-height:16px;color:var(--ui-text-tertiary)}
 /* A project created in the last day with no session yet. The negative margin halves the details gap so the label reads as part of the name. */
@@ -1585,6 +1593,9 @@ function statusIcon(status, glyph = status) {
 }
 // Tabler v3.44.0 (MIT), the Desktop SDK's own icon family; these glyphs are not exported by the SDK.
 const BUNDLED_ICONS = {
+  // Lucide (lucide-react 0.577.0) square-parking and square-parking-off (ISC), the rounded square written as a path.
+  SquareParking: ['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2', 'M9 17V7h4a3 3 0 0 1 0 6H9'],
+  SquareParkingOff: ['M3.6 3.6A2 2 0 0 1 5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-.59 1.41', 'M3 8.7V19a2 2 0 0 0 2 2h10.3', 'm2 2 20 20', 'M13 13a3 3 0 1 0 0-6H9v2', 'M9 17v-2.3'],
   // Lucide v1.59.0 chart-no-axes-column (ISC).
   ChartNoAxesColumn: ['M5 21v-6', 'M12 21V3', 'M19 21V9'],
   // Lucide v1.59.0 refresh-cw (ISC) is symmetric about the box centre, so it spins in place.
@@ -2265,6 +2276,11 @@ function SnoozeActions({ row, mutate, disabled, presetTime, snoozeDetail, title 
           h('input', { type: 'datetime-local', value, disabled: off, 'aria-label': 'Custom snooze date and time', onChange: event => { setValue(event.target.value); setError(''); } }),
           h('span', { className: 'sf-snooze-chevron', 'aria-hidden': true }, sdk.Codicon ? h(sdk.Codicon, { name: 'chevron-down', size: 16 }) : '⌄')),
         h(IconButton, { type: 'submit', label: 'Apply custom snooze', name: 'Check', glyph: '✓', disabled: off || !value, 'data-valid': customValid }))),
+      // No wake time is a different kind of choice from a later one, hence the rule above it.
+      h('div', { className: 'sf-menu-separator', role: 'separator' }),
+      h('div', { className: 'sf-snooze-park' }, h('span', { className: 'sf-snooze-lead', 'aria-hidden': true }, icon('SquareParking', 'P')),
+        h(sdk.Button, { type: 'button', variant: 'ghost', size: 'sm', className: 'sf-snooze-choice', disabled: off, 'aria-label': 'Indefinitely', 'aria-description': 'Moves the session to Parked, with no wake time',
+          onClick: () => run({ action: 'park' }) }, h('span', { className: 'sf-snooze-label' }, 'Indefinitely'), h('span', { className: 'sf-snooze-detail' }, '→ Parked'))),
     error ? h('div', { role: 'alert', className: 'sf-error' }, error) : null);
 }
 const STATS_TIPS = {
@@ -2521,6 +2537,10 @@ function SessionRow({ row, active, hidden, draftPresent, lastSend, controller, s
   // The synced draft can lag a composer edit by one sync interval, so it must not override the focused composer’s result.
   const hasDraft = (row.newSession ? draftPresent : draft.data === true && !draft.isError) || !active && row.drafted;
   const attention = row.status === 'waiting', snoozed = row.section === 'snoozed', badge = snoozed ? null : cardStatus(row, active);
+  // From the park itself, not the shelf: a parked session waiting for an answer shows in Ready and must still offer Unpark.
+  const isParked = row.archived !== true && parked(row.meta);
+  // Parking replaces the snooze trigger, so its menu would otherwise reappear on its own after Unpark.
+  useEffect(() => { if (isParked && menu?.kind === 'snooze' && menu.open) setOpen('snooze')(false); }, [isParked]);
   const tokens = showTokens ? compactTokens(row) : null, provider = providerMark(row.provider);
   // Keep distinct React keys for age and status so the motion refs receive the outgoing node instead of React reusing it.
   const timeKind = badge || 'age', snoozeRunning = snoozed && isWorking(row);
@@ -2533,7 +2553,7 @@ function SessionRow({ row, active, hidden, draftPresent, lastSend, controller, s
     else onNavigate(event, row.key);
   };
   const details = [row.cwd, row.git_branch, row.status === 'waiting' ? 'Waiting for approval or answer' : isWorking(row) ? workingDetails && workingDetail(row) || 'working' : row.status, hasDraft && 'Unsent draft'].filter(Boolean);
-  return h('div', { ref: element, className: 'sf-row', 'data-menu-open': menuOpen || snoozeOpen, 'data-current': active, 'data-has-draft': hasDraft, 'data-working': isWorking(row), 'data-unread': row.archived !== true && (!!(!active && row.completion?.done_token) || row.unread === true || row.woke) || attention, 'data-dimmed': ['working', 'snoozed', 'archived'].includes(row.section), 'data-session-id': row.key,
+  return h('div', { ref: element, className: 'sf-row', 'data-menu-open': menuOpen || snoozeOpen, 'data-current': active, 'data-has-draft': hasDraft, 'data-working': isWorking(row), 'data-unread': row.archived !== true && (!!(!active && row.completion?.done_token) || row.unread === true || row.woke) || attention, 'data-dimmed': SHELVES.includes(row.section), 'data-session-id': row.key,
     onPointerEnter: reveal.enter, onPointerLeave: reveal.leave,
     onContextMenu: event => { event.preventDefault(); openMenu('actions'); } },
     h('button', { type: 'button', className: 'sf-open', ref, 'aria-current': active ? 'page' : undefined,
@@ -2558,7 +2578,9 @@ function SessionRow({ row, active, hidden, draftPresent, lastSend, controller, s
         hasDraft ? h('span', { className: 'sf-draft-mark', ref: motion.draft, role: 'img', 'aria-label': 'Unsent draft' }, icon('Pencil', '✎')) : null),
       h('span', { className: 'sf-row-title', ref: reveal.title }, sessionTitle(row))),
     h('div', { className: 'sf-hover', 'data-sf-tip-anchor': true },
-      row.archived !== true ? withMenu('snooze', h(IconButton, { label: 'Snooze session', name: 'Alarm', glyph: '◷', disabled, 'aria-haspopup': 'dialog', 'aria-expanded': snoozeOpen, tip: 'card', ...bare('snooze') }),
+      // Unpark acts at once: a parked session has no wake time to show or change, and choosing one again starts from Ready.
+      isParked ? h(IconButton, { label: 'Unpark session', name: 'SquareParkingOff', glyph: 'P', disabled, tip: 'card', onClick: () => void mutate(row, { action: 'restore' }) })
+      : row.archived !== true ? withMenu('snooze', h(IconButton, { label: 'Snooze session', name: 'Alarm', glyph: '◷', disabled, 'aria-haspopup': 'dialog', 'aria-expanded': snoozeOpen, tip: 'card', ...bare('snooze') }),
         () => h(RowActions, { row, scope, controller, mutate, disabled, presetTime, snoozeDetail, snoozeOnly: true })) : null,
       h(sdk.Button, { type: 'button', variant: 'ghost', size: 'xs', className: 'sf-icon sf-archive', 'aria-label': row.archived === true ? 'Unarchive session' : 'Archive session', disabled: disabled || (row.archived !== true && row.status !== 'idle'),
         ...sharedTip(row.archived === true ? 'Unarchive session' : 'Archive session'),
@@ -3095,7 +3117,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
     const entries = sections[section], closed = isClosed(section);
     const items = h(SessionWindow, { entries, section, renderRow, navigators, rowRefs, animate: settled, menuKey: menu?.open ? menu.key : null, strideKey: section === 'pinned' ? pinnedLines : null });
     const headerless = section === 'active' || section === 'pinned';
-    const floors = section === 'active' ? { '--sf-floor-cards': ['working', 'snoozed', 'archived'].filter(other => !isClosed(other) && sections[other].length > 0).length } : null;
+    const floors = section === 'active' ? { '--sf-floor-cards': SHELVES.filter(other => !isClosed(other) && sections[other].length > 0).length } : null;
     return h('section', { key: section, className: 'sf-section', 'aria-label': LABELS[section], 'data-section': section, 'data-populated': entries.length > 0, 'data-closed': closed, style: { '--sf-count': entries.length, ...floors } },
       !headerless ? h('button', { type: 'button', className: 'sf-section-toggle', 'aria-expanded': !closed, 'aria-label': `${LABELS[section]} (${entries.length})`,
         onClick: () => setCollapsed(previous => ({ ...previous, [section]: !previous[section] })) },
@@ -3111,7 +3133,9 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
 
   };
   // Memoizing the section tree, not just its cards, avoids traversing large lists on unrelated toolbar changes.
-  const renderedSections = useMemo(() => SECTIONS.map(renderSection), [sections, collapsed, searching, filtering, settled, activeId, activeOwner,
+  // Parked appears only while it holds a session, as Pinned does, so the sidebar of someone who never parks keeps its three shelves and their space.
+  const shown = useMemo(() => SECTIONS.filter(section => section !== 'parked' || sections.parked.length > 0), [sections]);
+  const renderedSections = useMemo(() => shown.map(renderSection), [shown, sections, collapsed, searching, filtering, settled, activeId, activeOwner,
     scope, controller, mutate, selectProject, disabled, focusRow, navigate, rowRef, now, presetTime, workingDetails, pinnedLines, showTokens, emptyDrafts, menu,
     archives.isError, archives.error, !archives.data, archives.isLoading, archives.isFetching, archives.data?.has_more]);
   // With body pinning in place, profiling found no frame-time gain from a pixel allocator; flex is simpler but less precise in short panes.
@@ -3170,7 +3194,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
         canExpand ? h('div', { className: 'sf-no-match-hint' }, 'Search covers loaded sessions only.') : null,
         canExpand ? h('div', { className: 'sf-no-match-actions' }, h(sdk.Button, { variant: 'ghost', size: 'xs', disabled: expanded.isFetching, onClick: browseOlder }, 'Browse older sessions')) : null) : null,
       renderedSections[0],
-      h('div', { ref: shelvesRef, className: 'sf-shelves' }, ...renderedSections.slice(1))),
+      h('div', { ref: shelvesRef, className: 'sf-shelves', style: { '--sf-shelves': shown.length - 2 } }, ...renderedSections.slice(1))),
     canExpand && !noMatch ? h(Note, null, h(sdk.Button, { variant: 'ghost', size: 'xs', disabled: expanded.isFetching, onClick: browseOlder }, 'Browse older sessions')) : null,
     sharedTips() ? h(SharedTips, { api: paneTips, root }) : null,
     h(UsageFooter, { ctx, scope, companion: !!sessions.data && !sessions.data.capped, onClosePage: closePage }),

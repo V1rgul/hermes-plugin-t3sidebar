@@ -118,6 +118,34 @@ class CompletionStore:
 		return self._write("UPDATE session_runs SET ended_at = ?, pending = ? WHERE turn_id = ? AND ended_at IS NULL",
 			(now, int(pending), turn_id)) > 0
 
+	def resume(self, session_id):
+		"""A prompt or answer from the person ends a snooze or park without a Woke marker. The dashboard API owns the metadata schema; this only clears columns that already exist and never creates the table."""
+		validate_session_id(session_id)
+		now = float(self.clock())
+		if not math.isfinite(now) or now <= 0:
+			raise ValueError("clock must return a positive finite UTC epoch timestamp")
+		if not self.path.is_file():
+			return False
+		connection = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+		try:
+			connection.execute("BEGIN IMMEDIATE")
+			columns = {row[1] for row in connection.execute("PRAGMA table_info(session_metadata)")}
+			changed = 0
+			if columns:
+				parked = "parked_at" in columns
+				changed = connection.execute(f"""
+					UPDATE session_metadata SET state = 'active', wake_at = NULL{", parked_at = NULL" if parked else ""}, updated_at = ?
+					WHERE session_id = ? AND (state = 'snoozed'{" OR parked_at IS NOT NULL" if parked else ""})
+				""", (now, session_id)).rowcount
+			connection.execute("COMMIT")
+			return changed > 0
+		except BaseException:
+			if connection.in_transaction:
+				connection.execute("ROLLBACK")
+			raise
+		finally:
+			connection.close()
+
 	@staticmethod
 	def acknowledge(connection, session_id, done_token):
 		"""Keep the delivery receipt after acknowledgement so a replay cannot resurrect the marker."""

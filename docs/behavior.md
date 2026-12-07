@@ -8,9 +8,12 @@
 - **Ready:** conversations waiting for you, including pending approvals and questions.
 - **Working:** running sessions, with a blue dashed circle and the elapsed time of the current turn. A session also counts as working while its subagents run or while a background command it started will still report back. While the session compacts its context, the circle becomes a pinched ring.
 - **Snoozed:** sessions put aside until a chosen time (+1h, +2h, +4h, +1 day, Monday, +1 week or a custom date). A snoozed session that is still working stays here and also shows its Working time. When the snooze expires, the session returns to Ready with a purple **Woke** badge.
+- **Parked:** sessions put aside with no wake time, through **Indefinitely** at the bottom of the Snooze menu. The shelf appears only while it holds a session. A parked card shows its last activity; one that is still working stays here.
 - **Archived:** Hermes's own archived sessions, including those archived outside this plugin. Archive and Unarchive use Hermes's native archival; history is kept.
 
-Every shelf puts the most recent first: Working by turn start, Snoozed by wake time, the others by last activity. Working, Snoozed and Archived fold; folds are remembered per source and profile. Searching shows matching Working rows but never unfolds Snoozed or Archived.
+Every shelf puts the most recent first: Working by turn start, Snoozed by wake time, the others by last activity. Working, Snoozed, Parked and Archived fold; folds are remembered per source and profile. Searching shows matching Working rows but never unfolds Snoozed, Parked or Archived.
+
+Sending a prompt to a snoozed or parked session (a steer sent during a turn counts once the turn ends), or answering one of its questions, ends the snooze or park without a Woke badge, and the session returns to its usual shelf. While it waits for an answer or an approval it shows in Ready; approving or refusing a command keeps the snooze or park, so it goes back afterwards, as it does after heartbeats, background-command reports and subagent results.
 
 ## Cards
 
@@ -21,12 +24,12 @@ Every shelf puts the most recent first: Working by turn start, Snoozed by wake t
 
 ## Actions
 
-- **Hover:** Snooze and Archive (Unarchive on archived cards).
+- **Hover:** Snooze and Archive (Unarchive on archived cards). On a parked card, **Unpark** replaces Snooze and acts at once, without a menu.
 - **Right-click menu:** title with **Rename** and **Rename with AutoTitler** (when that plugin is installed), the session ID with **Copy**, the unsent draft with **Discard draft**, token and activity figures, then **Pin/Unpin**, **Delete session**, **Move to project** and the **Project** menu. Menus stay open after an action and show its result.
 - **Project menu:** rename the project, filter by or copy each folder's path, and choose a color and icon. Right-click a project in the filter list for the same menu.
 - **Move to project** moves an idle stored session to another project folder without opening it.
 - **Delete** keeps Hermes's confirmation dialog; busy sessions are not interrupted.
-- Every action is reversed through an ordinary control (Unarchive, Unpin, Unsnooze); there is no Undo toast.
+- Every action is reversed through an ordinary control (Unarchive, Unpin, Unsnooze, Unpark); there is no Undo toast. Unarchiving a snoozed or parked session returns it to Ready.
 
 ## Search, filter and new sessions
 

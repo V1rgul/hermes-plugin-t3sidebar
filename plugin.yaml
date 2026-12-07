@@ -5,3 +5,4 @@ description: "Hermes Desktop T3 Code-style session sidebar: status shelves, pins
 provides_hooks:
   - pre_llm_call
   - on_session_end
+  - on_human_input_resolved

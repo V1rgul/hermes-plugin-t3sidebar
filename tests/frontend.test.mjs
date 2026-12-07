@@ -697,7 +697,7 @@ test('snooze rows lead with their icon outside the buttons, the preset time unde
   await click(row('snoozed').querySelector('[aria-label="Snooze session"]'));
   const dialog = $('[role=dialog]');
   const leads = [...dialog.querySelectorAll('.sf-snooze-lead')];
-  assert.deepEqual(leads.map(node => node.querySelector('svg')?.dataset.icon), ['Clock', 'Calendar', 'CalendarCog']);
+  assert.deepEqual(leads.map(node => node.querySelector('svg')?.dataset.icon), ['Clock', 'Calendar', 'CalendarCog', 'SquareParking']);
   assert.equal(leads[1].querySelector('small').textContent, '9:00');
   for (const node of leads) assert.equal(node.closest('button'), null, 'row icons sit outside the buttons');
   const choices = [...dialog.querySelectorAll('.sf-snooze-choice')];
@@ -715,7 +715,7 @@ test('snooze choices: +1h/+2h/+4h, then +1 day, Monday and +1 week, each over it
     await mount();
     const presets = flow.snoozePresets(now), wake = presets.days[1].wake_at;
     await click(row('design').querySelector('[aria-label="Snooze session"]'));
-    const choices = [...$('[role=dialog]').querySelectorAll('.sf-snooze-choice')];
+    const choices = [...$('[role=dialog]').querySelectorAll('.sf-snooze-grid .sf-snooze-choice')];
     assert.deepEqual(choices.map(node => node.getAttribute('aria-label')), ['In 1 hour', 'In 2 hours', 'In 4 hours', 'Tomorrow at 9:00', 'Monday at 9:00', 'In 1 week at 9:00']);
     const wakeAt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
     const weekday = new Intl.DateTimeFormat(undefined, { weekday: 'short' }), day = date => `${weekday.format(date)} ${date.getDate()}`;
@@ -756,6 +756,100 @@ for (const [when, labels, names, merged] of [
     assert.equal(mock.control.metadata.sessions.design.wake_at, presets.days[merged].wake_at);
     assert.equal(new Date(presets.days[merged].wake_at * 1000).getDay(), 1);
   } finally { Date.now = realNow; }
+});
+
+const parkedMeta = extra => ({ state: 'active', pinned: false, settled_at: null, wake_at: null, parked_at: 50, updated_at: 50, ...extra });
+
+test('a park outranks pins like a snooze, yields to input, archive and unknown runtime, keeps working cards and sorts by last activity', () => {
+  const rows = ['old', 'new', 'pin', 'busy', 'arch', 'wait'].map((id, index) => ({ id, archived: id === 'arch', last_active: index }));
+  const metadata = { sessions: Object.fromEntries(rows.map(({ id }) => [id, parkedMeta({ pinned: id === 'pin' })])) };
+  const live = [{ session_key: 'wait', status: 'waiting' }, { session_key: 'busy', status: 'working' }];
+  const result = flow.buildSections(rows, metadata, live, { now: 100 });
+  assert.deepEqual(result.parked.map(row => row.id), ['busy', 'pin', 'new', 'old']);
+  assert.equal(result.parked[0].status, 'working');
+  assert.deepEqual([result.archived.map(row => row.id), result.active.map(row => row.id)], [['arch'], ['wait']]);
+  assert.deepEqual(result.pinned, []);
+  assert.deepEqual(flow.buildSections(rows, metadata, live, { now: 100, runtimeKnown: false }).parked, []);
+  assert.deepEqual(flow.SECTIONS.slice(-3), ['snoozed', 'parked', 'archived']);
+});
+
+test('metadata accepts a park only on an active row with a positive time, and each action is confirmed by its own readback', () => {
+  const state = item => ({ version: 1, sessions: { s: { pinned: false, settled_at: null, wake_at: null, ...item } } });
+  assert.ok(flow.validState(state({ state: 'active', parked_at: 5 })));
+  assert.ok(flow.validState(state({ state: 'active', parked_at: null })));
+  for (const item of [{ state: 'snoozed', wake_at: 9, parked_at: 5 }, { state: 'settled', settled_at: 1, parked_at: 5 }, { state: 'active', parked_at: 0 }, { state: 'active', parked_at: '5' }])
+    assert.throws(() => flow.validState(state(item)), /Invalid/, JSON.stringify(item));
+  const parkedState = state({ state: 'active', parked_at: 5 }), activeState = state({ state: 'active', parked_at: null });
+  assert.equal(flow.verifyAction(parkedState, 's', { action: 'park' }), parkedState);
+  assert.throws(() => flow.verifyAction(activeState, 's', { action: 'park' }), /did not confirm/);
+  assert.throws(() => flow.verifyAction(parkedState, 's', { action: 'restore' }), /did not confirm/, 'an unpark is not confirmed while the park remains');
+  assert.equal(flow.verifyAction(activeState, 's', { action: 'restore' }), activeState);
+});
+
+test('Indefinitely, after a rule at the end of the snooze menu, parks at once; the Parked card shows its last activity and Unpark returns it to Ready without a menu', async () => {
+  await mount();
+  assert.equal(shelf('Parked'), null, 'Parked appears only once it holds a session');
+  await click(row('design').querySelector('[aria-label="Snooze session"]'));
+  const park = $('[role=dialog] .sf-snooze-park');
+  assert.equal(park.previousElementSibling.getAttribute('role'), 'separator');
+  assert.equal(park.nextElementSibling, null, 'nothing follows it but an error');
+  assert.deepEqual([button('Indefinitely').querySelector('.sf-snooze-label').textContent, button('Indefinitely').querySelector('.sf-snooze-detail').textContent], ['Indefinitely', '→ Parked']);
+  await click(button('Indefinitely'));
+  assert.ok(Number.isFinite(mock.control.metadata.sessions.design.parked_at));
+  assert.equal(mock.control.metadata.sessions.design.wake_at, null);
+  assert.equal($('[role=dialog]'), null, 'the snooze menu closes with its trigger');
+  const card = row('design');
+  assert.equal(card.closest('section'), shelf('Parked'));
+  assert.equal(card.dataset.dimmed, 'true');
+  assert.equal(card.querySelector('.sf-snooze-time'), null);
+  assert.equal(card.querySelector('.sf-age').textContent, flow.relative(mock.control.rows.find(item => item.id === 'design').last_active, Date.now() / 1000));
+  assert.equal(card.querySelector('[aria-label="Snooze session"]'), null);
+  const unpark = card.querySelector('[aria-label="Unpark session"]');
+  assert.equal(unpark.getAttribute('aria-haspopup'), null);
+  assert.equal(unpark.querySelector('svg').dataset.icon, 'SquareParkingOff');
+  await click(unpark);
+  assert.equal(mock.control.metadata.sessions.design.parked_at, null);
+  assert.equal(row('design').closest('section'), shelf('Ready'));
+  assert.equal(shelf('Parked'), null);
+  assert.equal($('[role=dialog]'), null);
+  assert.equal(row('design').dataset.unread, 'false', 'no Woke marker');
+  assert.equal(mock.calls.some(call => call[0] === 'open' || call[0] === 'new'), false);
+});
+
+test('archiving a parked session ends the park, so any unarchive restores it to Ready', async () => {
+  mock.control.metadata.sessions.design = parkedMeta();
+  await mount();
+  await click(row('design').querySelector('[aria-label="Archive session"]'));
+  assert.equal(row('design').closest('section'), shelf('Archived'));
+  assert.equal(mock.control.metadata.sessions.design.parked_at, null, 'an unarchive from Desktop\'s own Archived Chats bypasses the sidebar');
+  await click(row('design').querySelector('[aria-label="Unarchive session"]'));
+  assert.equal(mock.control.metadata.sessions.design.parked_at, null);
+  assert.equal(row('design').closest('section'), shelf('Ready'));
+});
+
+test('a parked session waiting for an answer shows in Ready and still offers Unpark', async () => {
+  mock.control.metadata.sessions.design = parkedMeta();
+  mock.control.live.push({ id: 'runtime-design', session_key: 'design', status: 'waiting' });
+  await mount();
+  assert.equal(row('design').closest('section'), shelf('Ready'));
+  assert.equal(shelf('Parked'), null, 'an empty Parked shelf takes no space');
+  assert.equal(row('design').querySelector('[aria-label="Snooze session"]'), null);
+  await click(row('design').querySelector('[aria-label="Unpark session"]'));
+  assert.equal(mock.control.metadata.sessions.design.parked_at, null);
+});
+
+test('the Parked fold is the user\'s and is remembered like the other shelves', async () => {
+  mock.control.metadata.sessions.design = parkedMeta();
+  await mount();
+  assert.equal(row('design').closest('section'), shelf('Parked'));
+  await click(button('Parked (1)'));
+  assert.equal(row('design'), null);
+  const [, raw] = [...mock.storageData].find(([key]) => key.startsWith('["folds"'));
+  assert.equal(JSON.parse(raw).parked, true);
+  await remount();
+  assert.equal(row('design'), null);
+  await click(button('Parked (1)'));
+  assert.ok(row('design'));
 });
 
 test('only the card that last opened a menu mounts a popover', async () => {

@@ -27,6 +27,18 @@ sys.modules[SPEC.name] = plugin
 SPEC.loader.exec_module(plugin)
 hooks = importlib.import_module("t3sidebar_hook_test.completion_hooks")
 CompletionStore = importlib.import_module("t3sidebar_hook_test.completion_state").CompletionStore
+API_SPEC = importlib.util.spec_from_file_location("t3sidebar_hook_test_api", ROOT / "dashboard/plugin_api.py")
+assert API_SPEC is not None and API_SPEC.loader is not None
+
+
+def sidebar_api():
+	"""The dashboard owns the metadata schema the hooks write to; load it only where the native runtime is present."""
+	assert API_SPEC is not None and API_SPEC.loader is not None
+	if API_SPEC.name not in sys.modules:
+		module = importlib.util.module_from_spec(API_SPEC)
+		sys.modules[API_SPEC.name] = module
+		API_SPEC.loader.exec_module(module)
+	return sys.modules[API_SPEC.name]
 
 
 class CompletionHookTests(unittest.TestCase):
@@ -97,7 +109,7 @@ class CompletionHookTests(unittest.TestCase):
 			self.assertTrue(_upsert(ledger, name, record, state=state, pinned=False, expires_at=time.time() + 3600, expected=ledger.get_subagent(subagent_id=name)))
 
 	def test_registered_hooks_are_native_observers_only(self):
-		self.assertEqual(set(self.manager._hooks), {"pre_llm_call", "on_session_end"})
+		self.assertEqual(set(self.manager._hooks), {"pre_llm_call", "on_session_end", "on_human_input_resolved"})
 		self.assertEqual(self.manager._middleware, {})
 		self.assertEqual(self.manager._plugin_tool_names, set())
 
@@ -331,7 +343,7 @@ class CompletionHookTests(unittest.TestCase):
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
 			self.assertEqual("\n".join(connection.iterdump()), before)
 
-	def test_content_payloads_are_never_inspected_or_retained(self):
+	def test_content_payloads_never_break_the_hook_and_are_never_retained(self):
 		class ContentTrap:
 			def __str__(self):
 				raise AssertionError("content consumed")
@@ -890,6 +902,138 @@ class CompletionHookTests(unittest.TestCase):
 		self.end(turn="after-unload")
 		self.assertEqual(len(self.observer._receipts), 0)
 		self.assertEqual(self.markers(), {})
+
+	def organize(self, action, session="human", **fields):
+		api = sidebar_api()
+		return api.HermesT3SidebarStore(self.ledger_path).mutate(session, api.SessionAction(action=action, **fields))["sessions"][session]
+
+	def organized(self, session="human"):
+		return sidebar_api().HermesT3SidebarStore(self.ledger_path).state()["sessions"][session]
+
+	def put_aside(self, how, session="human"):
+		return self.organize("park", session) if how == "park" else self.organize("snooze", session, wake_at=time.time() + 3600)
+
+	def assert_put_aside(self, how, session="human"):
+		meta = self.organized(session)
+		self.assertEqual((meta["state"], meta["parked_at"] is not None), ("active", True) if how == "park" else ("snoozed", False))
+
+	def assert_resumed(self, session="human"):
+		meta = self.organized(session)
+		self.assertEqual((meta["state"], meta["wake_at"], meta["parked_at"], meta["woke_at"]), ("active", None, None, None))
+
+	@staticmethod
+	def staged(content, display_kind=None):
+		"""What Hermes passes `pre_llm_call`: the history, then this turn's user row, not yet in SQLite."""
+		current = {"role": "user", "content": content, **({"display_kind": display_kind} if display_kind else {})}
+		return [{"role": "user", "content": "an earlier prompt"}, {"role": "assistant", "content": "a reply"}, current]
+
+	def test_a_typed_prompt_ends_a_snooze_or_park_without_a_woke_marker(self):
+		for index, how in enumerate(("snooze", "park")):
+			with self.subTest(how=how):
+				self.organize("pin")
+				self.put_aside(how)
+				# The last persisted row is a notice: the staged prompt, not SQLite, decides.
+				self.db.append_message("human", "user", "a background report", display_kind="process_complete")
+				self.begin(turn=f"typed-{index}", conversation_history=self.staged(f"typed prompt {index}"))
+				self.assert_resumed()
+				self.assertTrue(self.organized()["pinned"])
+
+	def test_the_native_pre_turn_helper_passes_the_staged_prompt_that_ends_a_park(self):
+		from agent.turn_context import _collect_pre_llm_call_context
+		self.put_aside("park")
+		agent = SimpleNamespace(session_id="human", model="test", platform="cli")
+		with patch("hermes_cli.lifecycle.invoke_hook", self.manager.invoke_hook):
+			_collect_pre_llm_call_context(agent, effective_task_id="task", turn_id="native-typed", original_user_message="native typed prompt",
+				messages=self.staged("native typed prompt"), conversation_history=[])
+		self.assert_resumed()
+
+	def test_heartbeats_notices_and_delegation_results_leave_it_put_aside(self):
+		from agent.conversation_compression_scaffolding import _SYNTHETIC_USER_PREFIXES
+		from hermes_cli.heartbeat import HEARTBEAT_PROMPT_TEMPLATE
+		turns = [self.staged("report", kind) for kind in ("internal_notification", "process_complete", "async_delegation_complete", "auto_continue")]
+		# Desktop's own backend sends a heartbeat tick as a plain prompt; older notices carry no display kind.
+		turns += [self.staged(HEARTBEAT_PROMPT_TEMPLATE.format(interval="30m", prompt="check the build")), self.staged(f"{_SYNTHETIC_USER_PREFIXES[0]} finished")]
+		for index, staged in enumerate(turns):
+			for how in ("snooze", "park"):
+				with self.subTest(turn=staged[-1], how=how):
+					self.put_aside(how)
+					self.db.append_message("human", "user", "an earlier typed prompt")
+					self.begin(turn=f"synthetic-{index}-{how}", conversation_history=staged)
+					self.assert_put_aside(how)
+
+	def test_a_steer_typed_during_a_turn_ends_it_at_the_turn_end(self):
+		self.db.append_message("human", "user", "a steer from an earlier turn", display_kind="steer")
+		time.sleep(.01)
+		self.put_aside("park")
+		self.begin(turn="quiet", conversation_history=self.staged("report", "process_complete"))
+		self.end(turn="quiet")
+		self.assert_put_aside("park")
+		self.begin(turn="steered", conversation_history=self.staged("report", "process_complete"))
+		self.db.append_message("human", "user", "a steer", display_kind="steer")
+		self.assert_put_aside("park")
+		self.end(turn="steered")
+		self.assert_resumed()
+
+	def test_no_user_row_nonhuman_platform_or_another_session_leave_it_put_aside(self):
+		self.stored_session("other", "cli")
+		self.put_aside("snooze")
+		self.put_aside("park", "other")
+		self.begin(turn="no-row", conversation_history=[])
+		self.begin(turn="cron", conversation_history=self.staged("typed"), platform="cron")
+		self.assert_put_aside("snooze")
+		self.begin(turn="typed", conversation_history=self.staged("typed"))
+		self.assert_resumed()
+		self.assert_put_aside("park", "other")
+
+	def test_a_prompt_on_a_compression_tip_resumes_the_lineage_root(self):
+		self.put_aside("park")
+		self.db.end_session("human", "compression")
+		self.db.create_session("tip", "cli", parent_session_id="human")
+		self.begin("tip", "tip-turn", conversation_history=self.staged("continued"))
+		self.assert_resumed()
+
+	def test_only_an_answered_question_resumes(self):
+		self.put_aside("park")
+		answer = lambda **updates: self.manager.invoke_hook("on_human_input_resolved", **{
+			"kind": "clarify", "outcome": "submitted", "request_id": "r", "session_id": "human", "session_key": "", "platform": "cli", "prompt": "", **updates})
+		for updates in (dict(kind="approval"), dict(kind="sudo"), dict(kind="elicitation"), dict(outcome="cancelled"), dict(outcome="timed_out"),
+				dict(outcome="undelivered"), dict(outcome="error"), dict(platform="cron"), dict(session_id="missing"), dict(session_id="../human")):
+			with self.subTest(**updates):
+				answer(**updates)
+				self.assert_put_aside("park")
+		answer()
+		self.assert_resumed()
+
+	def test_a_real_clarify_answer_resumes_through_the_native_human_input_hook(self):
+		from approval.context import reset_current_observability_context, set_current_observability_context
+		from tools.clarify_tool import clarify_tool
+		self.put_aside("snooze")
+		tokens = set_current_observability_context(session_id="human")
+		try:
+			with patch("hermes_cli.lifecycle.invoke_hook", self.manager.invoke_hook):
+				clarify_tool([{"question": "Proceed?"}], callback=lambda questions: {"answers": {}, "outcome": "cancelled"})
+				self.assert_put_aside("snooze")
+				result = json.loads(clarify_tool([{"question": "Proceed?"}], callback=lambda questions: {"answers": {questions[0]["qid"]: "yes"}, "outcome": "submitted"}))
+		finally:
+			reset_current_observability_context(tokens)
+		self.assertEqual(result["outcome"], "submitted")
+		self.assert_resumed()
+
+	def test_resume_clears_a_snooze_in_metadata_written_before_parking_existed(self):
+		self.ledger_path.parent.mkdir(parents=True)
+		with closing(sqlite3.connect(self.ledger_path)) as connection:
+			connection.execute("""CREATE TABLE session_metadata (session_id TEXT PRIMARY KEY, state TEXT NOT NULL, settled_at REAL, wake_at REAL,
+				pinned INTEGER NOT NULL, updated_at REAL NOT NULL, woke_at REAL)""")
+			connection.execute("INSERT INTO session_metadata VALUES ('human', 'snoozed', NULL, 4000000000, 0, 1, NULL)")
+			connection.commit()
+		self.assertTrue(CompletionStore(self.ledger_path, lambda: 5.0).resume("human"))
+		with closing(sqlite3.connect(self.ledger_path)) as connection:
+			self.assertEqual(connection.execute("SELECT state, wake_at, updated_at FROM session_metadata").fetchall(), [("active", None, 5.0)])
+		self.assertFalse(CompletionStore(self.ledger_path, lambda: 6.0).resume("human"))
+
+	def test_resume_without_metadata_creates_nothing(self):
+		self.assertFalse(CompletionStore(self.ledger_path).resume("human"))
+		self.assertFalse(self.ledger_path.exists())
 
 
 if __name__ == "__main__":

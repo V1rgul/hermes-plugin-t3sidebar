@@ -70,7 +70,7 @@ class BackendTests(unittest.TestCase):
 		self.assertEqual(self.state(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}})
 		self.assertEqual(self.act("pin"), {
 			"state": "active", "settled_at": None, "wake_at": None,
-			"woke_at": None, "pinned": True, "updated_at": self.now,
+			"woke_at": None, "parked_at": None, "pinned": True, "updated_at": self.now,
 		})
 		self.act("settle", "another")
 		self.assertEqual(len(self.state()["sessions"]), 2)
@@ -111,6 +111,31 @@ class BackendTests(unittest.TestCase):
 		restored = self.act("restore")
 		self.assertEqual(restored["state"], "active")
 		self.assertIsNone(restored["wake_at"])
+
+	def test_park_has_no_wake_time_and_every_other_state_change_ends_it(self):
+		self.act("pin")
+		self.act("snooze", wake_at=self.now + 60)
+		self.now += 5
+		parked = self.act("park")
+		self.assertEqual(parked, {
+			"state": "active", "settled_at": None, "wake_at": None,
+			"woke_at": None, "parked_at": self.now, "pinned": True, "updated_at": self.now,
+		})
+		# A park never comes due: a day later, it and its pin are unchanged.
+		self.now += 86400
+		self.assertEqual(self.state()["sessions"]["durable-1"], parked)
+		self.assertEqual(self.act("unpin")["parked_at"], parked["parked_at"])
+		for action, state in (("restore", "active"), ("snooze", "snoozed"), ("settle", "settled")):
+			with self.subTest(action=action):
+				self.act("park")
+				ended = self.act(action, wake_at=self.now + 60) if action == "snooze" else self.act(action)
+				self.assertIsNone(ended["parked_at"])
+				self.assertEqual(ended["state"], state)
+
+	def test_park_rejects_a_wake_time(self):
+		response = self.client.post("/api/plugins/hermes-t3sidebar/sessions/durable-1", json={"action": "park", "wake_at": self.now + 60})
+		self.assertEqual(response.status_code, 422, response.text)
+		self.assertFalse(self.path.exists())
 
 	def test_due_at_boundary_and_late_reopen(self):
 		wake = self.now + 60
@@ -168,18 +193,18 @@ class BackendTests(unittest.TestCase):
 		sessions = self.state()["sessions"]
 		self.assertEqual(sessions["settled"], {
 			"state": "settled", "settled_at": self.now - 10, "wake_at": None,
-			"woke_at": None, "pinned": True, "updated_at": self.now - 10,
+			"woke_at": None, "parked_at": None, "pinned": True, "updated_at": self.now - 10,
 		})
 		self.assertEqual(sessions["due"], {
 			"state": "active", "settled_at": None, "wake_at": None,
-			"woke_at": self.now, "pinned": True, "updated_at": self.now,
+			"woke_at": self.now, "parked_at": None, "pinned": True, "updated_at": self.now,
 		})
 		self.assertEqual(sessions["future"]["wake_at"], self.now + 10)
 		self.assertIsNone(sessions["future"]["woke_at"])
 		self.assertEqual(self.state()["sessions"], sessions)
 		self.assertTrue(self.act("pin", "new")["pinned"])
 		with closing(sqlite3.connect(self.path)) as connection:
-			self.assertEqual(len(connection.execute("PRAGMA table_info(session_metadata)").fetchall()), 7)
+			self.assertEqual(len(connection.execute("PRAGMA table_info(session_metadata)").fetchall()), 8)
 			self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 			with self.assertRaises(sqlite3.IntegrityError):
 				connection.execute("UPDATE session_metadata SET state = 'invalid' WHERE session_id = 'due'")

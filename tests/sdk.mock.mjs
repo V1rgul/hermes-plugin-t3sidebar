@@ -283,7 +283,7 @@ export const ctx = {
     }
     const id = decodeURIComponent(path.slice('/sessions/'.length));
     if (!options || options.method !== 'POST') throw new Error('Unexpected REST request');
-    if (['pin', 'snooze'].includes(options.body?.action) && [...control.rows, ...(control.extra || [])].some(row => (row.id === id || row._lineage_root_id === id) && row.archived === true)) throw new Error('409: {"detail":"native_session_archived"}');
+    if (['pin', 'snooze', 'park'].includes(options.body?.action) && [...control.rows, ...(control.extra || [])].some(row => (row.id === id || row._lineage_root_id === id) && row.archived === true)) throw new Error('409: {"detail":"native_session_archived"}');
     if (control.metadataWriteError) throw new Error('fixture metadata write failed');
     if (options.body.action === 'ack_done') {
       if (!control.dropWrite && control.metadata.completions?.[id]?.done_token === options.body.done_token) delete control.metadata.completions[id];
@@ -297,9 +297,10 @@ export const ctx = {
     if (!control.dropWrite) {
       const item = control.metadata.sessions[id] || { state: 'active', settled_at: null, wake_at: null, pinned: false, updated_at: now() };
       const { action, wake_at } = options.body;
-      if (action === 'settle') Object.assign(item, { state: 'settled', settled_at: now(), wake_at: null, woke_at: null });
-      if (action === 'restore') Object.assign(item, { state: 'active', settled_at: null, wake_at: null, woke_at: null });
-      if (action === 'snooze') Object.assign(item, { state: 'snoozed', settled_at: null, wake_at, woke_at: null });
+      if (action === 'settle') Object.assign(item, { state: 'settled', settled_at: now(), wake_at: null, woke_at: null, parked_at: null });
+      if (action === 'restore') Object.assign(item, { state: 'active', settled_at: null, wake_at: null, woke_at: null, parked_at: null });
+      if (action === 'snooze') Object.assign(item, { state: 'snoozed', settled_at: null, wake_at, woke_at: null, parked_at: null });
+      if (action === 'park') Object.assign(item, { state: 'active', settled_at: null, wake_at: null, woke_at: null, parked_at: now() });
       if (action === 'pin') item.pinned = true;
       if (action === 'unpin') item.pinned = false;
       item.updated_at = now(); control.metadata.sessions[id] = item;
@@ -348,13 +349,14 @@ export function loadArchivePaginationFixtures() {
 }
 export function loadDenseFixtures() {
   control.rows = []; control.extra = []; control.live = []; control.metadata = { version: 1, sessions: {} }; control.runtimeError = false; control.backendMissing = false;
-  for (const [section, count] of [['active', 100], ['pinned', 20], ['working', 20], ['snoozed', 20], ['archived', 20]]) {
+  for (const [section, count] of [['active', 100], ['pinned', 20], ['working', 20], ['snoozed', 20], ['parked', 20], ['archived', 20]]) {
     for (let i = 0; i < count; i++) {
       const id = `synthetic-${section}-${String(i).padStart(3, '0')}`;
       control.rows.push({ id, archived: section === 'archived', title: `SYNTHETIC ${section} ${i} — a deliberately long title for overflow and ellipsis verification`, source: 'desktop', last_active: now() - i,
         cwd: '/synthetic/layout', project: { id: 'synthetic-layout', name: 'Synthetic layout', icon: '◇', is_home: false }, provider: 'anthropic', input_tokens: 1000, output_tokens: 250, total_tokens: 1250 });
       if (section === 'working') control.live.push({ session_key: id, status: 'working', source: 'desktop', running_subagents: 0 });
       if (['pinned', 'snoozed'].includes(section)) control.metadata.sessions[id] = { state: section === 'pinned' ? 'active' : section, pinned: section === 'pinned', wake_at: now() + 3600, settled_at: null, updated_at: now() };
+      if (section === 'parked') control.metadata.sessions[id] = { state: 'active', pinned: false, wake_at: null, settled_at: null, parked_at: now() - 60, updated_at: now() };
     }
   }
   queryClient.clear(); switchScope('synthetic-layout-source');

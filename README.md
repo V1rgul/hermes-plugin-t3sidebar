@@ -11,7 +11,7 @@
 ### Session shelves
 
 - **Input**, **Done**, **Woke** badges: question or approval waiting, finished turn, expired snooze.
-- Shelves: **Pinned** (one outlined group under a single pin, optionally one line per session), **Working** (elapsed time), **Snoozed**, **Archived** (history kept).
+- Shelves: **Pinned** (one outlined group under a single pin, optionally one line per session), **Working** (elapsed time), **Snoozed**, **Parked** (no wake time), **Archived** (history kept).
 - Yellow pencil: unsent draft, with a yellow background in a session you are not viewing. Drafts are synced across every Desktop connected to the same Hermes; a draft whose session no longer exists reopens in a new session in its folder.
 - Cards: project, provider icon, token count including subagents.
 - Pins, snoozes and completion markers shared between Desktop clients through the backend companion.
@@ -75,9 +75,11 @@
 ### Snooze
 
 - +1h, +2h, +4h; +1 day, Monday or +1 week at the preset time; or a custom local date and time.
+- **Indefinitely** parks the session with no wake time; **Unpark** on its card brings it back.
+- A prompt or an answer to a question in the session ends a snooze or park; approvals do not.
 - Never stops or resumes an agent.
 
-![Snoozed session menu: wake date and time left, Unsnooze, +1h, +2h and +4h with their wake times, +1 day, Monday and +1 week at 9:00, custom date input](docs/images/snooze.png)
+![Snoozed session menu: wake date and time left, Unsnooze, +1h, +2h and +4h with their wake times, +1 day, Monday and +1 week at 9:00, custom date input, then Indefinitely → Parked below a rule](docs/images/snooze.png)
 
 ### Settings
 

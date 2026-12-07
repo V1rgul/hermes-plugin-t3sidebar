@@ -97,7 +97,7 @@ def is_session_id(value):
 	return isinstance(value, str) and re.fullmatch(SESSION_ID_PATTERN, value) is not None
 
 
-Action = Literal["settle", "restore", "snooze", "pin", "unpin", "ack_wake", "ack_done"]
+Action = Literal["settle", "restore", "snooze", "park", "pin", "unpin", "ack_wake", "ack_done"]
 
 
 class SessionAction(BaseModel):
@@ -201,6 +201,8 @@ class SessionMetadata(BaseModel):
 	settled_at: float | None
 	wake_at: float | None
 	woke_at: float | None = None
+	# Parking is an active row with no wake time, so a database written by this version stays readable by an older one.
+	parked_at: float | None = None
 	pinned: bool
 	updated_at: float
 
@@ -244,7 +246,7 @@ class HermesT3SidebarStore:
 				connection.execute("BEGIN")
 				try:
 					rows = connection.execute("""
-						SELECT session_id, state, settled_at, wake_at, pinned, updated_at, woke_at
+						SELECT session_id, state, settled_at, wake_at, pinned, updated_at, woke_at, parked_at
 						FROM session_metadata ORDER BY session_id
 					""").fetchall()
 					completions = CompletionStore.read(connection)
@@ -270,7 +272,7 @@ class HermesT3SidebarStore:
 				connection.execute("BEGIN")
 				try:
 					# Probe even unused columns so this lighter read still triggers the same migrations as state().
-					rows = connection.execute("SELECT session_id, state, wake_at, woke_at FROM session_metadata").fetchall()
+					rows = connection.execute("SELECT session_id, state, wake_at, woke_at, parked_at FROM session_metadata").fetchall()
 					completed = [sid for (sid,) in connection.execute("SELECT session_id FROM session_completions")]
 					connection.execute("SELECT started_at, ended_at, pending FROM session_runs LIMIT 0").fetchall()
 				except sqlite3.OperationalError as exc:
@@ -280,7 +282,7 @@ class HermesT3SidebarStore:
 					now = float(self.clock())
 					if not math.isfinite(now):
 						raise ValueError("clock must return a finite UTC epoch timestamp")
-					if not any(state == "snoozed" and wake_at <= now for _sid, state, wake_at, _woke_at in rows):
+					if not any(state == "snoozed" and wake_at <= now for _sid, state, wake_at, _woke_at, _parked_at in rows):
 						connection.execute("COMMIT")
 						return tuple(sorted({sid for sid, *_ in rows} | set(completed)))
 			finally:
@@ -355,6 +357,8 @@ class HermesT3SidebarStore:
 			columns = {row["name"] for row in connection.execute("PRAGMA table_info(session_metadata)")}
 			if "woke_at" not in columns:
 				connection.execute("ALTER TABLE session_metadata ADD COLUMN woke_at REAL")
+			if "parked_at" not in columns:
+				connection.execute("ALTER TABLE session_metadata ADD COLUMN parked_at REAL")
 			CompletionStore.ensure_schema(connection)
 			# Polling late must not reorder wakes; acknowledging one marker must not materialize another.
 			if body is None or body.action not in ("ack_wake", "ack_done"):
@@ -374,18 +378,23 @@ class HermesT3SidebarStore:
 				if body.action == "settle":
 					connection.execute("""
 						UPDATE session_metadata SET state = 'settled', settled_at = ?,
-						wake_at = NULL, woke_at = NULL, updated_at = ? WHERE session_id = ?
+						wake_at = NULL, woke_at = NULL, parked_at = NULL, updated_at = ? WHERE session_id = ?
 					""", (now, now, session_id))
 				elif body.action == "restore":
 					connection.execute("""
 						UPDATE session_metadata SET state = 'active', settled_at = NULL,
-						wake_at = NULL, woke_at = NULL, updated_at = ? WHERE session_id = ?
+						wake_at = NULL, woke_at = NULL, parked_at = NULL, updated_at = ? WHERE session_id = ?
 					""", (now, session_id))
 				elif body.action == "snooze":
 					connection.execute("""
 						UPDATE session_metadata SET state = 'snoozed', settled_at = NULL,
-						wake_at = ?, woke_at = NULL, updated_at = ? WHERE session_id = ?
+						wake_at = ?, woke_at = NULL, parked_at = NULL, updated_at = ? WHERE session_id = ?
 					""", (body.wake_at, now, session_id))
+				elif body.action == "park":
+					connection.execute("""
+						UPDATE session_metadata SET state = 'active', settled_at = NULL,
+						wake_at = NULL, woke_at = NULL, parked_at = ?, updated_at = ? WHERE session_id = ?
+					""", (now, now, session_id))
 				elif body.action == "ack_wake":
 					# A delayed acknowledgment must not clear a newer wake.
 					connection.execute("""
@@ -1414,7 +1423,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	@api.post("/sessions/{session_id}", response_model=FlowState)
 	def update_session(session_id: SessionId, body: SessionAction, request: Request):
 		profile = listing_profile(request)
-		if body.action in ("pin", "snooze"):
+		if body.action in ("pin", "snooze", "park"):
 			with unavailable("native_archive_state_unavailable"):
 				archive = (archive_reader or native_archive)(profile, session_id)
 			if archive.get("id") != session_id or type(archive.get("archived")) is not bool:

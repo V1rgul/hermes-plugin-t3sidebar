@@ -178,7 +178,7 @@ try {
   await page.getByRole('button', { name: 'Archived (1)', exact: true }).click();
   check('search still allows explicitly unfolding matching archives', await page.locator('[data-session-id="archived"]').isVisible());
   await page.getByRole('button', { name: 'Clear search', exact: true }).click();
-  check('all five shelves rendered', await page.locator('.sf-section').count() === 5);
+  check('all five shelves rendered, Parked only once it holds a session', await page.locator('.sf-section').count() === 5 && !await page.locator('[data-section="parked"]').count());
   check('Working with one card has no spare vertical space', await page.locator('[data-section="working"]').evaluate(el => el.getBoundingClientRect().height <= 30 + el.querySelectorAll('.sf-row').length * 54 + 1));
   check('waiting approval remains Ready despite archival and pin metadata', await page.locator('section[aria-label="Ready"] [data-session-id="approval"]').count() === 1);
   const tokenColor = (locator, token) => locator.evaluate((el, token) => {
@@ -339,7 +339,7 @@ try {
     return style.fontSize === '13px' && style.fontWeight === '500' && style.color === primary && line.getBoundingClientRect().height >= 24 && !line.closest('form');
   }));
   check('snooze preset buttons carry no tooltip', await snoozeDialog.locator('.sf-snooze-choice').evaluateAll(nodes => nodes.length >= 5 && nodes.every(node => !node.title && !node.closest('[data-sf-tip]'))));
-  const twoLines = () => snoozeDialog.locator('.sf-snooze-choice').evaluateAll(nodes => {
+  const twoLines = () => snoozeDialog.locator('.sf-snooze-grid .sf-snooze-choice').evaluateAll(nodes => {
     const probe = document.createElement('span'); nodes[0].append(probe);
     probe.style.color = 'var(--ui-text-primary)'; const primary = getComputedStyle(probe).color;
     probe.style.color = 'var(--ui-text-tertiary)'; const tertiary = getComputedStyle(probe).color; probe.remove();
@@ -536,7 +536,7 @@ try {
       : [['Tomorrow at 9:00', '+1 day'], ['Monday at 9:00', 'Monday'], ['In 1 week at 9:00', '+1 week']];
     return { expectedMonday: monday.getTime() / 1000, mondayName: dayChoices.find(([, label]) => /Monday/.test(label))[0], dayChoices };
   });
-  check('snooze offers +1h/+2h/+4h, then +1 day, Monday and +1 week, each over its time or date, without redundant Snooze prefixes', await snoozeDialog.locator('.sf-snooze-choice').evaluateAll((nodes, dayChoices) => JSON.stringify(nodes.map(node => [node.getAttribute('aria-label'), node.querySelector('.sf-snooze-label').textContent])) === JSON.stringify([['In 1 hour', '+1h'], ['In 2 hours', '+2h'], ['In 4 hours', '+4h'], ...dayChoices])
+  check('snooze offers +1h/+2h/+4h, then +1 day, Monday and +1 week, each over its time or date, without redundant Snooze prefixes', await snoozeDialog.locator('.sf-snooze-grid .sf-snooze-choice').evaluateAll((nodes, dayChoices) => JSON.stringify(nodes.map(node => [node.getAttribute('aria-label'), node.querySelector('.sf-snooze-label').textContent])) === JSON.stringify([['In 1 hour', '+1h'], ['In 2 hours', '+2h'], ['In 4 hours', '+4h'], ...dayChoices])
     && nodes.slice(0, 3).every(node => /^\d\d:\d\d$/.test(node.querySelector('.sf-snooze-detail').textContent)) && nodes.slice(3).every(node => /\d/.test(node.querySelector('.sf-snooze-detail').textContent)), dayChoices) && !/Custom snooze/.test(await snoozeDialog.innerText()));
   const mondayCallStart = await page.evaluate(() => window.hermesT3SidebarHarness.calls.length);
   await snoozeDialog.getByRole('button', { name: mondayName, exact: true }).click();
@@ -548,6 +548,26 @@ try {
   await snoozeDialog.getByRole('button', { name: 'Unsnooze', exact: true }).click();
   await page.locator('section[aria-label="Ready"] [data-session-id="design"]').waitFor();
   check('restoring the Monday snooze has no Undo toast', await noUndo());
+  await snoozeDialog.screenshot({ path: join(screenshotDir, 'snooze-park.png') });
+  const parkRow = await snoozeDialog.locator('.sf-snooze-park').evaluate(el => {
+    const rule = el.previousElementSibling, choice = el.querySelector('.sf-snooze-choice'), presets = [...el.parentElement.querySelectorAll('.sf-snooze-grid .sf-snooze-choice')].map(node => node.getBoundingClientRect());
+    const box = choice.getBoundingClientRect(), label = choice.querySelector('.sf-snooze-label').getBoundingClientRect(), detail = choice.querySelector('.sf-snooze-detail').getBoundingClientRect();
+    return { rule: rule.getAttribute('role') === 'separator' && rule.getBoundingClientRect().bottom <= box.top, last: !el.nextElementSibling,
+      left: Math.abs(box.left - Math.min(...presets.map(r => r.left))) <= 1, right: Math.abs(box.right - Math.max(...presets.map(r => r.right))) <= 1,
+      oneLine: Math.abs(label.top + label.height / 2 - (detail.top + detail.height / 2)) <= 2 && detail.left > label.right, text: choice.textContent === 'Indefinitely→ Parked' };
+  });
+  console.log(`park row ${JSON.stringify(parkRow)}`);
+  check('Indefinitely sits under a rule at the bottom of the snooze menu, on one line aligned with the preset buttons', Object.values(parkRow).every(Boolean));
+  await snoozeDialog.getByRole('button', { name: 'Indefinitely', exact: true }).click();
+  await page.locator('section[aria-label="Parked"] [data-session-id="design"]').waitFor();
+  await page.getByRole('dialog').waitFor({ state: 'detached' });
+  await design.hover();
+  const unpark = design.getByRole('button', { name: 'Unpark session', exact: true });
+  check('a parked card offers Unpark instead of Snooze, with its last activity and no countdown', await unpark.isVisible() && !await snooze.count() && !await design.locator('.sf-snooze-time').count() && /\d/.test(await design.locator('.sf-age').textContent()));
+  await unpark.click();
+  await page.locator('section[aria-label="Ready"] [data-session-id="design"]').waitFor();
+  check('Unpark returns the session to Ready at once, without a menu or Undo toast', !await page.getByRole('dialog').count() && await noUndo());
+  await design.hover(); await snooze.click(); await snoozeDialog.waitFor();
   await page.keyboard.press('Escape');
   await design.hover();
   await archive.click();
@@ -746,7 +766,8 @@ try {
   await filters.getByRole('button', { name: 'Filter by docs', exact: true }).click({ button: 'right' }); await projectMenu.waitFor();
   await projectMenu.getByRole('button', { name: 'Project color: Brown', exact: true }).click();
   await page.waitForFunction(() => window.hermesT3SidebarHarness.control.rows.find(row => row.id === 'readme').project.color === '#864e08');
-  check('filter project color edit persists the exact approved brown', await page.locator('[data-session-id="readme"] .sf-project-icon').evaluate(el => getComputedStyle(el).color === 'rgb(134, 78, 8)'));
+  // The card re-renders after the saved project refetches, so wait for its colour rather than sampling it once.
+  check('filter project color edit persists the exact approved brown', await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-session-id="readme"] .sf-project-icon')).color === 'rgb(134, 78, 8)', null, { timeout: 5000 }).then(() => true, () => false));
   await page.keyboard.press('Escape');
   await filters.getByRole('button', { name: 'Filter by docs', exact: true }).click({ button: 'right' }); await projectMenu.waitFor();
   await projectMenu.getByRole('button', { name: 'No color', exact: true }).click();
@@ -1161,15 +1182,15 @@ try {
     });
     check(`${height}px: logical Ready rows use a bounded viewport while small priority shelves retain all 20 rows`, layout.sections.find(s => s.name === 'active').count > 0 && layout.sections.find(s => s.name === 'active').count < 30 && layout.sections.filter(s => s.name !== 'active').every(s => s.count === 20));
     const crowded = height === 400;
-    check(`${height}px: Pinned before headerless Ready, secondary headings fixed${crowded ? '' : ' and visible'}`, layout.sections.map(s => s.name).join(',') === 'pinned,active,working,snoozed,archived' && layout.sections.slice(0, 2).every(s => !s.header) && layout.sections.slice(2).every(s => s.header.height === 30 && s.header.top >= layout.list.top && (crowded || s.header.bottom <= layout.root.bottom) && s.body.top >= s.header.bottom));
+    check(`${height}px: Pinned before headerless Ready, secondary headings fixed${crowded ? '' : ' and visible'}`, layout.sections.map(s => s.name).join(',') === 'pinned,active,working,snoozed,parked,archived' && layout.sections.slice(0, 2).every(s => !s.header) && layout.sections.slice(2).every(s => s.header.height === 30 && s.header.top >= layout.list.top && (crowded || s.header.bottom <= layout.root.bottom) && s.body.top >= s.header.bottom));
     if (crowded) {
       const floors = await page.locator('.sf-shelves').evaluate(el => ({ scrolls: el.scrollHeight > el.clientHeight + 1, overflow: getComputedStyle(el).overflowY, bodies: [...el.children].map(section => section.querySelector('.sf-section-body').getBoundingClientRect().height) }));
       check(`${height}px: the one-card floors exceed the pane, so the shelves scroll as a whole and every body still shows a whole card`, layout.overflow === 'hidden' && floors.scrolls && floors.overflow === 'auto' && floors.bodies.every(body => body >= 53.5));
     } else {
-      check(`${height}px: no whole-list scrolling; all five bodies constrained`, layout.overflow === 'hidden' && layout.listScrollHeight <= layout.listHeight + 1 && layout.sections.every(s => s.body.height > 0 && s.body.bottom <= layout.list.bottom + 1 && s.scrollHeight > s.body.height));
+      check(`${height}px: no whole-list scrolling; all six bodies constrained`, layout.overflow === 'hidden' && layout.listScrollHeight <= layout.listHeight + 1 && layout.sections.every(s => s.body.height > 0 && s.body.bottom <= layout.list.bottom + 1 && s.scrollHeight > s.body.height));
       const shares = await page.locator('.sf-shelves').evaluate(el => ({ height: el.getBoundingClientRect().height, ...Object.fromEntries([...el.children].map(s => [s.dataset.section, s.getBoundingClientRect().height])) }));
-      check(`${height}px: dense Ready takes its 40% first and constrained Working, Snoozed and Archived share the rest equally`, Math.abs(shares.active - shares.height * .4) <= 1.5
-        && Math.max(shares.working, shares.snoozed, shares.archived) - Math.min(shares.working, shares.snoozed, shares.archived) <= 1 && layout.sections.every(s => s.body.height > 0));
+      check(`${height}px: dense Ready takes its 40%, less what four headings and one card per shelf need, and constrained Working, Snoozed, Parked and Archived share the rest equally`, Math.abs(shares.active - Math.min(shares.height * .4, shares.height - 4 * 31 - 4 * 54)) <= 1.5
+        && Math.max(shares.working, shares.snoozed, shares.parked, shares.archived) - Math.min(shares.working, shares.snoozed, shares.parked, shares.archived) <= 1 && layout.sections.every(s => s.body.height > 0));
     }
     await page.getByRole('searchbox').fill('SYNTHETIC snoozed'); await page.waitForTimeout(100);
     check(`${height}px: Snoozed grows past 40% into space nobody else needs`, await page.locator('.sf-shelves').evaluate(el => el.querySelector('[data-section=snoozed]').getBoundingClientRect().height > el.getBoundingClientRect().height * .6));
@@ -1182,10 +1203,14 @@ try {
     check(`${height}px: dense Snoozed gets the same two-card minimum before Archived`, await page.locator('[data-section="snoozed"]').evaluate(el => {
       const grid = el.parentElement.getBoundingClientRect().height;
       // Chromium quantizes flex sizes to 1/64px; round the expected minimum down to that precision.
-      return el.getBoundingClientRect().height >= Math.floor(Math.min(30 + 2 * 54, grid * .2 - 1) * 64) / 64;
+      return el.getBoundingClientRect().height >= Math.floor(Math.min(30 + 2 * 54, grid * .15 - 1) * 64) / 64;
+    }));
+    check(`${height}px: dense Parked gets the same two-card minimum`, await page.locator('[data-section="parked"]').evaluate(el => {
+      const grid = el.parentElement.getBoundingClientRect().height;
+      return el.getBoundingClientRect().height >= Math.floor(Math.min(30 + 2 * 54, grid * .15 - 1) * 64) / 64;
     }));
     check(`${height}px: toolbar single line and Search left of Filter and New session`, layout.toolbar.length === 3 && layout.toolbar.every(r => Math.abs((r.top + r.bottom) / 2 - (layout.toolbar[0].top + layout.toolbar[0].bottom) / 2) < 2) && layout.toolbar.every((r, i, arr) => !i || arr[i-1].right <= r.left));
-    for (const section of ['pinned', 'active', 'working', 'snoozed', 'archived']) {
+    for (const section of ['pinned', 'active', 'working', 'snoozed', 'parked', 'archived']) {
       await page.locator('.sf-section-body').evaluateAll(els => els.forEach(el => { el.scrollTop = 0; }));
       const body = page.locator(`[data-section="${section}"] .sf-section-body`);
       // Playwright hover can scroll the outer pane, contaminating inner-scroll measurements.
@@ -1194,7 +1219,7 @@ try {
       await body.hover(); await page.mouse.wheel(0, 280);
       await page.waitForFunction(section => document.querySelector(`[data-section="${section}"] .sf-section-body`).scrollTop > 0, section);
       const after = await page.locator('.sf-section-body').evaluateAll(els => els.map(el => ({ top: el.getBoundingClientRect().top, scroll: el.scrollTop })));
-      const index = ['pinned', 'active', 'working', 'snoozed', 'archived'].indexOf(section);
+      const index = ['pinned', 'active', 'working', 'snoozed', 'parked', 'archived'].indexOf(section);
       check(`${height}px: ${section} wheel scroll isolated`, after[index].scroll > 0 && after.every((r, i) => Math.abs(r.top - before[i].top) < 1 && (i === index || r.scroll === before[i].scroll)));
     }
     await page.locator('.sf-section-body').evaluateAll(els => els.forEach(el => { el.scrollTop = 0; }));
@@ -1248,6 +1273,18 @@ try {
     await page.locator('.harness-sidebar').screenshot({ path: join(screenshotDir, `dense-${height}.png`) });
     console.log(`LAYOUT ${height}: ${JSON.stringify(layout)}`);
   }
+  await page.locator('.harness-sidebar').evaluate(el => { el.style.height = '850px'; });
+  // Pinned keeps everything above the 450px it leaves the shelves, so a taller pane only gives them room without pins.
+  await page.evaluate(async () => {
+    const fixture = window.hermesT3SidebarHarness; fixture.control.rows = fixture.control.rows.filter(row => !row.id.startsWith('synthetic-pinned-'));
+    fixture.switchScope('roomy-shelves'); await fixture.queryClient.invalidateQueries({ queryKey: ['hermes-t3sidebar'] });
+  });
+  await page.waitForFunction(() => document.querySelector('[data-section="pinned"]')?.dataset.populated === 'false' && document.querySelectorAll('[data-section="parked"] .sf-row').length > 0);
+  await page.mouse.move(1100, 850);
+  const roomy = await page.locator('.sf-shelves').evaluate(el => ({ height: el.getBoundingClientRect().height, ...Object.fromEntries([...el.children].map(s => [s.dataset.section, s.getBoundingClientRect().height])) }));
+  const roomyShelves = [roomy.working, roomy.snoozed, roomy.parked, roomy.archived];
+  check('850px: with room for every one-card floor, dense Ready takes its full 40% and the four shelves share the rest equally', roomy.height - 4 * 31 - 4 * 54 > roomy.height * .4
+    && Math.abs(roomy.active - roomy.height * .4) <= 1.5 && Math.max(...roomyShelves) - Math.min(...roomyShelves) <= 1);
 
   for (const count of [0, 1, 2]) {
     await page.locator('.harness-sidebar').evaluate(el => { el.style.height = '1800px'; });
@@ -1269,6 +1306,8 @@ try {
       const fixture = window.hermesT3SidebarHarness; fixture.loadDenseFixtures();
       // An oversized Pinned group would dominate the available height and hide other shelves' intrinsic sizing.
       fixture.control.rows = fixture.control.rows.filter(row => !row.id.startsWith('synthetic-pinned-') || Number(row.id.slice(-3)) < 2);
+      // A fourth full shelf takes the share Working needs for its two cards; this check is about Working shrinking to its own content.
+      fixture.control.rows = fixture.control.rows.filter(row => !row.id.startsWith('synthetic-parked-'));
       fixture.control.rows = fixture.control.rows.filter(row => !row.id.startsWith('synthetic-working-') || Number(row.id.slice(-3)) < count);
       const ids = new Set(fixture.control.rows.map(row => row.id));
       fixture.control.live = fixture.control.live.filter(row => ids.has(row.session_key));
@@ -1879,7 +1918,7 @@ try {
     });
     check('custom card content, padding and margin drive the row height, gap and windowed stride', layout.height === 62 && layout.margin === '2px' && layout.padding === '7px' && layout.step === 62 && layout.spacer === 100 * 62);
     // The 1px deduction leaves room for the shelf gap.
-    check('custom card geometry drives the two-card shelf minimum', Math.abs(layout.working - Math.max(layout.shelves * .18, Math.min(30 + 2 * 62, layout.shelves * .2 - 1))) <= 1);
+    check('custom card geometry drives the shelf minimum: one card, up to two within 15%', Math.abs(layout.working - Math.max(30 + 62, Math.min(30 + 2 * 62, layout.shelves * .15 - 1))) <= 1);
     await geometry.close();
   }
   {

@@ -451,12 +451,12 @@ class DeleteEndpoint(unittest.TestCase):
 			self.assertEqual(path.read_bytes(), data)
 		self.assertFalse((self.home / "plugin-data").exists())
 
-	def test_archived_pin_snooze_refused_without_metadata_writes_or_native_restore(self):
+	def test_archived_pin_snooze_park_refused_without_metadata_writes_or_native_restore(self):
 		metadata = self.home / "plugin-data/hermes-t3sidebar/state.sqlite3"
 		url = f"{PREFIX}/sessions/target?profile=exact-profile"
 		with closing(NativeWriter(self.home / "state.db")) as db:
 			db.set_session_archived("target", True, notify=False)
-		for body in ({"action": "pin"}, {"action": "snooze", "wake_at": 4000000000}):
+		for body in ({"action": "pin"}, {"action": "snooze", "wake_at": 4000000000}, {"action": "park"}):
 			response = self.client.post(url, json=body)
 			self.assertEqual(response.status_code, 409, response.text)
 			self.assertEqual(response.json()["detail"], "native_session_archived")
@@ -466,7 +466,7 @@ class DeleteEndpoint(unittest.TestCase):
 		store.mutate("other", backend.SessionAction(action="snooze", wake_at=1001))
 		backend.CompletionStore(metadata, lambda: 1000).record("target", "turn")
 		before = metadata.read_bytes()
-		for body in ({"action": "pin"}, {"action": "snooze", "wake_at": 4000000000}):
+		for body in ({"action": "pin"}, {"action": "snooze", "wake_at": 4000000000}, {"action": "park"}):
 			self.assertEqual(self.client.post(url, json=body).status_code, 409)
 			self.assertEqual(metadata.read_bytes(), before)
 		for body in ({"action": "unpin"}, {"action": "restore"}, {"action": "ack_wake", "woke_at": 1001},
