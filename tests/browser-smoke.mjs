@@ -27,6 +27,8 @@ const fadeSites = target => target.evaluate(sites => sites.map(selector => {
   return { selector, count: els.length, cut: els.filter(isCut).length, bad: bad.length };
 }), FADE_SITES);
 const checkFades = async (label, target, expected) => {
+  // `--sf-cut` comes from a scroll-driven animation, which updates on the frame after layout: freshly shown text reads stale until then.
+  await target.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const sites = await fadeSites(target);
   console.log(`FADES ${label}: ${JSON.stringify(sites.filter(site => site.count))}`);
   check(`${label}: cut text fades instead of an ellipsis, only while cut`, expected.every(selector => sites.find(site => site.selector === selector).count > 0) && sites.every(site => site.bad === 0));
