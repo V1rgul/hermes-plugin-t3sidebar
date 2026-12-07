@@ -1826,7 +1826,7 @@ test('Rename with AutoTitler dispatches rename-now for the surfaced tip and refr
   assert.equal(action.disabled, false);
   await click(action); await tick();
   const dispatch = mock.calls.filter(call => call[0] === 'requestProfile' && call[2] === 'command.dispatch');
-  assert.deepEqual(dispatch.map(call => call[3]), [{ name: 'autotitler', arg: 'rename-now tip', session_id: 'tip' }]);
+  assert.deepEqual(dispatch.map(call => call[3]), [{ name: 'autotitler', arg: 'rename-now tip', session_id: 'root' }], 'the command titles the tip and runs in the lineage owner\'s session');
   assert.equal(dispatch[0][1].connectionId, 'source-a');
   assert.equal(row('root').querySelector('.sf-row-title').textContent, 'Regenerated title');
   assert.equal($('.sf-session-menu .sf-menu-heading').textContent, 'Regenerated title', 'the menu stays open and shows the new title');
