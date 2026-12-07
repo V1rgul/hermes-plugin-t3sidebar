@@ -1006,7 +1006,7 @@ test('React failed runtime and archive polls keep last-known shelves while refus
   assert.equal(row('design').querySelector('[aria-label="Archive session"]').disabled, false);
   mock.control.runtimeError = true; mock.control.archivesMissing = true; await refresh();
   assert.deepEqual(Object.fromEntries(Object.keys(before).map(id => [id, section(id)])), before);
-  assert.match(document.body.textContent, /Runtime status unavailable: fixture runtime disconnected\. Showing last known shelves/);
+  assert.match(document.body.textContent, /Runtime status unavailable.*fixture runtime disconnected\. Showing last known shelves/);
   assert.match(document.body.textContent, /Archives unavailable: fixture listing unavailable/);
   assert.match(row('design').querySelector('.sf-open').getAttribute('aria-label'), /status unknown/);
   assert.equal(row('design').querySelector('[aria-label="Archive session"]').disabled, true);
@@ -1038,7 +1038,7 @@ test('React polls overlapping a plugin write retry instead of reporting Supersed
 });
 
 test('React missing backend is read-only without local fallback; list errors visible', async () => {
-  mock.control.backendMissing = true; await mount(); assert.match(document.body.textContent, /Read-only browsing/);
+  mock.control.backendMissing = true; await mount(); assert.match(document.body.textContent, /Backend unavailable, read-only browsing/);
   assert.equal(row('design').querySelector('[aria-label="Archive session"]').disabled, true);
   await click(row('design').querySelector('.sf-open')); assert.ok(mock.calls.some(c => c[0] === 'open'));
   mock.control.listError = true; await refresh(); assert.match(document.body.textContent, /Session list failed/);

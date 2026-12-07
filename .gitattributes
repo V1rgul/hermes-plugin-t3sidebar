@@ -1,0 +1,2 @@
+# Writes this file's blob hash into its build constant at checkout; the sidebar compares it with the server's to detect a Desktop UI and a server plugin from different revisions.
+desktop/plugin.js ident

@@ -1808,8 +1808,19 @@ try {
       wait: [...document.querySelectorAll('.sf-wait')].map(el => getComputedStyle(el).display), unknown: [...document.querySelectorAll('.sf-open')].filter(el => /status unknown/.test(el.getAttribute('aria-label'))).length }));
     console.log(`STATUS STRIP: ${JSON.stringify(strip)}`);
     check('several problems make one single-line alert strip and the per-card "?" gives way to it, labels unchanged', strip.count === 1 && strip.height <= 26 && strip.role === 'alert' && strip.notes === 0 && strip.wait.length > 0 && strip.wait.every(value => value === 'none') && strip.unknown > 0);
-    await polish.locator('.sf-strip-toggle').click();
-    check('the strip unfolds every complete message', await polish.locator('.sf-strip-details').isVisible() && await polish.locator('.sf-strip-details li').count() >= 2 && await polish.locator('.sf-strip-toggle').getAttribute('aria-expanded') === 'true');
+    const folded = await polish.evaluate(() => { const fold = document.querySelector('.sf-strip-fold'), badge = fold?.querySelector('.sf-strip-more'), line = document.querySelector('.sf-strip-line').getBoundingClientRect();
+      return { badge: badge?.textContent, badgeInFold: !!badge, foldAtEnd: !!fold && Math.abs(fold.getBoundingClientRect().right - line.right) < 1, items: document.querySelectorAll('.sf-strip-item').length };
+    });
+    check('folded, the count is a badge inside the fold button at the far right of the line', folded.badgeInFold && folded.badge === `+${folded.items - 1}` && folded.foldAtEnd);
+    await polish.locator('.sf-strip-fold').click();
+    const unfolded = await polish.evaluate(() => {
+      const items = [...document.querySelectorAll('.sf-strip-item')].filter(item => item.checkVisibility()), boxes = items.map(item => item.getBoundingClientRect());
+      const actions = items.map(item => item.querySelector('.sf-strip-action')).filter(Boolean).map(node => Math.round(node.getBoundingClientRect().right));
+      return { visible: items.length, details: items.filter(item => item.querySelector('.sf-strip-detail')?.checkVisibility()).length, gaps: boxes.slice(1).map((box, i) => Math.round(box.top - boxes[i].bottom)), actions,
+        expanded: document.querySelector('.sf-strip-fold').getAttribute('aria-expanded'), badge: !!document.querySelector('.sf-strip-more') };
+    });
+    console.log(`STATUS STRIP UNFOLDED: ${JSON.stringify(unfolded)}`);
+    check('the strip unfolds every problem with its details, separated by space, actions aligned, badge gone', unfolded.expanded === 'true' && unfolded.visible >= 2 && unfolded.details === unfolded.visible && unfolded.gaps.every(gap => gap >= 8) && new Set(unfolded.actions).size <= 1 && !unfolded.badge);
     await polish.locator('.harness-sidebar').screenshot({ path: join(screenshotDir, 'status-strip.png') });
     await polish.getByRole('button', { name: 'Restore mock backend' }).click();
     await polish.getByRole('button', { name: 'Restore runtime status' }).click();

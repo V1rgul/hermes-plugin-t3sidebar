@@ -33,7 +33,7 @@ test('the older-sessions button stays usable after its first request fails, and 
 	await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(HermesT3Sidebar, { ctx: mock.ctx, controller }))));
 	await tick(); await tick();
 	await act(async () => browse().click()); await tick(); await tick();
-	assert.match(document.body.textContent, /Older sessions could not load: fixture older page unavailable/);
+	assert.match(document.body.textContent, /Older sessions could not load.*fixture older page unavailable/);
 	assert.equal(browse() !== undefined, true, 'the button remains after the failed first expansion');
 	assert.equal(browse().disabled, false);
 	failing = false;

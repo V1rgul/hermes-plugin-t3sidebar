@@ -40,6 +40,24 @@ session_drafts = _load_sibling("hermes_t3sidebar_session_drafts", "session_draft
 gateway_processes = _load_sibling("hermes_t3sidebar_gateway_processes", "gateway_processes.py")
 
 
+_UI_BUILD = re.compile(r"^const BUILD_ID = '\$Id: ([0-9a-f]{40}|[0-9a-f]{64}) \$';$", re.MULTILINE)
+
+
+def ui_build(path: Path | None = None) -> str | None:
+	"""Blob hash Git's ident attribute wrote into this install's Desktop UI file, or None when that copy did not come from a Git checkout.
+
+	Read once when the routes load, so a pulled update the gateway has not restarted into still reports the code actually serving: a Desktop UI already on the new file then shows the difference."""
+	try:
+		text = (path or Path(__file__).resolve().parents[1] / "desktop" / "plugin.js").read_text(encoding="utf-8")
+	except (OSError, UnicodeError):
+		return None
+	match = _UI_BUILD.search(text)
+	return match.group(1) if match else None
+
+
+UI_BUILD = ui_build()
+
+
 def session_db_path() -> Path:
 	from hermes_constants import get_hermes_home
 
@@ -223,6 +241,8 @@ class FlowState(BaseModel):
 	sessions: dict[str, SessionMetadata]
 	completions: dict[str, CompletionMetadata] = Field(default_factory=dict)
 	runs: dict[str, RunMetadata] = Field(default_factory=dict)
+	# Every state response, mutations included, carries the server's Desktop UI hash so the sidebar can compare it with its own; a missing field marks an older companion.
+	build: str | None = Field(default_factory=lambda: UI_BUILD)
 
 
 def default_state_path() -> Path:

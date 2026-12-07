@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import * as mock from './sdk.mock.mjs';
-import { captureScope, createController, HermesT3Sidebar, UsagePage, USAGE_ROUTE, LIMITS_ROUTE } from '../desktop/plugin.js';
+import { buildDrift, buildHash, captureScope, createController, HermesT3Sidebar, UsagePage, USAGE_ROUTE, LIMITS_ROUTE } from '../desktop/plugin.js';
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, KeyboardEvent: dom.window.KeyboardEvent, IS_REACT_ACT_ENVIRONMENT: true });
@@ -12,6 +12,8 @@ const { createRoot } = await import('react-dom/client');
 const h = React.createElement;
 let root, controller;
 const page = mock.atom(null);
+// Desktop UI hash the mounted sidebar believes it runs; unset means the plugin's own, which a working tree reads as unknown.
+let ownBuild;
 const tick = async (ms = 15) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)); });
 const $ = selector => document.querySelector(selector);
 const all = selector => [...document.querySelectorAll(selector)];
@@ -24,7 +26,7 @@ async function input(node, value) {
 async function refresh() { await act(async () => mock.queryClient.invalidateQueries()); await tick(); }
 function Workspace() {
 	const route = mock.useValue(page);
-	return h(React.Fragment, null, h(HermesT3Sidebar, { ctx: mock.ctx, controller }), route ? h(UsagePage, { ctx: mock.ctx, view: route === LIMITS_ROUTE ? 'limits' : 'usage' }) : null);
+	return h(React.Fragment, null, h(HermesT3Sidebar, { ctx: mock.ctx, controller, ...(ownBuild === undefined ? {} : { build: ownBuild }) }), route ? h(UsagePage, { ctx: mock.ctx, view: route === LIMITS_ROUTE ? 'limits' : 'usage' }) : null);
 }
 async function mount() {
 	controller = createController(mock.ctx);
@@ -35,32 +37,89 @@ async function mount() {
 async function show(route) { await act(async () => page.set(route)); await tick(); }
 afterEach(async () => {
 	if (root) { await act(async () => root.unmount()); root = null; }
-	controller?.dispose(); controller = null; page.set(null); mock.control.listGate = null;
+	controller?.dispose(); controller = null; page.set(null); mock.control.listGate = null; ownBuild = undefined;
 	mock.reset();
 });
 
-test('several problems share one single-line strip; its details keep every complete message', async () => {
+test('several problems fold into one line with a count badge and unfold together, each with its own action and details', async () => {
 	mock.control.runtimeError = true; mock.control.backendMissing = true;
 	await mount();
 	const strips = all('.sf-strip');
 	assert.equal(strips.length, 1, 'one strip, not a box per problem');
 	assert.equal(all('.sf-note[role=alert]').length, 0);
-	const [strip] = strips, toggle = strip.querySelector('.sf-strip-toggle'), details = strip.querySelector('.sf-strip-details');
+	const [strip] = strips, fold = strip.querySelector('.sf-strip-fold'), items = all('.sf-strip-item');
 	assert.equal(strip.getAttribute('role'), 'alert');
-	assert.equal(toggle.getAttribute('aria-expanded'), 'false'); assert.equal(details.hidden, true);
-	const messages = [...details.querySelectorAll('li')].map(item => item.textContent);
-	assert.ok(messages.length >= 2);
-	assert.equal(strip.querySelector('.sf-strip-more').textContent, `+${messages.length - 1}`);
-	assert.ok(messages.some(text => /^hermes-t3sidebar backend unavailable: 404 backend not enabled\. Read-only browsing/.test(text)));
-	assert.ok(messages.some(text => /^Runtime status unavailable: /.test(text)));
-	await click(toggle);
-	assert.equal(toggle.getAttribute('aria-expanded'), 'true'); assert.equal(details.hidden, false);
-	assert.equal(toggle.getAttribute('aria-controls'), details.id);
+	assert.ok(items.length >= 2);
+	const visible = () => all('.sf-strip-item').filter(item => !item.hidden);
+	assert.equal(visible().length, 1, 'folded, only the leading problem shows');
+	assert.equal(fold.getAttribute('aria-expanded'), 'false');
+	assert.equal(fold.getAttribute('aria-label'), `Show all ${items.length} problems`);
+	assert.equal(strip.querySelector('.sf-strip-more').textContent, `+${items.length - 1}`);
+	assert.equal(fold.lastElementChild.className, 'sf-strip-chevron', 'the badge sits inside the fold button, before the chevron');
+	assert.ok(all('.sf-strip-detail').every(detail => detail.hidden));
+	const retries = () => visible().flatMap(item => [...item.querySelectorAll('button')]).filter(node => node.textContent === 'Retry').length;
+	assert.equal(retries(), 1, 'folded, only the leading problem shows its action');
+	const texts = items.map(item => item.textContent);
+	assert.ok(texts.some(text => /^Backend unavailable, read-only browsing.*hermes-t3sidebar backend: 404 backend not enabled\. No local metadata fallback\./.test(text)));
+	assert.ok(texts.some(text => /^Runtime status unavailable.*404 backend not enabled\. /.test(text)), 'each problem keeps its complete message in its details');
+	await click(fold);
+	assert.equal(fold.getAttribute('aria-expanded'), 'true'); assert.equal(strip.dataset.open, 'true');
+	assert.equal(fold.getAttribute('aria-controls'), strip.querySelector('.sf-strip-items').id);
+	assert.equal(visible().length, items.length, 'unfolding shows every problem');
+	assert.equal(strip.querySelector('.sf-strip-more'), null, 'the count leaves once everything shows');
+	assert.ok(all('.sf-strip-detail').every(detail => !detail.hidden));
+	assert.equal(retries(), 2, 'each retryable problem keeps its own Retry');
+	assert.equal(all('.sf-strip-fold').length, 1, 'one fold control for the whole strip');
+	assert.equal(all('.sf-strip-fold-slot').length, items.length - 1, 'later lines reserve the fold column so actions line up');
+	await click($('.sf-strip-label[data-toggle=true]'));
+	assert.equal(fold.getAttribute('aria-expanded'), 'false', 'clicking the leading title folds too');
 	const before = mock.calls.length;
 	mock.control.runtimeError = false; mock.control.backendMissing = false;
 	await click(button('Retry')); await tick(); await tick();
 	assert.ok(mock.calls.length > before);
 	assert.equal(all('.sf-strip').length, 0, 'the strip disappears once nothing is wrong');
+});
+
+test('a Desktop UI built from another revision than the server leads the strip and links to Plugins', async () => {
+	ownBuild = 'a'.repeat(40); mock.control.build = 'b'.repeat(40); mock.control.runtimeError = true;
+	await mount();
+	const [lead] = all('.sf-strip-item');
+	assert.equal(lead.querySelector('.sf-strip-summary').textContent, 'Plugin versions differ');
+	assert.equal(lead.dataset.error, 'true');
+	assert.equal(lead.querySelector('.sf-strip-icon svg').dataset.icon, 'Versions');
+	assert.match(lead.querySelector('.sf-strip-detail').textContent, /This Desktop UI: aaaaaaaa · server: bbbbbbbb/);
+	assert.equal($('.sf-strip-more').textContent, '+1', 'the version problem leads; the runtime failure is behind the badge');
+	await click(button('Plugins'));
+	assert.deepEqual(mock.calls.at(-1), ['navigate', '/capabilities?tab=plugins&plugin=hermes-t3sidebar']);
+});
+
+test('an older companion without the build field reads as an older server; matching or unknown builds stay silent', async () => {
+	ownBuild = 'a'.repeat(40); mock.control.build = undefined;
+	await mount();
+	assert.equal($('.sf-strip-summary').textContent, 'Plugin versions differ');
+	assert.match($('.sf-strip-detail').textContent, /server plugin predates version checks.*Update the plugin on the server\./);
+	for (const build of ['a'.repeat(40), null, 'not-a-hash']) {
+		mock.control.build = build; await refresh();
+		assert.equal(all('.sf-strip').length, 0, `server build ${build} raises nothing`);
+	}
+});
+
+test('a Desktop UI copied outside Git compares nothing, even against an older companion', async () => {
+	ownBuild = null; mock.control.build = undefined;
+	await mount();
+	assert.equal(all('.sf-strip').length, 0);
+});
+
+test('build hashes come only from an expanded ident keyword; the comparison never invents a difference', () => {
+	const sha1 = '0123456789abcdef0123456789abcdef01234567', sha256 = sha1 + '0123456789abcdef01234567';
+	const keyword = hash => ['\x24Id: ', hash, ' \x24'].join('');
+	assert.equal(buildHash(keyword(sha1)), sha1);
+	assert.equal(buildHash(keyword(sha256)), sha256);
+	for (const value of ['\x24Id\x24', keyword(sha1.toUpperCase()), keyword('abc'), undefined, null, 42]) assert.equal(buildHash(value), null);
+	assert.deepEqual(buildDrift(sha1, { build: sha256 }), { own: sha1, server: sha256 });
+	assert.deepEqual(buildDrift(sha1, {}), { own: sha1, server: undefined });
+	for (const state of [{ build: sha1 }, { build: null }, { build: 'garbage' }, null, undefined]) assert.equal(buildDrift(sha1, state), null);
+	assert.equal(buildDrift(null, {}), null);
 });
 
 test('a list-wide runtime outage hides the per-card "?" through the list, while each card still says status unknown', async () => {
@@ -79,8 +138,8 @@ test('a backend failure leads the strip without dropping the unresolved gateway 
 	mock.control.backendMissing = true;
 	await refresh();
 	assert.equal($('.sf-strip-summary').textContent, 'Backend unavailable, read-only browsing');
-	await click($('.sf-strip-toggle'));
-	assert.match($('.sf-strip-details:not([hidden])').textContent, /Desktop could not identify the gateway for the focused session/);
+	await click($('.sf-strip-fold'));
+	assert.match(all('.sf-strip-detail').filter(node => !node.hidden).map(node => node.textContent).join(' '), /Desktop could not identify the gateway for the focused session/);
 	mock.control.backendMissing = false;
 	await click(button('Retry'));
 	assert.equal($('.sf-strip-summary').textContent, 'Session gateway unresolved');

@@ -24,7 +24,7 @@ class StateProfileTests(unittest.TestCase):
 			with self.subTest(query=query):
 				response = self.client.get(f"/state{query}")
 				self.assertEqual(response.status_code, 200, response.text)
-				self.assertEqual(response.json(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}})
+				self.assertEqual(response.json(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD})
 
 	def test_foreign_mixed_or_unknown_parameters_are_rejected_before_any_read(self):
 		with patch.object(backend.HermesT3SidebarStore, "state", side_effect=AssertionError("state read")):

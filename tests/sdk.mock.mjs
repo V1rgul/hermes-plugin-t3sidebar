@@ -192,7 +192,7 @@ export const ctx = {
     if (path === '/environment') return { profile: control.homeProfile || host.state.profile.get(), home: control.home || '/home/fixture' };
     if (path === '/state') {
       for (const item of Object.values(control.metadata.sessions)) if (item.state === 'snoozed' && item.wake_at <= Date.now() / 1000) Object.assign(item, { state: 'active', woke_at: item.wake_at, updated_at: item.wake_at, wake_at: null });
-      return clone(control.metadata);
+      return stateResponse();
     }
     if (path === '/runtime') {
       if (control.runtimeError) throw new Error('fixture runtime disconnected');
@@ -299,12 +299,12 @@ export const ctx = {
     if (control.metadataWriteError) throw new Error('fixture metadata write failed');
     if (options.body.action === 'ack_done') {
       if (!control.dropWrite && control.metadata.completions?.[id]?.done_token === options.body.done_token) delete control.metadata.completions[id];
-      return clone(control.metadata);
+      return stateResponse();
     }
     if (options.body.action === 'ack_wake') {
       const item = control.metadata.sessions[id];
       if (!control.dropWrite && item?.woke_at === options.body.woke_at) item.woke_at = null;
-      return clone(control.metadata);
+      return stateResponse();
     }
     if (!control.dropWrite) {
       const item = control.metadata.sessions[id] || { state: 'active', settled_at: null, wake_at: null, pinned: false, updated_at: now() };
@@ -317,11 +317,18 @@ export const ctx = {
       if (action === 'unpin') item.pinned = false;
       item.updated_at = now(); control.metadata.sessions[id] = item;
     }
-    return clone(control.metadata);
+    return stateResponse();
   },
   register(c) { control.contributions.push(c); return () => {}; }, registerSettingsPage(c) { control.settings = c; return () => {}; },
   onEvent(type, listener) { control.listener = listener; return () => { control.listener = null; }; }, onDispose(fn) { control.disposers.push(fn); }
 };
+// A real server reports its Desktop UI hash in every state response; the fixture reports unknown (null) unless a test sets `control.build`, or sets it to undefined to model an older companion without the field.
+function stateResponse() {
+  const state = clone(control.metadata);
+  if (!Object.hasOwn(control, 'build')) state.build = null;
+  else if (control.build !== undefined) state.build = control.build;
+  return state;
+}
 export function reset() {
   epoch = 1; queryClient.clear(); calls.length = 0; storageData.clear(); host.composer = composer;
   for (const key of Object.keys(control)) delete control[key];

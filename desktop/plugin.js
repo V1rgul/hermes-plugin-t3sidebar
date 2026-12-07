@@ -2,6 +2,20 @@ import * as sdk from '@hermes/plugin-sdk';
 import { cloneElement, createContext, createElement as h, Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useContext, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 const { host, useValue, useQuery, useMutation, useQueryClient, queryClient, gatewayActivationEpoch } = sdk;
+// Git's ident attribute (.gitattributes) writes this file's blob hash into the constant below at every checkout and collapses it again on commit, so two installs carry the same value exactly when their plugin.js bytes match, without stamping commits or running Git at runtime. The bare keyword left by a fresh commit, or a copy made outside Git, reads as unknown. Never write the keyword elsewhere in this file: Git would rewrite that text too.
+const BUILD_ID = '$Id$';
+const IDENT_HASH = new RegExp('^\\x24Id: ([0-9a-f]{40}|[0-9a-f]{64}) \\x24$');
+const BLOB_HASH = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+export const buildHash = value => typeof value === 'string' ? IDENT_HASH.exec(value)?.[1] ?? null : null;
+const OWN_BUILD = buildHash(BUILD_ID);
+// The server reports the hash of the Desktop UI file it loaded with; a response without the field comes from a companion that predates the check, hence older than this UI. Null on either side means unknown, never a difference.
+export function buildDrift(own, state) {
+  if (!own || !state || typeof state !== 'object') return null;
+  if (!Object.hasOwn(state, 'build')) return { own, server: undefined };
+  const server = typeof state.build === 'string' && BLOB_HASH.test(state.build) ? state.build : null;
+  return server && server !== own ? { own, server } : null;
+}
+const PLUGINS_ROUTE = '/capabilities?tab=plugins&plugin=hermes-t3sidebar';
 export const SECTIONS = ['pinned', 'active', 'working', 'snoozed', 'parked', 'archived'];
 const LABELS = { active: 'Ready', pinned: 'Pinned', working: 'Working', snoozed: 'Snoozed', parked: 'Parked', archived: 'Archived' };
 // Shelves below Ready, each with a heading and a remembered fold.
@@ -1478,7 +1492,7 @@ const CSS = `
 .sf-empty{padding:7px 20px;color:var(--ui-text-quaternary);font-size:11px}.sf-note{margin:5px 10px;padding:7px;border:1px solid var(--ui-stroke-secondary);border-radius:4px;font-size:11px;color:var(--ui-text-secondary)}
 .sf-group{padding:6px 12px 2px;font-size:10px;color:var(--ui-text-quaternary)}
 /* Status strip: one 24px line above the list; its details unfold below it and scroll when long. */
-.sf-strip{flex-shrink:0;margin:0 6px 2px;border-radius:4px;font-size:11px;color:var(--ui-text-secondary)}.sf-strip[data-error=true]{background:color-mix(in srgb,var(--ui-red) 8%,transparent)}.sf-strip-line{display:flex;align-items:center;gap:2px;height:24px}.sf-strip-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;height:24px;padding:0 6px;border:0;border-radius:4px;background:transparent;color:inherit;text-align:left}.sf-strip-toggle:hover{background:var(--chrome-action-hover,var(--ui-bg-quaternary));color:var(--ui-text-primary)}.sf-strip-icon,.sf-strip-chevron{display:inline-flex;flex-shrink:0}.sf-strip-icon svg{width:13px;height:13px}.sf-strip[data-error=true] .sf-strip-icon{color:var(--ui-red)}.sf-strip[data-error=false] .sf-strip-icon,.sf-strip-more,.sf-strip-chevron{color:var(--ui-text-tertiary)}.sf-strip-summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sf-strip-more{flex-shrink:0;font-variant-numeric:tabular-nums}.sf-strip-chevron{margin-left:auto}.sf-strip-chevron svg{width:12px;height:12px}.sf-strip-retry{flex-shrink:0}.sf-strip-details{display:flex;flex-direction:column;gap:4px;max-height:30vh;margin:0;padding:2px 6px 6px 25px;overflow:auto;list-style:none;overflow-wrap:anywhere}.sf-strip-details[hidden]{display:none}
+.sf-strip{flex-shrink:0;margin:0 6px 2px;border-radius:4px;font-size:11px;color:var(--ui-text-secondary)}.sf-strip[data-error=true]{background:color-mix(in srgb,var(--ui-red) 8%,transparent)}.sf-strip-items{margin:0;padding:0;list-style:none}/* Only the unfolded list can outgrow the strip; folded, it is one fixed line. */.sf-strip[data-open=true] .sf-strip-items{max-height:30vh;padding-bottom:6px;overflow:auto}.sf-strip-item[hidden]{display:none}/* Space alone separates expanded problems: a divider line read as heavy in this small strip. */.sf-strip-item+.sf-strip-item{margin-top:10px}.sf-strip-line{display:flex;align-items:center;gap:2px;min-height:24px}.sf-strip-label{display:flex;align-items:center;gap:6px;flex:1;min-width:0;min-height:24px;padding:0 6px}.sf-strip-label[data-toggle=true]{cursor:pointer}.sf-strip:not([data-open=true]) .sf-strip-label[data-toggle=true]:hover{color:var(--ui-text-primary)}.sf-strip-icon,.sf-strip-chevron{display:inline-flex;flex-shrink:0}.sf-strip-icon svg{width:13px;height:13px}.sf-strip-item[data-error=true] .sf-strip-icon{color:var(--ui-red)}.sf-strip-item[data-error=false] .sf-strip-icon{color:var(--ui-text-tertiary)}.sf-strip-summary{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}/* Unfolded, a long title wraps instead of fading, so its details never have to repeat it. */.sf-strip[data-open=true] .sf-strip-summary{padding:5px 0;white-space:normal;overflow-wrap:anywhere}/* A wrapped title keeps its icon, action and fold on its first line. */.sf-strip[data-open=true] :is(.sf-strip-line,.sf-strip-label){align-items:flex-start}.sf-strip[data-open=true] .sf-strip-icon{margin-top:6px}.sf-strip[data-open=true] :is(.sf-strip-action,.sf-strip-fold){margin-top:1px}/* Actions match the fold button so a line stays 24px whatever the host Button's own size. */.sf-strip .sf-strip-action{flex-shrink:0;height:22px;min-height:0}.sf-strip-fold{display:inline-flex;flex-shrink:0;align-items:center;justify-content:flex-end;gap:5px;min-width:24px;height:22px;padding:0 5px;border:0;border-radius:4px;background:transparent;color:var(--ui-text-tertiary);font:inherit}.sf-strip-fold:hover,.sf-strip-fold:focus-visible{background:var(--chrome-action-hover,var(--ui-bg-quaternary));color:var(--ui-text-primary)}.sf-strip-fold-slot{flex-shrink:0;width:24px}.sf-strip-chevron svg{width:12px;height:12px}/* The hidden-problem count is a badge so it reads at a glance beside the chevron; info-only strips keep it neutral. */.sf-strip-more{display:inline-flex;align-items:center;height:16px;padding:0 5px;border-radius:8px;background:color-mix(in srgb,var(--ui-red) 22%,transparent);color:var(--ui-text-primary);font-size:10px;font-weight:600;font-variant-numeric:tabular-nums}.sf-strip[data-error=false] .sf-strip-more{background:color-mix(in srgb,var(--ui-text-primary) 14%,transparent)}.sf-strip-detail{display:flex;flex-direction:column;gap:2px;padding:0 6px 0 25px;color:var(--ui-text-tertiary);line-height:1.4;overflow-wrap:anywhere}.sf-strip-detail[hidden]{display:none}
 /* The strip reports a list-wide unknown runtime once; the cards' "?" would only repeat it. */
 .sf-scroll[data-runtime-unknown=true] .sf-wait{display:none}
 /* Skeleton cards share the card stride and text lines, so the first real cards take their place without a shift. */
@@ -1674,6 +1688,8 @@ const BUNDLED_ICONS = {
   UnfoldCrease: ['M12 2v2', 'M12 8v2', 'M12 14v2', 'M12 20v2'],
   // Tabler v3.48.0 pencil-ai.
   PencilAi: ['M17.013 10.987l1.487 -1.487a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4h4l2 -2', 'M13.5 6.5l4 4', 'M14 21v-4a2 2 0 1 1 4 0v4', 'M14 19h4', 'M21 15v6'],
+  // Tabler v3.49.0 versions.
+  Versions: ['M10 7a2 2 0 0 1 2 -2h6a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-6a2 2 0 0 1 -2 -2l0 -10', 'M7 7l0 10', 'M4 8l0 8'],
 };
 export function formatWorkingDuration(elapsedMs) {
   const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
@@ -1891,19 +1907,31 @@ function useCopied() {
   return [copied, flash];
 }
 function Note({ children, error = false }) { return h('div', { className: 'sf-note', role: error ? 'alert' : 'status' }, children); }
-function StatusStrip({ problems, onRetry }) {
+const detailLines = problem => problem.detail == null ? [] : [problem.detail].flat().filter(Boolean);
+// Folded, the strip is one line: the most severe problem with its own action, then the global fold button carrying the hidden-problem count. Unfolding shows every problem with its action and details; the fold stays all-or-nothing because problems are either ignored for now or all wanted.
+function StatusStrip({ problems }) {
   const [open, setOpen] = useState(false), id = useId();
-  const [first] = problems, error = problems.some(problem => problem.error), more = problems.length - 1;
-  return h('div', { className: 'sf-strip', role: error ? 'alert' : 'status', 'data-error': error },
-    h('div', { className: 'sf-strip-line' },
-      h('button', { type: 'button', className: 'sf-strip-toggle', 'aria-expanded': open, 'aria-controls': id, onClick: () => setOpen(value => !value) },
-        h('span', { className: 'sf-strip-icon', 'aria-hidden': true }, icon(error ? 'AlertTriangle' : 'Info', error ? '⚠' : 'ℹ')),
-        h('span', { className: 'sf-strip-summary' }, first.summary),
-        more ? h('span', { className: 'sf-strip-more', 'aria-hidden': true }, `+${more}`) : null,
-        more ? h('span', { className: 'sf-sr' }, `, ${more} more`) : null,
-        h('span', { className: 'sf-strip-chevron', 'aria-hidden': true }, icon(open ? 'ChevronUp' : 'ChevronDown', open ? '⌃' : '⌄'))),
-      problems.some(problem => problem.retry) ? h(sdk.Button, { type: 'button', variant: 'ghost', size: 'xs', className: 'sf-strip-retry', onClick: onRetry }, 'Retry') : null),
-    h('ul', { id, className: 'sf-strip-details', hidden: !open }, problems.map(problem => h('li', { key: problem.key, 'data-error': !!problem.error }, problem.detail))));
+  const error = problems.some(problem => problem.error), more = problems.length - 1;
+  const foldable = more > 0 || problems.some(problem => detailLines(problem).length), shown = open && foldable;
+  const toggle = foldable ? () => setOpen(value => !value) : undefined;
+  return h('div', { className: 'sf-strip', role: error ? 'alert' : 'status', 'data-error': error, 'data-open': shown },
+    h('ul', { id, className: 'sf-strip-items' }, problems.map((problem, index) => {
+      const lead = index === 0, lines = detailLines(problem), action = problem.action;
+      return h('li', { key: problem.key, className: 'sf-strip-item', 'data-error': !!problem.error, hidden: !lead && !shown },
+        h('div', { className: 'sf-strip-line' },
+          // The fold button below is the keyboard control; clicking the title is a pointer shortcut to it.
+          h('span', { className: 'sf-strip-label', 'data-toggle': lead && foldable, onClick: lead ? toggle : undefined },
+            h('span', { className: 'sf-strip-icon', 'aria-hidden': true }, problem.icon ? icon(problem.icon, '▤') : icon(problem.error ? 'AlertTriangle' : 'Info', problem.error ? '⚠' : 'ℹ')),
+            h('span', { className: 'sf-strip-summary' }, problem.summary)),
+          action ? h(sdk.Button, { type: 'button', variant: 'ghost', size: 'xs', className: 'sf-strip-action', onClick: action.run }, action.label) : null,
+          !foldable ? null : lead ? h('button', { type: 'button', className: 'sf-strip-fold', 'aria-expanded': shown, 'aria-controls': id, onClick: toggle,
+            'aria-label': shown ? 'Fold problems' : more ? `Show all ${problems.length} problems` : 'Show details' },
+            !shown && more ? h('span', { className: 'sf-strip-more', 'aria-hidden': true }, `+${more}`) : null,
+            h('span', { className: 'sf-strip-chevron', 'aria-hidden': true }, icon(shown ? 'ChevronUp' : 'ChevronDown', shown ? '⌃' : '⌄')))
+            // Later lines reserve the fold column so every action lines up under the first one.
+            : h('span', { className: 'sf-strip-fold-slot', 'aria-hidden': true })),
+        lines.length ? h('div', { className: 'sf-strip-detail', hidden: !shown }, lines.map((line, i) => h('div', { key: i }, line))) : null);
+    })));
 }
 function SkeletonCards() {
   return h('div', { className: 'sf-skeleton', role: 'status', 'aria-busy': true },
@@ -2832,9 +2860,9 @@ const SharedTips = memo(function SharedTips({ api, root }) {
     h('span', { className: 'sf-tip-layer', 'aria-hidden': true }, h(sdk.TooltipTrigger, { asChild: true }, h('span', { className: 'sf-tip-anchor', style: { left: tip.box.left, top: tip.box.top, width: tip.box.width, height: tip.box.height } }))),
     h(sdk.TooltipContent, { side: tip.side, placement: 'row', hideWhenDetached: false }, tip.card === null ? multiline(tip.label) : cardTipLabel(tip.label, tip.card)));
 });
-export function HermesT3Sidebar({ ctx, controller, onAttention }) {
+export function HermesT3Sidebar({ ctx, controller, onAttention, build = OWN_BUILD }) {
   const scope = useScope();
-  return h(ScopedSidebar, { key: JSON.stringify(scopeKey(scope)), scope, controller, ctx, onAttention });
+  return h(ScopedSidebar, { key: JSON.stringify(scopeKey(scope)), scope, controller, ctx, onAttention, build });
 }
 export function projectDisplayPath(path, home) {
   if (typeof path !== 'string') return '';
@@ -2947,7 +2975,7 @@ const ProjectChoice = memo(function ProjectChoice({ owner: key, choice, selected
     h(sdk.PopoverContent, { side: 'right', align: 'start', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': 'Project actions',
       onKeyDown: event => projectMenuKeyDown(event, () => setOpen(false)) }, h(ProjectActions, { row: { project: { ...choice, id: choice.projectId, cwd: choice.path }, cwd: choice.path, _multiplePaths: heading }, scope, controller, filterProject })));
 });
-function ScopedSidebar({ ctx, controller, scope, onAttention }) {
+function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const presetTime = useSnoozeTime(ctx), workingDetails = useWorkingDetails(ctx), pinnedLines = usePinnedLines(ctx), showTokens = useShowTokens(ctx);
   // Desktop can retain a focused session ID beneath a plugin page; do not acknowledge markers for a covered chat.
   const focusedId = useValue(host.state.focusedStoredSessionId), activeOwner = useValue(host.state.focusedSessionOwner), shownPage = useShownPage(), activeId = shownPage ? null : focusedId;
@@ -3207,15 +3235,21 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const canExpand = !sessions.data?.capped && (limit === 0 || !expanded.data ? sessions.data?.has_more : expanded.data.has_more);
   const browseOlder = () => setLimit(previous => previous + 1);
   const runtimeUnknown = !runtimeKnown || runtimeStale;
+  const retry = { label: 'Retry', run: refresh };
+  const drift = buildDrift(build, metadata.data);
+  // A version difference leads the strip: it can explain every other failure below it.
   const problems = [
-    actionError && { key: 'action', error: true, summary: actionError, detail: actionError },
-    sessions.isError && { key: 'sessions', error: true, retry: true, summary: 'Session list failed', detail: `Session list failed: ${sessions.error.message}` },
-    metadata.isError && { key: 'backend', error: true, retry: true, summary: 'Backend unavailable, read-only browsing', detail: `hermes-t3sidebar backend unavailable: ${metadata.error.message}. Read-only browsing; no local metadata fallback.` },
-    runtimeUnknown && (runtime.isError ? { key: 'runtime', error: true, retry: true, summary: 'Runtime status unavailable',
-      detail: runtimeStale ? `Runtime status unavailable: ${runtime.error.message}. Showing last known shelves; status-dependent actions wait for the next successful refresh.`
-        : `Runtime status unavailable: ${runtime.error.message}. Native archives remain Archived; other sessions stay accessible in Ready.` }
-      : { key: 'runtime', summary: 'Checking runtime status…', detail: 'Checking runtime status…' }),
-    expanded.isError && { key: 'older', error: true, retry: true, summary: 'Older sessions could not load', detail: `Older sessions could not load: ${expanded.error.message}` },
+    drift && { key: 'version', error: true, icon: 'Versions', summary: 'Plugin versions differ', action: { label: 'Plugins', run: () => openRoute(PLUGINS_ROUTE) },
+      detail: drift.server === undefined ? ['The server plugin predates version checks, so it is older than this Desktop UI.', 'Update the plugin on the server.']
+        : [`This Desktop UI: ${drift.own.slice(0, 8)} · server: ${drift.server.slice(0, 8)}`, 'Update the plugin where it is older: on this computer or on the server.'] },
+    actionError && { key: 'action', error: true, summary: actionError },
+    sessions.isError && { key: 'sessions', error: true, action: retry, summary: 'Session list failed', detail: sessions.error.message },
+    metadata.isError && { key: 'backend', error: true, action: retry, summary: 'Backend unavailable, read-only browsing', detail: `hermes-t3sidebar backend: ${metadata.error.message}. No local metadata fallback.` },
+    runtimeUnknown && (runtime.isError ? { key: 'runtime', error: true, action: retry, summary: 'Runtime status unavailable',
+      detail: runtimeStale ? `${runtime.error.message}. Showing last known shelves; status-dependent actions wait for the next successful refresh.`
+        : `${runtime.error.message}. Native archives remain Archived; other sessions stay accessible in Ready.` }
+      : { key: 'runtime', summary: 'Checking runtime status…' }),
+    expanded.isError && { key: 'older', error: true, action: retry, summary: 'Older sessions could not load', detail: expanded.error.message },
     unresolvedMatches.length > 0 && { key: 'session-gateway', error: true, summary: 'Session gateway unresolved',
       detail: 'Desktop could not identify the gateway for the focused session. Check Settings → Gateways for duplicate connections. The session can stay open, but matching a row by ID alone does not confirm its gateway.' },
     sessions.data?.capped && { key: 'capped', summary: 'Read-only SDK browsing', detail: `Companion session listing unavailable. Read-only SDK browsing${fallbackCount}; older organized sessions cannot be recovered until the companion returns.` }
@@ -3240,7 +3274,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
       h(sdk.Popover, { open: pickerOpen, onOpenChange: setPickerOpen },
         h(sdk.PopoverTrigger, { asChild: true }, h(IconButton, { label: 'New session', name: 'SquarePen', glyph: '+', tipSide: 'bottom' })),
         h(sdk.PopoverContent, { align: 'end', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': 'New session project' }, h(ProjectPicker, { controller, scope, filterProject: selectProject, close: () => setPickerOpen(false) })))),
-    problems.length ? h(StatusStrip, { problems, onRetry: refresh }) : null,
+    problems.length ? h(StatusStrip, { problems }) : null,
     h('div', { className: 'sf-scroll', 'data-pinned-lines': pinnedLines, 'data-runtime-unknown': runtimeUnknown },
       sessions.isLoading ? h(SkeletonCards) : null,
       noMatch ? h('div', { className: 'sf-empty sf-no-match' },

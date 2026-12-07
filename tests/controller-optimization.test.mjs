@@ -17,7 +17,8 @@ function fixture(t, action, { disabledWhileMutating = false, failure } = {}) {
 	const scope = captureScope(), key = [...scopeKey(scope), 'metadata'], verification = gate();
 	mock.control.metadata.sessions.design = { state: action === 'restore' ? 'settled' : 'active', pinned: false, wake_at: null, woke_at: 123 };
 	mock.control.metadata.completions = { design: { done_token: 'done-123', done_at: 123 } };
-	const initial = structuredClone(mock.control.metadata);
+	// Seed the cache with what a state read returns, the fixture's unknown build included.
+	const initial = { ...structuredClone(mock.control.metadata), build: null };
 	const payload = { action, ...(action === 'snooze' ? { wake_at: Math.floor(Date.now() / 1000) + 3600 } : action === 'ack_done' ? { done_token: 'done-123' } : action === 'ack_wake' ? { woke_at: 123 } : {}) };
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { retry: false } } });
 	client.setQueryData(key, initial);

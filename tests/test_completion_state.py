@@ -64,7 +64,7 @@ class CompletionTests(unittest.TestCase):
 			self.assertEqual({row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")},
 							 {"session_completions", "completion_receipts", "session_runs"})
 		self.assertEqual(self.state(self.client()), {
-			"version": 1, "sessions": {}, "completions": {"same": self.marker()}, "runs": {},
+			"version": 1, "sessions": {}, "completions": {"same": self.marker()}, "runs": {}, "build": backend.UI_BUILD,
 		})
 		self.assertEqual(self.state(self.client())["completions"], {"same": self.marker()})
 
@@ -120,7 +120,7 @@ class CompletionTests(unittest.TestCase):
 		self.assertEqual(self.state(one), self.state(two))
 		self.assertEqual(self.state(two)["completions"], {"same": self.marker()})
 		result = self.act(one, "ack_done", done_token="turn-1")
-		self.assertEqual(result, {"version": 1, "sessions": {}, "completions": {}, "runs": {}})
+		self.assertEqual(result, {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD})
 		self.assertEqual(self.state(two)["completions"], {})
 		self.assertEqual(self.act(two, "ack_done", done_token="turn-1"), result)
 
@@ -158,7 +158,7 @@ class CompletionTests(unittest.TestCase):
 	def test_ack_absent_does_not_create_org_row_or_sweep_due_snooze(self):
 		client = self.client()
 		empty = self.act(client, "ack_done", done_token="turn-1")
-		self.assertEqual(empty, {"version": 1, "sessions": {}, "completions": {}, "runs": {}})
+		self.assertEqual(empty, {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD})
 		self.act(client, "snooze", "due", wake_at=self.now + 1)
 		self.now += 2
 		result = self.act(client, "ack_done", done_token="turn-1")
@@ -197,7 +197,7 @@ class CompletionTests(unittest.TestCase):
 			connection.execute("DROP TABLE completion_receipts")
 			connection.commit()
 		value = self.state(client)
-		self.assertEqual(value, {"version": 1, "sessions": before, "completions": {}, "runs": {}})
+		self.assertEqual(value, {"version": 1, "sessions": before, "completions": {}, "runs": {}, "build": backend.UI_BUILD})
 		self.producer.record("same", "turn-1")
 		self.assertEqual(self.state(client)["sessions"], before)
 

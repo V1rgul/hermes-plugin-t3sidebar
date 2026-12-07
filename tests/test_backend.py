@@ -53,7 +53,7 @@ class BackendTests(unittest.TestCase):
 		response = self.client.post(f"/api/plugins/hermes-t3sidebar/sessions/{session}", json={"action": action, **kwargs})
 		self.assertEqual(response.status_code, 200, response.text)
 		self.assertEqual(response.headers["cache-control"], "no-store")
-		self.assertEqual(set(response.json()), {"version", "sessions", "completions", "runs"})
+		self.assertEqual(set(response.json()), {"version", "sessions", "completions", "runs", "build"})
 		return response.json()["sessions"][session]
 
 	def test_environment_reports_owning_home_not_profile_home_and_checks_profile_assertions(self):
@@ -66,8 +66,35 @@ class BackendTests(unittest.TestCase):
 				self.assertEqual(self.client.get(f"/api/plugins/hermes-t3sidebar/environment?{query}").status_code, 422)
 		self.assertFalse(self.path.exists(), "environment lookup must not create metadata storage")
 
+	def test_state_reports_the_desktop_ui_hash_git_wrote_into_this_install(self):
+		sha1, sha256 = "0123456789abcdef0123456789abcdef01234567", "0123456789abcdef" * 4
+		ui = Path(self.temp.name) / "plugin.js"
+		cases = {
+			f"const A = 1;\nconst BUILD_ID = '$Id: {sha1} $';\n": sha1,
+			f"const BUILD_ID = '$Id: {sha256} $';\n": sha256,
+			"const BUILD_ID = '$Id$';\n": None,
+			f"const BUILD_ID = '$Id: {sha1.upper()} $';\n": None,
+			f"// const BUILD_ID = '$Id: {sha1} $';\n": None,
+		}
+		for text, expected in cases.items():
+			ui.write_text(text, encoding="utf-8")
+			self.assertEqual(backend.ui_build(ui), expected, text)
+		self.assertIsNone(backend.ui_build(Path(self.temp.name) / "missing.js"))
+		ui.write_bytes(b"\xff\xfe")
+		self.assertIsNone(backend.ui_build(ui))
+		with patch.object(backend, "UI_BUILD", sha1):
+			self.assertEqual(self.state()["build"], sha1)
+			response = self.client.post("/api/plugins/hermes-t3sidebar/sessions/durable-1", json={"action": "pin"})
+			self.assertEqual(response.json()["build"], sha1, "mutation responses carry it too, so a cached state never looks like an older companion")
+
+	def test_the_shipped_desktop_ui_keeps_one_build_constant_the_backend_can_read(self):
+		text = (ROOT / "desktop/plugin.js").read_text(encoding="utf-8")
+		self.assertEqual(text.count("$Id"), 1, "Git's ident filter rewrites every keyword in the file, so only the constant may carry it")
+		self.assertRegex(text, r"(?m)^const BUILD_ID = '\$Id(: (?:[0-9a-f]{40}|[0-9a-f]{64}) )?\$';$", "the backend reads this exact line, collapsed in a fresh commit or expanded at checkout")
+		self.assertEqual((ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()[-1], "desktop/plugin.js ident")
+
 	def test_empty_and_full_response_shape(self):
-		self.assertEqual(self.state(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}})
+		self.assertEqual(self.state(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD})
 		self.assertEqual(self.act("pin"), {
 			"state": "active", "settled_at": None, "wake_at": None,
 			"woke_at": None, "parked_at": None, "pinned": True, "updated_at": self.now,
@@ -255,7 +282,7 @@ class BackendTests(unittest.TestCase):
 	def test_ack_absent_row_does_not_create_or_sweep(self):
 		response = self.client.post("/api/plugins/hermes-t3sidebar/sessions/absent", json={"action": "ack_wake", "woke_at": self.now})
 		self.assertEqual(response.status_code, 200, response.text)
-		self.assertEqual(response.json(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}})
+		self.assertEqual(response.json(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD})
 		self.act("snooze", wake_at=self.now + 1)
 		self.now += 2
 		response = self.client.post("/api/plugins/hermes-t3sidebar/sessions/absent", json={"action": "ack_wake", "woke_at": self.now})
@@ -299,7 +326,7 @@ class BackendTests(unittest.TestCase):
 		expected = self.state()
 		with TestClient(self.make_app()) as reopened:
 			self.assertEqual(reopened.get("/api/plugins/hermes-t3sidebar/state").json(), expected)
-		self.assertEqual(backend.HermesT3SidebarStore(self.path, lambda: self.now).state(), expected)
+		self.assertEqual({**backend.HermesT3SidebarStore(self.path, lambda: self.now).state(), "build": backend.UI_BUILD}, expected)
 		with closing(sqlite3.connect(self.path)) as connection:
 			self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
