@@ -72,6 +72,26 @@ try {
   await page.locator('[data-session-id="approval"]').waitFor();
   await page.waitForFunction(() => document.querySelector('[data-session-id="root"]')?.dataset.working === 'true');
   {
+    const design = page.locator('[data-session-id="design"]');
+    const idle = page.locator('[data-session-id="readme"]');
+    const normal = await design.evaluate(row => getComputedStyle(row).boxShadow);
+    const owner = await page.evaluate(() => {
+      const state = window.hermesT3SidebarHarness.host.state, previous = state.focusedSessionOwner.get();
+      state.focusedSessionOwner.set(null);
+      return previous;
+    });
+    await page.getByRole('alert').filter({ hasText: 'Session gateway unresolved' }).waitFor();
+    check('unresolved focus paints a distinct row without marking it as confirmed current',
+      await design.getAttribute('data-current') === 'false' &&
+      await design.locator('.sf-open').getAttribute('aria-current') === null &&
+      (await buttonStyle(design)).background !== (await buttonStyle(idle)).background &&
+      await design.evaluate(row => getComputedStyle(row).boxShadow) !== normal);
+    await page.evaluate(previous => window.hermesT3SidebarHarness.host.state.focusedSessionOwner.set(previous), owner);
+    await page.getByRole('alert').filter({ hasText: 'Session gateway unresolved' }).waitFor({ state: 'detached' });
+    check('resolving the gateway restores the normal selection', await design.locator('.sf-open').getAttribute('aria-current') === 'page' &&
+      await design.evaluate(row => getComputedStyle(row).boxShadow) === normal);
+  }
+  {
     const visibility = await browser.newPage({ viewport: { width: 1200, height: 900 }, deviceScaleFactor: 1 });
     visibility.on('pageerror', error => errors.push(error.message));
     await visibility.emulateMedia({ reducedMotion: 'reduce' });

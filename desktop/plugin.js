@@ -1407,6 +1407,7 @@ const CSS = `
 /* Drafts take Desktop's yellow, through its variable so a theme that sets it is followed: orange belongs to Input, which can show on the same card. */
 .sf-row[data-has-draft=true][data-current=false]{background:color-mix(in srgb,var(--ui-yellow,#c08532) 10%,transparent)}
 .sf-row[data-has-draft=true][data-current=false]:hover,.sf-row[data-has-draft=true][data-current=false]:focus-within{background:color-mix(in srgb,var(--ui-yellow,#c08532) 14%,transparent)}
+.sf .sf-row[data-focus-unresolved=true]{background:var(--ui-bg-quaternary);box-shadow:inset 2px 0 var(--ui-yellow,#c08532)}
 /* Keyboard focus rings the card rather than its inner button. An inset shadow is clipped to the padding box, so it follows the visible rounded background inside the transparent margin border and replaces the selected card's accent bar while focused; the button's own rectangular outline goes. */
 .sf .sf-row>.sf-open:focus-visible{outline:none}.sf-row:has(>.sf-open:focus-visible){box-shadow:inset 0 0 0 2px var(--ui-accent)}
 /* The draft tint is colour-only; a pencil in the same yellow names it, inline on the project line so the card keeps its height and the title its left edge. */
@@ -2500,7 +2501,7 @@ function useTitleReveal() {
   return { title, enter, leave };
 }
 // Only the menu owner mounts a popover; a closed instance on every card makes large list mounts expensive.
-function SessionRow({ row, active, hidden, draftPresent, lastSend, controller, scope, mutate, filterProject, deleteSession, disabled, onFocus, onNavigate, rowRef, age, menu, setMenu, holdMenu, presetTime, snoozeDetail, workingDetails, showTokens }) {
+function SessionRow({ row, active, focusUnresolved, hidden, draftPresent, lastSend, controller, scope, mutate, filterProject, deleteSession, disabled, onFocus, onNavigate, rowRef, age, menu, setMenu, holdMenu, presetTime, snoozeDetail, workingDetails, showTokens }) {
   const menuOpen = menu?.kind === 'actions' && menu.open, snoozeOpen = menu?.kind === 'snooze' && menu.open;
   const reveal = useTitleReveal();
   const openMenu = kind => setMenu({ key: row.key, kind, open: true });
@@ -2532,8 +2533,8 @@ function SessionRow({ row, active, hidden, draftPresent, lastSend, controller, s
     else if (event.key === 'Enter' && event.shiftKey) { event.preventDefault(); if (!disabled && (row.archived === true || row.status === 'idle')) void mutate(row, { action: row.archived === true ? 'unarchive' : 'archive', advance: row.archived !== true }); }
     else onNavigate(event, row.key);
   };
-  const details = [row.cwd, row.git_branch, row.status === 'waiting' ? 'Waiting for approval or answer' : isWorking(row) ? workingDetails && workingDetail(row) || 'working' : row.status, hasDraft && 'Unsent draft'].filter(Boolean);
-  return h('div', { ref: element, className: 'sf-row', 'data-menu-open': menuOpen || snoozeOpen, 'data-current': active, 'data-has-draft': hasDraft, 'data-working': isWorking(row), 'data-unread': row.archived !== true && (!!(!active && row.completion?.done_token) || row.unread === true || row.woke) || attention, 'data-dimmed': ['working', 'snoozed', 'archived'].includes(row.section), 'data-session-id': row.key,
+  const details = [row.cwd, focusUnresolved && 'Focused session ID matches; gateway not confirmed', row.git_branch, row.status === 'waiting' ? 'Waiting for approval or answer' : isWorking(row) ? workingDetails && workingDetail(row) || 'working' : row.status, hasDraft && 'Unsent draft'].filter(Boolean);
+  return h('div', { ref: element, className: 'sf-row', 'data-menu-open': menuOpen || snoozeOpen, 'data-current': active, 'data-focus-unresolved': focusUnresolved || undefined, 'data-has-draft': hasDraft, 'data-working': isWorking(row), 'data-unread': row.archived !== true && (!!(!active && row.completion?.done_token) || row.unread === true || row.woke) || attention, 'data-dimmed': ['working', 'snoozed', 'archived'].includes(row.section), 'data-session-id': row.key,
     onPointerEnter: reveal.enter, onPointerLeave: reveal.leave,
     onContextMenu: event => { event.preventDefault(); openMenu('actions'); } },
     h('button', { type: 'button', className: 'sf-open', ref, 'aria-current': active ? 'page' : undefined,
@@ -2953,6 +2954,9 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const stored = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
   const merged = useMemo(() => overlayLive(stored, live), [stored, live]);
   const rows = useMemo(() => withDraftRows(merged, serverDrafts), [merged, serverDrafts]);
+  // Matching a conversation ID is useful visually, but does not authorize focused-session side effects on this gateway.
+  const unresolvedMatches = useMemo(() => activeId && !activeOwner ? rows.filter(row => hasAlias(row, activeId)) : EMPTY_ROWS, [activeId, activeOwner, rows]);
+  const unresolvedKey = unresolvedMatches.length === 1 ? durableId(unresolvedMatches[0]) : null;
   const draftIds = useMemo(() => new Set(serverDrafts.map(draft => draft.session_id)), [serverDrafts]);
   const runtimeKnown = !!runtime.data, runtimeStale = runtimeKnown && runtime.isError;
   // A successful poll must advance ages and snooze deadlines even when structural sharing preserves the data reference.
@@ -3082,14 +3086,14 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
   const rowRef = useCallback((id, element) => { if (element) rowRefs.current.set(id, element); else rowRefs.current.delete(id); }, []);
   const disabled = latest.current.disabled;
   const renderRow = row => {
-    const active = ownsScope(activeOwner, scope) && hasAlias(row, activeId);
+    const active = ownsActive && hasAlias(row, activeId);
     const owned = menu?.key === row.key ? menu : null;
     // Pass formatted ages instead of the poll clock so unchanged cards can skip renders.
     const age = row.section === 'snoozed' ? snoozeRemaining(row.meta.wake_at, now) : cardStatus(row, active) ? null : relative(row.activity, now);
     const snoozeDetail = owned?.kind === 'snooze' && row.meta.state === 'snoozed' ? snoozePreciseRemaining(row.meta.wake_at, now) : null;
     return h(MemoSessionRow, { key: row.key, row, menu: owned, setMenu, holdMenu, scope, controller, mutate, hidden: isClosed(row.section), filterProject: selectProject, deleteSession: setDeleteTarget, disabled: disabled || row._liveOnly,
       draftPresent: row.newSession && emptyDrafts.has(draftIdentity(row)), lastSend,
-      presetTime, workingDetails, showTokens, snoozeDetail, active, onFocus: focusRow, onNavigate: navigate, rowRef, age });
+      presetTime, workingDetails, showTokens, snoozeDetail, active, focusUnresolved: row.key === unresolvedKey, onFocus: focusRow, onNavigate: navigate, rowRef, age });
   };
   const renderSection = section => {
     const entries = sections[section], closed = isClosed(section);
@@ -3111,7 +3115,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
 
   };
   // Memoizing the section tree, not just its cards, avoids traversing large lists on unrelated toolbar changes.
-  const renderedSections = useMemo(() => SECTIONS.map(renderSection), [sections, collapsed, searching, filtering, settled, activeId, activeOwner,
+  const renderedSections = useMemo(() => SECTIONS.map(renderSection), [sections, collapsed, searching, filtering, settled, activeId, ownsActive, unresolvedKey,
     scope, controller, mutate, selectProject, disabled, focusRow, navigate, rowRef, now, presetTime, workingDetails, pinnedLines, showTokens, emptyDrafts, menu,
     archives.isError, archives.error, !archives.data, archives.isLoading, archives.isFetching, archives.data?.has_more]);
   // With body pinning in place, profiling found no frame-time gain from a pixel allocator; flex is simpler but less precise in short panes.
@@ -3140,6 +3144,8 @@ function ScopedSidebar({ ctx, controller, scope, onAttention }) {
         : `Runtime status unavailable: ${runtime.error.message}. Native archives remain Archived; other sessions stay accessible in Ready.` }
       : { key: 'runtime', summary: 'Checking runtime status…', detail: 'Checking runtime status…' }),
     expanded.isError && { key: 'older', error: true, retry: true, summary: 'Older sessions could not load', detail: `Older sessions could not load: ${expanded.error.message}` },
+    unresolvedMatches.length > 0 && { key: 'session-gateway', error: true, summary: 'Session gateway unresolved',
+      detail: 'Desktop could not identify the gateway for the focused session. Check Settings → Gateways for duplicate connections. The session can stay open, but matching a row by ID alone does not confirm its gateway.' },
     sessions.data?.capped && { key: 'capped', summary: 'Read-only SDK browsing', detail: `Companion session listing unavailable. Read-only SDK browsing${fallbackCount}; older organized sessions cannot be recovered until the companion returns.` }
   ].filter(Boolean).sort((a, b) => !!b.error - !!a.error);
   const noMatch = !hasMatches && filtering && !sessions.isLoading;
