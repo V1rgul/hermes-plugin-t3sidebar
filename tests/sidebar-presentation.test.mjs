@@ -80,7 +80,7 @@ test('several problems fold into one line with a count badge and unfold together
 	assert.equal(all('.sf-strip').length, 0, 'the strip disappears once nothing is wrong');
 });
 
-test('a Desktop UI built from another revision than the server leads the strip and links to Plugins', async () => {
+test('a Desktop UI built from another revision than the server leads the strip; Update copies the repository and opens Plugins', async () => {
 	ownBuild = 'a'.repeat(40); mock.control.build = 'b'.repeat(40); mock.control.runtimeError = true;
 	await mount();
 	const [lead] = all('.sf-strip-item');
@@ -89,15 +89,25 @@ test('a Desktop UI built from another revision than the server leads the strip a
 	assert.equal(lead.querySelector('.sf-strip-icon svg').dataset.icon, 'Versions');
 	assert.match(lead.querySelector('.sf-strip-detail').textContent, /This Desktop UI: aaaaaaaa · server: bbbbbbbb/);
 	assert.equal($('.sf-strip-more').textContent, '+1', 'the version problem leads; the runtime failure is behind the badge');
-	await click(button('Plugins'));
-	assert.deepEqual(mock.calls.at(-1), ['navigate', '/capabilities?tab=plugins&plugin=hermes-t3sidebar']);
+	const before = mock.calls.length;
+	await click(button('Update'));
+	const made = mock.calls.slice(before);
+	assert.deepEqual(made.find(call => call[0] === 'clipboard'), ['clipboard', 'https://github.com/V1rgul/hermes-plugin-t3sidebar']);
+	assert.deepEqual(made.find(call => call[0] === 'navigate'), ['navigate', '/capabilities?tab=plugins'], 'the list, whose header holds Install from Git, not the detail view');
+	assert.ok(button('Copied'), 'the button confirms the copy');
+	mock.control.clipboardError = true;
+	await tick(1600);
+	const refused = mock.calls.length;
+	await click(button('Update'));
+	assert.deepEqual(mock.calls.slice(refused).find(call => call[0] === 'navigate'), ['navigate', '/capabilities?tab=plugins']);
+	assert.ok(button('Update') && !button('Copied'), 'a refused copy still opens Plugins without claiming a copy');
 });
 
 test('an older companion without the build field reads as an older server; matching or unknown builds stay silent', async () => {
 	ownBuild = 'a'.repeat(40); mock.control.build = undefined;
 	await mount();
 	assert.equal($('.sf-strip-summary').textContent, 'Plugin versions differ');
-	assert.match($('.sf-strip-detail').textContent, /server plugin predates version checks.*Update the plugin on the server\./);
+	assert.match($('.sf-strip-detail').textContent, /^The server plugin predates version checks, so it is older than this Desktop UI\.$/);
 	for (const build of ['a'.repeat(40), null, 'not-a-hash']) {
 		mock.control.build = build; await refresh();
 		assert.equal(all('.sf-strip').length, 0, `server build ${build} raises nothing`);

@@ -15,7 +15,9 @@ export function buildDrift(own, state) {
   const server = typeof state.build === 'string' && BLOB_HASH.test(state.build) ? state.build : null;
   return server && server !== own ? { own, server } : null;
 }
-const PLUGINS_ROUTE = '/capabilities?tab=plugins&plugin=hermes-t3sidebar';
+// A plugin cannot open Desktop's install dialog: Desktop refuses hermes:// deep links from inside the app and has no route or SDK call for it. The Update action therefore copies the repository and opens the Plugins list, whose header holds Install from Git; the per-plugin detail view has no update control for a Git install.
+const PLUGINS_ROUTE = '/capabilities?tab=plugins';
+const REPOSITORY_URL = 'https://github.com/V1rgul/hermes-plugin-t3sidebar';
 export const SECTIONS = ['pinned', 'active', 'working', 'snoozed', 'parked', 'archived'];
 const LABELS = { active: 'Ready', pinned: 'Pinned', working: 'Working', snoozed: 'Snoozed', parked: 'Parked', archived: 'Archived' };
 // Shelves below Ready, each with a heading and a remembered fold.
@@ -3220,11 +3222,16 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const runtimeUnknown = !runtimeKnown || runtimeStale;
   const retry = { label: 'Retry', run: refresh };
   const drift = buildDrift(build, metadata.data);
+  const [urlCopied, flashUrlCopied] = useCopied();
+  const update = () => {
+    // Open Plugins even if the clipboard refuses.
+    Promise.resolve().then(() => ctx.os.writeClipboard(REPOSITORY_URL)).then(ok => { if (ok) flashUrlCopied('repository'); }, () => {});
+    openRoute(PLUGINS_ROUTE);
+  };
   // A version difference leads the strip: it can explain every other failure below it.
   const problems = [
-    drift && { key: 'version', error: true, icon: 'Versions', summary: 'Plugin versions differ', action: { label: 'Plugins', run: () => openRoute(PLUGINS_ROUTE) },
-      detail: drift.server === undefined ? ['The server plugin predates version checks, so it is older than this Desktop UI.', 'Update the plugin on the server.']
-        : [`This Desktop UI: ${drift.own.slice(0, 8)} · server: ${drift.server.slice(0, 8)}`, 'Update the plugin where it is older: on this computer or on the server.'] },
+    drift && { key: 'version', error: true, icon: 'Versions', summary: 'Plugin versions differ', action: { label: urlCopied ? 'Copied' : 'Update', run: update },
+      detail: drift.server === undefined ? 'The server plugin predates version checks, so it is older than this Desktop UI.' : `This Desktop UI: ${drift.own.slice(0, 8)} · server: ${drift.server.slice(0, 8)}` },
     actionError && { key: 'action', error: true, summary: actionError },
     sessions.isError && { key: 'sessions', error: true, action: retry, summary: 'Session list failed', detail: sessions.error.message },
     metadata.isError && { key: 'backend', error: true, action: retry, summary: 'Backend unavailable, read-only browsing', detail: `hermes-t3sidebar backend: ${metadata.error.message}. No local metadata fallback.` },
