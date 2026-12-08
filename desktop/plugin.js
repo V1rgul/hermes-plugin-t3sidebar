@@ -15,7 +15,7 @@ export function buildDrift(own, state) {
   const server = typeof state.build === 'string' && BLOB_HASH.test(state.build) ? state.build : null;
   return server && server !== own ? { own, server } : null;
 }
-// A plugin cannot open Desktop's install dialog: Desktop refuses hermes:// deep links from inside the app and has no route or SDK call for it. The Update action therefore copies the repository and opens the Plugins list, whose header holds Install from Git; the per-plugin detail view has no update control for a Git install.
+// A plugin cannot open Desktop's install dialog: Desktop refuses hermes:// deep links from inside the app and has no route or SDK call for it. The Plugins action therefore copies the repository and opens the Plugins list, whose header holds Install from Git; the per-plugin detail view has no update control for a Git install.
 const PLUGINS_ROUTE = '/capabilities?tab=plugins';
 const REPOSITORY_URL = 'https://github.com/V1rgul/hermes-plugin-t3sidebar';
 export const SECTIONS = ['pinned', 'active', 'working', 'snoozed', 'parked', 'archived'];
@@ -3230,7 +3230,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   };
   // A version difference leads the strip: it can explain every other failure below it.
   const problems = [
-    drift && { key: 'version', error: true, icon: 'Versions', summary: 'Plugin versions differ', action: { label: urlCopied ? 'Copied' : 'Update', run: update },
+    drift && { key: 'version', error: true, icon: 'Versions', summary: 'Plugin versions differ', action: { label: urlCopied ? 'Copied' : 'Plugins', run: update },
       detail: drift.server === undefined ? 'The server plugin predates version checks, so it is older than this Desktop UI.' : `This Desktop UI: ${drift.own.slice(0, 8)} · server: ${drift.server.slice(0, 8)}` },
     actionError && { key: 'action', error: true, summary: actionError },
     sessions.isError && { key: 'sessions', error: true, action: retry, summary: 'Session list failed', detail: sessions.error.message },
