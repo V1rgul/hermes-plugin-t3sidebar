@@ -689,39 +689,46 @@ function fakeFrames(t, reduced) {
   return { frames, run };
 }
 
-test('hovering a legend series dims the others in every chart, a click pins it, and a second click, Escape or another split releases it', async () => {
+test('hovering a legend series previews it alone in every chart, clicks pin several together, and a second click, Escape or another split releases them', async () => {
   plugin.register(mock.ctx); await render(page());
   const legend = (metric, series) => $(`.su-chart[data-metric="${metric}"] .su-legend-item[data-series="${series}"]`);
   const dimmed = node => { const { opacity } = window.getComputedStyle(node); return opacity !== '' && Number(opacity) < 1; };
-  // Which series stay lit across the four charts' drawings and legends, with how many items are dimmed.
-  const lit = () => { const nodes = $$('.su-chart g[data-series], .su-legend-item'), dim = nodes.filter(dimmed); return `${[...new Set(nodes.filter(node => !dim.includes(node)).map(node => node.dataset.series))].join()}/${dim.length}`; };
+  // The series left lit across the four charts' drawings and legends, or "all" when nothing is dimmed.
+  const lit = () => { const nodes = $$('.su-chart g[data-series], .su-legend-item'); return nodes.some(dimmed) ? [...new Set(nodes.filter(node => !dimmed(node)).map(node => node.dataset.series))].sort().join() : 'all'; };
+  const pressed = () => [...new Set($$('.su-legend-item[aria-pressed=true]').map(node => node.dataset.series))].sort().join();
   const hover = async (node, on) => act(async () => node.dispatchEvent(new window.MouseEvent(on ? 'pointerover' : 'pointerout', { bubbles: true, relatedTarget: on ? null : document.body })));
-  assert.equal(lit(), 'openai-codex,anthropic/0');
+  assert.equal(lit(), 'all');
   assert.equal($$('.su-legend-item').filter(node => node.closest('[data-sf-tip],[title]')).length, 0, 'the legend repeats no total in a tooltip');
   await hover(legend('cost_usd', 'anthropic'), true);
-  assert.equal(lit(), 'anthropic/8', 'the other provider dims in all four charts and legends');
+  assert.equal(lit(), 'anthropic', 'the other provider dims in all four charts and legends');
   await key($('.su-chart[data-metric="tokens"] .su-plot'), 'End');
   assert.deepEqual($$('.su-chart[data-metric="tokens"] .su-tip-row[data-series]').map(node => `${node.dataset.series}:${dimmed(node)}`), ['openai-codex:true', 'anthropic:false'], 'the bucket tooltip dims the same series');
   await key($('.su-chart[data-metric="tokens"] .su-plot'), 'Escape');
   await hover(legend('cost_usd', 'anthropic'), false);
-  assert.equal(lit(), 'openai-codex,anthropic/0', 'leaving the legend without a click restores every series');
-  await click(legend('tokens', 'openai-codex'));
-  await hover(legend('tokens', 'openai-codex'), false);
-  assert.deepEqual([lit(), $$('.su-legend-item[aria-pressed=true]').map(node => node.dataset.series)], ['openai-codex/8', Array(4).fill('openai-codex')], 'a click keeps the series lit after the pointer leaves');
-  await hover(legend('agents', 'anthropic'), true);
-  assert.equal(lit(), 'anthropic/8', 'hovering another series previews it over the pin');
-  await hover(legend('agents', 'anthropic'), false);
-  assert.equal(lit(), 'openai-codex/8', 'and the pin comes back after');
-  await click(legend('agents', 'openai-codex'));
-  assert.deepEqual([lit(), $$('.su-legend-item[aria-pressed=true]').length], ['openai-codex,anthropic/0', 0], 'clicking the pinned series again releases it');
-  await click(legend('tokens', 'anthropic'));
-  await key(legend('tokens', 'anthropic'), 'Escape');
-  assert.equal(lit(), 'openai-codex,anthropic/0', 'Escape releases the pin');
-  await click(legend('tokens', 'anthropic'));
+  assert.equal(lit(), 'all', 'leaving the legend without a click restores every series');
   await click(button('Model'));
-  assert.deepEqual([lit().endsWith('/0'), $$('.su-legend-item[aria-pressed=true]').length], [true, 0], 'a provider pin does not carry over to the model split');
+  await click(legend('tokens', 'gpt-6.1-sol'));
+  await click(legend('cost_usd', 'claude-opus-5'));
+  assert.deepEqual([lit(), pressed()], ['claude-opus-5,gpt-6.1-sol', 'claude-opus-5,gpt-6.1-sol'], 'a second click adds its series to the first one in every chart');
+  await hover(legend('tokens', 'claude-haiku-5'), true);
+  assert.equal(lit(), 'claude-haiku-5', 'hovering another series previews it alone');
+  await hover(legend('tokens', 'claude-haiku-5'), false);
+  assert.equal(lit(), 'claude-opus-5,gpt-6.1-sol', 'and the pinned series come back after');
+  await hover(legend('tokens', 'gpt-6.1-mini'), true);
+  await click(legend('tokens', 'gpt-6.1-mini'));
+  assert.equal(lit(), 'claude-opus-5,gpt-6.1-mini,gpt-6.1-sol', 'a click shows the pinned set at once, without waiting for the pointer to leave');
+  await click(legend('agents', 'gpt-6.1-sol'));
+  assert.deepEqual([lit(), pressed()], ['claude-opus-5,gpt-6.1-mini', 'claude-opus-5,gpt-6.1-mini'], 'clicking a pinned series again releases only that one');
+  await key(legend('tokens', 'gpt-6.1-mini'), 'Escape');
+  assert.deepEqual([lit(), pressed()], ['all', ''], 'Escape releases every pin');
+  await click(legend('tokens', 'claude-opus-5'));
+  await click(legend('tokens', 'claude-opus-5'));
+  assert.equal(lit(), 'all', 'releasing the last pin restores every series');
+  await click(legend('tokens', 'claude-opus-5'));
   await click(button('Provider'));
-  assert.equal(lit(), 'openai-codex,anthropic/0', 'nor comes back with the provider split');
+  assert.deepEqual([lit(), pressed()], ['all', ''], 'model pins do not carry over to the provider split');
+  await click(button('Model'));
+  assert.equal(lit(), 'all', 'nor come back with the model split');
 });
 
 test('a usage period change glides all four charts: a longer period widens once it arrives, a shorter one zooms in on the old drawing first', async t => {

@@ -4201,19 +4201,28 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   if (data !== drawn && !(data && drawn && data.days < drawn.days && usageSpan(data) && usageSpan(drawn) && canGlide())) { view = data; setDrawn(data); }
   const [hover, setHover] = useState(null);
   const model = useMemo(() => view ? buildUsageCharts(view, prefs.split, prefs.mode, prefs.peaks) : null, [view, prefs.split, prefs.mode, prefs.peaks]);
-  // A hovered series previews over a pinned one. Another split draws other series, so it drops the pin rather than restoring it on the way back.
-  const [hoveredSeries, setHoveredSeries] = useState(null), [pin, setPin] = useState(null);
-  if (pin && pin.split !== prefs.split) setPin(null);
+  // Clicks pin several series to compare them; a hovered series previews alone over them. Another split draws other series, so it drops the pins rather than restoring them on the way back.
+  const [hoveredSeries, setHoveredSeries] = useState(null), [pins, setPins] = useState(null);
+  if (pins && pins.split !== prefs.split) setPins(null);
   const focusSeries = useMemo(() => ({
     enter: key => setHoveredSeries(key),
     leave: key => setHoveredSeries(current => current === key ? null : current),
-    toggle: key => setPin(current => current?.split === prefs.split && current.key === key ? null : { split: prefs.split, key }),
-    release: () => setPin(null),
+    // The click ends the preview of the item under the pointer, so it shows its effect on the pinned set at once.
+    toggle: key => {
+      setHoveredSeries(null);
+      setPins(current => {
+        const keys = current?.split === prefs.split ? current.keys : [];
+        const next = keys.includes(key) ? keys.filter(item => item !== key) : [...keys, key];
+        return next.length ? { split: prefs.split, keys: next } : null;
+      });
+    },
+    release: () => setPins(null),
   }), [prefs.split]);
   const seriesKeys = useMemo(() => new Set(model ? model.charts.flatMap(chart => chart.series.map(item => item.key)) : []), [model]);
-  const pinned = pin?.split === prefs.split && seriesKeys.has(pin.key) ? pin.key : null;
+  // Memoised so hovering keeps the same array and the memoised charts skip rendering.
+  const pinned = useMemo(() => pins?.split === prefs.split ? pins.keys.filter(key => seriesKeys.has(key)) : [], [pins, prefs.split, seriesKeys]);
   // A legend item removed under the pointer never reports leaving, so a stale hover must not dim every series.
-  const focused = hoveredSeries !== null && seriesKeys.has(hoveredSeries) ? hoveredSeries : pinned;
+  const focused = hoveredSeries !== null && seriesKeys.has(hoveredSeries) ? [hoveredSeries] : pinned;
   const target = usageSpan(data), shown = usageSpan(view), held = view !== data;
   const targetKey = target ? `${data.days}|${target.start}|${target.end}` : '', shownKey = shown ? `${shown.start}|${shown.end}` : '';
   useLayoutEffect(() => {
@@ -4253,7 +4262,7 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   return h(Fragment, null,
     query.isError ? h(QueryProblem, { query, what: 'Latest usage' }) : null,
     empty ? h(Fragment, null, h(UsageState, null, 'No usage recorded in this period.'), h('div', { className: 'su-axis-row' }, h(AxisRangeControl, { side: 'past', stops: USAGE_RANGE_STOPS, ...range })))
-      : h(Fragment, null, focused === null ? null : h('style', null, seriesFocusCss(focused)),
+      : h(Fragment, null, focused.length ? h('style', null, seriesFocusCss(focused)) : null,
         h('div', { className: 'su-charts', ref: charts }, model.charts.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, hover, setHover, range, togglePeaks, pinned, focusSeries })))),
     h('p', { className: 'su-footnote' }, 'Per-call timing is reconstructed from message timestamps, so placement within a bucket is approximate. Cost is the API-equivalent price of the same usage, not what a subscription bills. Parallel agents count subagents, not a parent waiting for them or for your answer.',
       view.pricing_missing.length ? ` No price available for: ${view.pricing_missing.join(', ')} (counted as $0).` : ''));
@@ -4261,8 +4270,8 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
 const VIEW_W = 1000, VIEW_H = 100;
 const cssString = value => `"${String(value).replace(/[\\"\n\r\f]/g, char => char === '\\' || char === '"' ? `\\${char}` : `\\${char.charCodeAt(0).toString(16)} `)}"`;
 // One generated rule dims every other series in all four charts, so hovering a legend item restyles without rendering any chart.
-const seriesFocusCss = key => {
-  const others = `[data-series]:not([data-series=${cssString(key)}])`;
+const seriesFocusCss = keys => {
+  const others = `[data-series]${keys.map(key => `:not([data-series=${cssString(key)}])`).join('')}`;
   return `.su-charts :is(g,.su-dot,.su-peak-line[data-shown=true])${others}{opacity:.18}.su-charts :is(.su-legend-item,.su-tip-row)${others}{opacity:.4}`;
 };
 const bucketX = (index, count) => count > 1 ? index / (count - 1) * VIEW_W : VIEW_W / 2;
@@ -4297,7 +4306,7 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
       // Keep the space in the total’s font so it does not look narrower than the space after the slash.
       h('span', { className: 'su-total' }, `${metric.format(chart.total)} `, h('span', { className: 'su-total-label' }, metric.mean ? periodMeanLabel(model.days) : periodTotalLabel(model.days)))),
       sub: h('div', { className: 'su-chart-sub' }, h('span', { className: 'su-yunit' }, metric.mean ? `${metric.unit}, mean per ${model.unit}` : `${metric.unit} / ${model.unit}`),
-      h('div', { className: 'su-legend' }, series.length ? series.map(item => h('button', { key: item.key, type: 'button', className: 'su-legend-item', 'data-series': item.key, 'aria-pressed': pinned === item.key,
+      h('div', { className: 'su-legend' }, series.length ? series.map(item => h('button', { key: item.key, type: 'button', className: 'su-legend-item', 'data-series': item.key, 'aria-pressed': pinned.includes(item.key),
         onPointerEnter: () => focusSeries.enter(item.key), onPointerLeave: () => focusSeries.leave(item.key), onFocus: () => focusSeries.enter(item.key), onBlur: () => focusSeries.leave(item.key),
         onClick: () => focusSeries.toggle(item.key), onKeyDown: event => { if (event.key === 'Escape') focusSeries.release(); } },
         h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', { className: 'su-legend-label' }, item.label), h('b', null, metric.format(item.total))))
