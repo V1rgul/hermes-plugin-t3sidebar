@@ -62,27 +62,38 @@ class MetadataReadPerformance(unittest.TestCase):
 		self.store.mutate("future", backend.SessionAction(action="snooze", wake_at=1100.0))
 
 	def test_current_no_due_read_is_three_selects_without_writer_or_schema_work(self):
-		statements, opens = [], []
+		ledger = backend.CompletionStore(self.path, lambda: self.now)
+		ledger.record("done", "finished-turn")
+		ledger.begin_run("running", "working-turn", self.now - 4)
+		statements, opens, access = [], [], []
 		connect = sqlite3.connect
+
+		def authorize(action, first, second, database, source):
+			access.append((action, first, second))
+			return sqlite3.SQLITE_OK
+
 		def traced(*args, **kwargs):
 			opens.append((args, kwargs))
 			conn = connect(*args, **kwargs)
 			conn.set_trace_callback(statements.append)
+			conn.set_authorizer(authorize)
 			return conn
 		before = self.path.read_bytes()
 		with patch.object(backend.sqlite3, "connect", traced):
 			value = self.store.state()
-		self.assertEqual(value["sessions"]["future"]["state"], "snoozed")
+		self.assertEqual({sid: (row["state"], row["wake_at"]) for sid, row in value["sessions"].items()}, {"future": ("snoozed", 1100.0)})
+		self.assertEqual(value["completions"], {"done": {"done_at": self.now, "done_token": "finished-turn"}})
+		self.assertEqual(value["runs"], {"running": {"started_at": self.now - 4, "ended_at": None, "pending": False}})
 		self.assertEqual(self.path.read_bytes(), before)
 		self.assertEqual(len(opens), 1)
 		self.assertIn("mode=ro", str(opens[0][0][0]))
 		self.assertTrue(opens[0][1].get("uri"))
-		self.assertEqual([s.split()[0].upper() for s in statements], ["BEGIN", "SELECT", "SELECT", "SELECT", "COMMIT"])
-		tables_read = " ".join(statements[1:-1]).lower()
-		for table in ("session_metadata", "session_completions", "session_runs"):
-			self.assertRegex(tables_read, rf"\bfrom\s+{table}\b")
-		self.assertNotIn("completion_receipts", tables_read)
-		self.assertNotIn("IMMEDIATE", " ".join(statements).upper())
+		allowed = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_RECURSIVE}
+		self.assertEqual([event for event in access if event[0] not in allowed], [], statements)
+		self.assertNotIn("completion_receipts", {table for action, table, _ in access if action == sqlite3.SQLITE_READ}, statements)
+		self.assertNotRegex("\n".join(statements), r"(?im)^\s*begin\s+(immediate|exclusive)\b")
+		reads = [sql for sql in statements if sql.split()[0].upper() not in {"BEGIN", "COMMIT", "END", "ROLLBACK"}]
+		self.assertLessEqual(len(reads), 3, reads)
 
 	def test_reserved_writer_does_not_block_committed_no_due_snapshot(self):
 		connect = sqlite3.connect
@@ -140,14 +151,16 @@ class NativeAliasPerformance(unittest.TestCase):
 			path = Path(temp) / "state.db"
 			with closing(native_fixture(path)) as db:
 				with db._conn:
-					for i in range(20):
-						db._conn.execute("INSERT INTO sessions(id, source, started_at, end_reason) VALUES (?, 'cli', ?, 'compression')", (f"root-{i}", i + 1))
-						db._conn.execute("INSERT INTO sessions(id, source, started_at, parent_session_id) VALUES (?, 'cli', ?, ?)", (f"tip-{i}", i + 100, f"root-{i}"))
+					db._conn.executemany("INSERT INTO sessions(id, source, started_at, parent_session_id, end_reason) VALUES (?, 'cli', ?, ?, ?)",
+						[("root", 1, None, "compression"), ("middle", 2, "root", "compression"), ("tip", 3, "middle", None)])
 			before = path.read_bytes()
-			with counted_listings(path) as calls:
-				value = backend.native_sessions("exact-profile", 0, 500, tuple(f"tip-{i}" for i in range(20)))
-			self.assertEqual(len(value["sessions"]), 20)
-			self.assertEqual(calls, [(0, None)])
+			for ids in (("root",), ("tip",), ("middle",), ("root", "tip", "middle", "tip")):
+				with self.subTest(ids=ids):
+					with counted_listings(path) as calls:
+						value = backend.native_sessions("exact-profile", 0, 1, ids)
+					self.assertTrue(value["has_more"], value)
+					self.assertEqual([(row["id"], row["_lineage_root_id"]) for row in value["sessions"]], [("tip", "root")])
+					self.assertEqual(calls, [(0, None)])
 			self.assertEqual(path.read_bytes(), before)
 
 
@@ -338,22 +351,27 @@ class OrganizedHistoryPerformance(unittest.TestCase):
 		calls = []
 		test = self
 		class DB:
+			def __init__(self):
+				self.connection = sqlite3.connect(":memory:")
+
 			def list_sessions_rich(self, **options):
 				calls.append(options)
 				if not options.get("id_query"):
 					return [{"id": f"recent-{i}"} for i in range(500)] if options["offset"] == 0 else [{"id": f"lookahead-{i}"} for i in range(500)]
 				if options["id_query"] == "old":
-					return [{"id": f"prefix-old-{i}"} for i in range(500)] if options["offset"] == 0 else [{"id": "old"}]
+					return [{"id": f"prefix-old-{i}"} for i in range(500)] if options["offset"] == 0 else [{"id": "old", "cwd": "/retained"}]
 				return []
 			@contextmanager
 			def read_snapshot(self):
 				yield lambda: test.fail("a full page relied on its exhaustion")
 			def close(self):
-				pass
-		with patch.object(backend, "open_session_db", return_value=DB()), patch.object(backend, "card_rows", side_effect=lambda db, rows: list(rows)):
+				self.connection.close()
+		with patch.object(backend, "open_session_db", side_effect=lambda profile: DB()):
 			value = backend.native_sessions("exact-profile", 0, 500, ("old", "lookahead-49", *(f"missing-{i}" for i in range(30))))
-		self.assertEqual({row["id"] for row in value["sessions"]}, {f"recent-{i}" for i in range(500)} | {"old", "lookahead-49"})
-		self.assertEqual([row["id"] for row in value["sessions"][-2:]], ["old", "lookahead-49"])
+		self.assertEqual([row["id"] for row in value["sessions"]], [f"recent-{i}" for i in range(500)] + ["old", "lookahead-49"])
+		old = value["sessions"][-2]
+		self.assertEqual(old.get("cwd"), "/retained", old)
+		self.assertEqual(old.get("project"), {"id": "/retained", "name": "retained", "icon": None, "color": None, "cwd": "/retained"}, old)
 		self.assertEqual([(c["offset"], c["limit"]) for c in calls if not c.get("id_query")], [(0, 500), (500, 500)])
 		self.assertEqual([c["offset"] for c in calls if c.get("id_query") == "old"], [0, 500])
 		self.assertTrue(all("cron" in c["exclude_sources"] and not c["include_archived"] for c in calls))

@@ -52,6 +52,16 @@ test('classification indexes runtime identities once instead of scanning every r
 	assert.ok(reads <= live.length * 4, `runtime identity reads must be linear, got ${reads}`);
 });
 
+test('classification derives each card\'s aliases once, including the empty-session check', () => {
+	let reads = 0;
+	const row = { id: 'tip', resolved_id: 'tip', message_count: 0, source: 'desktop' };
+	// A non-enumerable getter counts alias derivation without also counting card copies.
+	Object.defineProperty(row, '_lineage_ids', { enumerable: false, get() { reads++; return ['tip']; } });
+	const result = buildSections([row], { version: 1, sessions: {} }, []);
+	assert.equal(result.active[0].newSession, true);
+	assert.equal(reads, 1);
+});
+
 test('indexed classification retains runtime order, duplicates, aliases, empty evidence and status/metadata precedence', () => {
 	let seed = 1789;
 	const random = max => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % max; };

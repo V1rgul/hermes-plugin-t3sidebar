@@ -86,6 +86,7 @@ for (const action of ['pin', 'snooze', 'restore', 'archive', 'unarchive', 'renam
 for (const action of ['pin', 'archive', 'unarchive', 'rename', 'delete', 'open', 'open-wake']) {
   test(`${action} cannot publish after an epoch/source ABA during verification`, { timeout: 30000 }, async t => {
     const f = fixture(t, action), before = f.client.getQueriesData({ queryKey: f.prefix });
+    const invalidate = t.mock.method(f.client, 'invalidateQueries');
     const operation = track(f.run());
     await f.verification.started;
     mock.switchScope(); mock.switchScope('source-a');
@@ -93,6 +94,7 @@ for (const action of ['pin', 'archive', 'unarchive', 'rename', 'delete', 'open',
     assert.equal(operation.settled, true);
     assert.match(operation.error?.message || '', /Source\/profile changed/);
     assert.equal(f.refreshStarted, false, 'obsolete actions must not trigger refresh');
+    assert.equal(invalidate.mock.calls.length, 0, 'obsolete actions must not invalidate queries');
     assert.deepEqual(f.client.getQueriesData({ queryKey: f.prefix }), before, 'no stale confirmed cache publication');
   });
 }
@@ -171,10 +173,10 @@ test('a rejected background invalidation cannot replace a confirmed result or es
   assert.equal(f.client.getQueryData([...f.prefix, 'archives']).sessions.some(row => row.id === 'design'), true);
 });
 
-function routedFixture(t, routes) {
+function routedFixture(t, routes, host = mock.host) {
   mock.reset();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
-  const controller = createController(mock.ctx, client, { capture: captureScope, routes, host: mock.host });
+  const controller = createController(mock.ctx, client, { capture: captureScope, routes, host });
   t.after(() => { controller.dispose(); client.clear(); });
   return { client, controller, scope: captureScope() };
 }
@@ -259,6 +261,24 @@ test('disposal rejects shared route waiters before any native action', async t =
   assert.equal(calls, 1);
   assert.equal(mock.calls.some(call => ['open', 'new'].includes(call[0])), false);
 });
+
+for (const [boundary, leave] of [['a source switch', () => mock.switchScope()], ['disposal', f => f.controller.dispose()]]) {
+  test(`a default new chat that resolves after ${boundary} is rejected`, { timeout: 30000 }, async t => {
+    const dispatch = gate();
+    t.after(dispatch.release);
+    const f = routedFixture(t, mock.host.profileRoutes, { ...mock.host, async newChat(route) {
+      const result = mock.host.newChat(route);
+      await dispatch.wait();
+      return result;
+    } });
+    const pending = f.controller.newChat(f.scope);
+    await dispatch.started;
+    leave(f);
+    dispatch.release();
+    await assert.rejects(pending, /Source\/profile changed/);
+    assert.equal(mock.calls.filter(call => call[0] === 'new').length, 1);
+  });
+}
 
 // Only reads with a ticket can start before route discovery and still reject replies overtaken by a write.
 const ROUTED_READS = {
@@ -501,11 +521,18 @@ function deleteFixture(t, { stillThere = null, failing = [], stalled = null, cou
   return { ...f, controller, counts, children, requested, stall, settle() { lingering = null; } };
 }
 
+function assertReadbackChunks(requested, ids) {
+  assert.equal(requested.length, ids.length, `reads: ${requested.join(', ')}`);
+  for (let start = 0; start < ids.length; start += 8) {
+    assert.deepEqual(requested.slice(start, start + 8).sort(), ids.slice(start, start + 8).sort(), `reads for chunk starting at ${start}`);
+  }
+}
+
 test('delete verifies its deleted ids concurrently, at most eight at a time', async t => {
   const f = deleteFixture(t);
   await f.controller.delete(f.scope, f.row);
   assert.equal(f.counts.snapshots, 20, 'every deleted id is read back once');
-  assert.deepEqual(f.requested, ['design', ...f.children], 'each deleted id, in order, and no other');
+  assertReadbackChunks(f.requested, ['design', ...f.children]);
   assert.ok(f.counts.maxInFlight > 1, `snapshots overlap (max ${f.counts.maxInFlight} in flight)`);
   assert.ok(f.counts.maxInFlight <= 8, `at most eight snapshots in flight (max ${f.counts.maxInFlight})`);
   assert.equal(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), false);
@@ -534,7 +561,7 @@ test('a failed read-back settles the delete and frees the writer at once, withou
   assert.equal(operation.settled, true, 'the delete does not wait for the stalled read');
   assert.equal(operation.error?.message, 'fixture snapshot read failed: design', 'the first id in order decides the error');
   await f.controller.mutate(f.scope, 'pinned', { action: 'unpin' });
-  assert.deepEqual(f.requested, ['design', ...f.children.slice(0, 7)], 'the whole first chunk was sent, and no later chunk');
+  assertReadbackChunks(f.requested, ['design', ...f.children.slice(0, 7)]);
   assert.ok(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), 'nothing published as deleted');
   f.stall.release();
   for (let step = 0; step < 10; step++) await turn();
@@ -551,7 +578,7 @@ test('a failed read-back in a later chunk settles the delete at once too, withou
   assert.equal(operation.settled, true, 'the delete does not wait for the stalled read');
   assert.equal(operation.error?.message, 'fixture snapshot read failed: child-7', 'id 8 decides the error');
   await f.controller.mutate(f.scope, 'pinned', { action: 'unpin' });
-  assert.deepEqual(f.requested, ['design', ...f.children.slice(0, 15)], 'both chunks were sent, and not ids 16 and 17');
+  assertReadbackChunks(f.requested, ['design', ...f.children.slice(0, 15)]);
   assert.ok(f.client.getQueryData([...f.prefix, 'sessions']).sessions.some(row => row.id === 'design'), 'nothing published as deleted');
   f.stall.release();
   for (let step = 0; step < 10; step++) await turn();

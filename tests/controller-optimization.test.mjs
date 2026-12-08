@@ -16,6 +16,7 @@ function fixture(t, action, { disabledWhileMutating = false, failure } = {}) {
 	t.mock.method(Date, 'now', () => 1_800_000_000_000);
 	mock.reset();
 	const scope = captureScope(), key = [...scopeKey(scope), 'metadata'], verification = gate();
+	const reconciliation = failure === 'wrong-wake' ? gate() : null;
 	mock.control.metadata.sessions.design = { state: action === 'restore' ? 'settled' : 'active', pinned: false, wake_at: null, woke_at: 123 };
 	mock.control.metadata.completions = { design: { done_token: 'done-123', done_at: 123 } };
 	// Seed the cache with what a state read returns, the fixture's unknown build included.
@@ -30,7 +31,8 @@ function fixture(t, action, { disabledWhileMutating = false, failure } = {}) {
 		if (options?.method === 'POST') {
 			posts++;
 			if (failure === 'unconfirmed') mock.control.dropWrite = true;
-			await mock.ctx.rest(path, options);
+			const write = failure === 'wrong-wake' ? { ...options, body: { ...options.body, wake_at: payload.wake_at + 60 } } : options;
+			await mock.ctx.rest(path, write);
 			if (failure === 'ambiguous') throw new Error('reply lost after commit');
 			return { version: 999, sessions: {} }; // A POST reply is not independent verification.
 		}
@@ -43,6 +45,7 @@ function fixture(t, action, { disabledWhileMutating = false, failure } = {}) {
 				readback = structuredClone(value);
 				return value;
 			}
+			if (reconciliation) await reconciliation.wait();
 		}
 		return mock.ctx.rest(path, options);
 	} }, client);
@@ -53,8 +56,8 @@ function fixture(t, action, { disabledWhileMutating = false, failure } = {}) {
 	const stopMutation = mutation.subscribe(result => {
 		if (disabledWhileMutating) observer.setOptions({ ...options, enabled: !result.isPending });
 	});
-	t.after(() => { verification.release(); stopMutation(); unsubscribe(); controller.dispose(); client.clear(); });
-	return { scope, key, client, controller, observer, mutation, verification, initial, observed,
+	t.after(() => { verification.release(); reconciliation?.release(); stopMutation(); unsubscribe(); controller.dispose(); client.clear(); });
+	return { scope, key, client, controller, observer, mutation, verification, reconciliation, initial, observed,
 		recovery: () => client.getQueryCache().find({ queryKey: key, exact: true })?.promise,
 		get readback() { return readback; }, get stateReads() { return stateReads; }, get posts() { return posts; }, get invalidations() { return invalidations; } };
 }
@@ -84,27 +87,25 @@ for (const action of ['pin', 'snooze', 'restore', 'ack_done', 'ack_wake']) {
 		});
 
 		test(`${action} verification failure retains reconciliation (${disabledWhileMutating ? 'mutation-disabled/re-enabled' : 'active'} observer)`, { timeout: 30000 }, async t => {
-			const f = fixture(t, action, { disabledWhileMutating, failure: 'unconfirmed' });
+			const failure = action === 'snooze' && !disabledWhileMutating ? 'wrong-wake' : 'unconfirmed';
+			const f = fixture(t, action, { disabledWhileMutating, failure });
 			const rejected = assert.rejects(f.mutation.mutate(), /did not confirm/);
 			await f.verification.started;
-			f.verification.release(); await rejected; await f.recovery();
+			f.verification.release(); await rejected;
+			if (f.reconciliation) {
+				await f.reconciliation.started;
+				assert.deepEqual(f.client.getQueryData(f.key), f.initial, 'mismatched readback must not be published as verified');
+				assert.ok(f.observed.every(value => isDeepStrictEqual(value, f.initial)), `metadata shown before recovery: ${JSON.stringify(f.observed)}`);
+				f.reconciliation.release();
+			}
+			await f.recovery();
 			assert.equal(f.observer.options.enabled, true);
 			assert.equal(f.invalidations, 1);
 			assert.equal(f.stateReads, 2, 'failed verification must trigger independent recovery');
-			assert.deepEqual(f.client.getQueryData(f.key), f.initial);
+			assert.deepEqual(f.client.getQueryData(f.key), f.reconciliation ? f.readback : f.initial);
 		});
 	}
 }
-
-test('pin cannot publish across an activation-epoch ABA during readback', { timeout: 30000 }, async t => {
-	const f = fixture(t, 'pin');
-	const rejected = assert.rejects(f.mutation.mutate(), /Source\/profile changed/);
-	await f.verification.started;
-	mock.switchScope(); mock.switchScope('source-a');
-	f.verification.release(); await rejected;
-	assert.deepEqual(f.client.getQueryData(f.key), f.initial);
-	assert.equal(f.invalidations, 0);
-});
 
 for (const failure of ['ambiguous', 'readback']) {
 	test(`${failure} metadata failure still reconciles an observed query`, { timeout: 30000 }, async t => {

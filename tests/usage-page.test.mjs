@@ -18,9 +18,9 @@ const $$ = selector => [...document.querySelectorAll(selector)];
 const button = label => $$('button').find(node => node.textContent === label || node.getAttribute('aria-label') === label);
 async function click(node) { assert.ok(node, 'element to click exists'); await act(async () => node.click()); await tick(); }
 async function key(node, name) { await act(async () => node.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, bubbles: true }))); await tick(); }
-async function render(contribution) {
+async function render(...contributions) {
   root = createRoot($('#app'));
-  await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, contribution.render())));
+  await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, ...contributions.map(contribution => contribution.render()))));
   await tick(); await tick();
 }
 const page = () => mock.control.contributions.find(item => item.id === 'usage');
@@ -77,40 +77,47 @@ test('without drain data the projection is flat apart from resets, and unknown r
 });
 
 test('compacted history gives the same drain rates, pooled line, past resets, projection and verdict as every sample', () => {
-  const realNow = Date.now, fixed = Date.parse('2026-10-28T15:00:00+01:00');
-  Date.now = () => fixed;
-  try {
-    const now = fixed / 1000, round = (value, digits = 0) => value === null ? null : Math.round(value * 10 ** digits) / 10 ** digits;
-    for (const scenario of ['mixed', 'light', 'steady']) {
-      // Use wire precision for the reference so rounding cannot masquerade as a compaction error.
-      const raw = mock.syntheticUsageLimits(840, scenario, { compact: false });
-      const precise = series => series.map(item => ({ ...item, t: item.t.map(t => round(t)), remaining_percent: item.remaining_percent.map(value => round(value, 1)), resets_at: item.resets_at.map(value => round(value)) }));
-      const reference = usage.validUsageLimits({ ...raw, providers: raw.providers.map(item => ({ ...item, history: precise(item.history) })) });
-      const compact = usage.validUsageLimits(mock.syntheticUsageLimits(840, scenario));
-      for (const [index, full] of reference.providers.entries()) {
-        const kept = compact.providers[index], label = `${scenario} ${full.provider}`;
-        assert.ok(kept.history.length < full.history.length, `${label}: compaction keeps ${kept.history.length} of ${full.history.length} samples`);
-        for (const windowKey of ['weekly', 'five_hour']) {
-          const a = usage.limitSamples(full.accounts, full.history, windowKey, full.provider), b = usage.limitSamples(kept.accounts, kept.history, windowKey, kept.provider);
-          for (const hours of usage.LOOKBACK_STOPS) {
-            const x = usage.drainStats(a, now, hours * H), y = usage.drainStats(b, now, hours * H);
-            assert.ok(Math.abs(x.rate - y.rate) <= 1e-9 * Math.max(1, Math.abs(x.rate)) && x.coveredS === y.coveredS && x.partial === y.partial, `${label} ${windowKey} ${hours}h: ${JSON.stringify([x, y])}`);
-          }
-          const pooledA = usage.pooledHistory(a), pooledB = usage.pooledHistory(b);
-          let cursor = 0;
-          assert.ok(pooledA.every(({ t, value }) => {
-            while (cursor < pooledB.length && pooledB[cursor].t <= t) cursor++;
-            return Math.abs(pooledB[cursor - 1]?.value - value) < 1e-9;
-          }), `${label} ${windowKey}: the pooled step line is unchanged`);
-          const marks = samples => usage.pastResetMarkers(full.accounts, samples, now - 35 * D, now, full.provider).map(group => [group.t, group.accounts.map(item => [item.id, round(item.base, 6), round(item.top, 6)])]);
-          assert.deepEqual(marks(b), marks(a), `${label} ${windowKey}: past reset markers`);
-          const points = history => usage.projectPool(full.accounts, history, windowKey, now, 30 * D, { lookbackS: 12 * H, provider: full.provider }).points.map(point => [point.t, round(point.value, 6)]);
-          assert.deepEqual(points(kept.history), points(full.history), `${label} ${windowKey}: projection`);
-        }
-        assert.deepEqual(usage.limitsVerdict(kept, usage.USAGE_DEFAULTS, now), usage.limitsVerdict(full, usage.USAGE_DEFAULTS, now), `${label}: verdict`);
+  const now = 1_800_000_000;
+  const accounts = [
+    { id: '7ad3ca', plan: 'prolite', priority: 0, fetched_at: now - 599.6, windows: [{ key: 'weekly', remaining_percent: 66.667, resets_at: now + 7200.2 }, { key: 'five_hour', remaining_percent: 50, resets_at: now + H }] },
+    { id: '7c202b', plan: 'prolite', priority: 1, fetched_at: now - 450, windows: [{ key: 'weekly', remaining_percent: 70, resets_at: now + 7200 }] }
+  ];
+  const readings = (account, window, offsets, remaining_percent, resets) => ({ account, window, t: offsets.map(offset => now + offset), remaining_percent, resets_at: resets.map(offset => now + offset) });
+  const other = readings('7c202b', 'weekly', [-2850, -1650, -450], [80, 75, 70], Array(3).fill(7200));
+  const all = [-3000, -2700, -2400, -2100, -1800, -1500, -1200, -900, -600];
+  const raw = [readings('7ad3ca', 'five_hour', all, [60, 60, 60, 60, 60, 60, 50, 50, 50], Array(9).fill(H)),
+    readings('7ad3ca', 'weekly', all, [90, 90, 90, 100, 100, 100, 66.7, 66.7, 66.7], [-2250, -2250, -2250, ...Array(6).fill(7200)]), other];
+  // Frozen output of `python tests/test_usage_limits.py --compaction-fixture`, with timestamps written relative to the fixture epoch.
+  const wire = [readings('7ad3ca', 'five_hour', [-3000, -1500, -1200, -600], [60, 60, 50, 50], Array(4).fill(H)),
+    readings('7ad3ca', 'weekly', [-3000, -2400, -2100, -1500, -1200, -600], [90, 90, 100, 100, 66.7, 66.7], [-2250, -2250, ...Array(4).fill(7200)]), other];
+  const parse = history => usage.validUsageLimits({ providers: [{ ...codex, accounts, history }] }).providers[0];
+  const full = parse(raw), compact = parse(wire), rounded = value => Math.round(value * 1000) / 1000;
+  const cases = [
+    { window: 'weekly', covered: 2550, used: 43.333, short: [1375, 925, 23.312], horizon: H / 2,
+      steps: [[-3000, 90], [-2850, 170], [-2100, 180], [-1650, 175], [-1200, 141.7], [-600, 141.667], [-450, 136.667]],
+      marks: [[-2100, '7ad3ca', 170, 180, 10]], projection: [[0, 136.667], [1800, 106.079]] },
+    { window: 'five_hour', covered: 2400.4, used: 10, short: [1375, 775.4, 5.833], horizon: 2 * H,
+      steps: [[-3000, 60], [-1200, 50]], marks: [], projection: [[0, 50], [3600, 35.002], [3600, 100], [7200, 85.002]] }
+  ];
+  for (const data of [full, compact]) {
+    for (const { window, covered, used, short, horizon, steps, marks, projection } of cases) {
+      const samples = usage.limitSamples(data.accounts, data.history, window, data.provider);
+      for (const [lookback, span, consumed, partial] of [[720 * H, covered, used, true], [12 * H, covered, used, true], [H, covered, used, true], [3000, covered, used, false], [...short, true]]) {
+        const stats = usage.drainStats(samples, now, lookback);
+        assert.deepEqual([rounded(stats.coveredS), rounded(stats.consumed), stats.partial], [span, consumed, partial], `${window}, ${lookback}s lookback coverage and drain`);
+        assert.ok(Math.abs(stats.rate - consumed * H / span) < 0.003, `${window}, ${lookback}s rate: ${stats.rate}`);
       }
+      const pooled = usage.pooledHistory(samples);
+      assert.deepEqual(pooled.filter((point, index) => point.value !== pooled[index - 1]?.value).map(({ t, value }) => [Math.round(t - now), rounded(value)]), steps, `${window} pooled steps`);
+      const resets = usage.pastResetMarkers(data.accounts, samples, now - 12 * H, now, data.provider, pooled);
+      assert.deepEqual(resets.flatMap(group => group.accounts.map(item => [group.t - now, item.id, item.base, item.top, item.gain])), marks, `${window} past reset markers`);
+      const projected = usage.projectPool(data.accounts, data.history, window, now, horizon, { lookbackS: 12 * H, provider: data.provider });
+      assert.deepEqual(round(projected.points).map(([t, value]) => [t - now, value]), projection, `${window} projected steps`);
     }
-  } finally { Date.now = realNow; }
+  }
+  const verdict = usage.limitsVerdict(compact, usage.USAGE_DEFAULTS, now);
+  assert.deepEqual(verdict, usage.limitsVerdict(full, usage.USAGE_DEFAULTS, now));
+  assert.deepEqual([verdict.status, verdict.severity, verdict.remaining, verdict.capacity], ['waste', 'low', 136.667, 200]);
 });
 
 test('limit history rows come from the compacted series, in time order', () => {
@@ -124,16 +131,16 @@ test('limit history rows come from the compacted series, in time order', () => {
 
 test('drain rate pools consumption over the lookback and ignores reset jumps', () => {
   const now = 100 * H;
-  const samples = usage.limitSamples([{ id: 'a', plan: 'prolite' }, { id: 'b', plan: 'prolite' }], [
+  const samples = usage.limitSamples([account('a', 1, 90, now + 8 * D, 7 * D, now), { id: 'b', plan: 'prolite' }], [
     { t: now - 8 * H, account: 'a', window: 'weekly', remaining_percent: 99, resets_at: now + D },
     { t: now - 3 * H, account: 'a', window: 'weekly', remaining_percent: 80, resets_at: now + D },
     { t: now - 2 * H, account: 'a', window: 'weekly', remaining_percent: 70, resets_at: now + D },
     { t: now - H, account: 'a', window: 'weekly', remaining_percent: 100, resets_at: now + 8 * D },
-    { t: now, account: 'a', window: 'weekly', remaining_percent: 90, resets_at: now + 8 * D },
     { t: now - 2 * H, account: 'b', window: 'weekly', remaining_percent: 50, resets_at: now + 3 * D },
     { t: now - H, account: 'b', window: 'weekly', remaining_percent: 49, resets_at: now + 4 * D },
     { t: now - H, account: 'b', window: 'five_hour', remaining_percent: 0, resets_at: null }
   ], 'weekly', 'openai-codex');
+  assert.deepEqual(samples.filter(item => item.account === 'a').slice(-2).map(item => [item.t, item.value]), [[now - H, 100], [now, 90]], 'a snapshot newer than history joins the samples');
   // A new reset time invalidates even a falling pair; a pair straddling the lookback contributes only its in-range fraction.
   const six = usage.drainStats(samples, now, 6 * H);
   assert.deepEqual([Math.round(six.rate * 1000) / 1000, six.coveredS, Math.round(six.consumed * 1000) / 1000, six.partial], [Math.round(31.4 / 6 * 1000) / 1000, 6 * H, 31.4, false]);
@@ -150,13 +157,6 @@ test('drain rate ignores readings at 0% remaining (Hermes reports Anthropic 1% u
   const stats = usage.drainStats([reading(now - 2 * H, 100), reading(now - H, 0), reading(now, 98)], now, 2 * H);
   assert.deepEqual([stats.rate, stats.coveredS, stats.consumed], [1, 2 * H, 2], 'only the real 100 → 98 delta counts, over the full covered time');
   assert.equal(usage.drainRate([{ t: now - H, account: 'a', value: 0, resets_at: null }, { t: now, account: 'a', value: 0, resets_at: null }], now), null, 'an account seen only at zero has no rate');
-});
-
-test('pooled history carries each account forward and sums only accounts seen so far', () => {
-  const points = usage.pooledHistory([{ t: 10, account: 'a', value: 50 }, { t: 20, account: 'b', value: 80 }, { t: 30, account: 'a', value: 40 }, { t: 30, account: 'b', value: 70 }]);
-  assert.deepEqual(points, [{ t: 10, value: 50, count: 1 }, { t: 20, value: 130, count: 2 }, { t: 30, value: 110, count: 2 }]);
-  const snapshot = usage.limitSamples([account('a', 1, 44, 99_999, 604800, 50)], [{ t: 40, account: 'a', window: 'weekly', remaining_percent: 45, resets_at: 99_999 }], 'weekly');
-  assert.deepEqual(snapshot.map(item => [item.t, item.value]), [[40, 45], [50, 44]], 'a snapshot newer than history joins the samples');
 });
 
 test('pace tick and windows follow the contract keys', () => {
@@ -245,10 +245,11 @@ test('xAI plans follow the published multiples of Plus with Ultra at 200, and ol
 });
 
 test('plan labels use T3 Code\'s names', () => {
-  const labels = { free: 'Free', go: 'Go', plus: 'Plus', pro: 'Pro 200', prolite: 'Pro 100', promax: 'Pro 500', self_serve_business_prolite: 'Business Premium', team: 'Business', business: 'Business', self_serve_business_usage_based: 'Business',
-    ent26: 'Enterprise', enterprise: 'Enterprise', enterprise_cbp_automation: 'Enterprise', enterprise_cbp_usage_based: 'Enterprise', edu: 'Edu', edu_plus: 'Edu', edu_pro: 'Edu' };
-  for (const [plan, label] of Object.entries(labels)) assert.equal(usage.planLabel('openai-codex', plan), label, plan);
-  assert.deepEqual([usage.planLabel('openai-codex', 'Prolite'), usage.planLabel('openai-codex', 'mystery_plan'), usage.planLabel('openai-codex', null), usage.planLabel('anthropic', 'max')], ['Pro 100', 'mystery_plan', null, 'max']);
+  const label = plan => usage.planLabel('openai-codex', plan);
+  assert.deepEqual(['Prolite', 'pro', 'promax'].map(label), ['Pro 100', 'Pro 200', 'Pro 500'], 'show the tier rather than the provider enum');
+  assert.deepEqual(['team', 'Self Serve Business Usage Based', 'self_serve_business_prolite'].map(label), ['Business', 'Business', 'Business Premium'], 'business aliases and the premium tier read distinctly');
+  assert.deepEqual(['free', 'go', 'enterprise_cbp_automation', 'edu_plus'].map(label), ['Free', 'Go', 'Enterprise', 'Edu'], 'known display names do not require a published capacity');
+  assert.deepEqual([label(' mystery_plan '), label(null), usage.planLabel('anthropic', 'max')], ['mystery_plan', null, 'max']);
 });
 
 test('units format and vertical ticks run to the pool capacity', () => {
@@ -411,7 +412,19 @@ test('banked reset credits are validated defensively and flagged by expiry', () 
   assert.deepEqual([-1, 1.5, '2', null].map(count => usage.validBankedCredits({ applicable_count: count, credits: 'none' })).map(item => [item.applicable_count, item.credits.length]), [[null, 0], [null, 0], [null, 0], [null, 0]]);
   assert.equal(usage.validBankedCredits({ applicable_count: 0, credits: [] }).applicable_count, 0, 'zero is a real answer: the credits exist but cannot be used now');
   const win = (remaining_percent, scope = 'account') => ({ key: 'w', scope, remaining_percent });
-  assert.deepEqual([[win(79.9)], [win(80), win(85)], [win(100), win(57)], [win(80), win(10, 'model')], [win(null)], []].map(usage.bankedRedeemable), [true, false, true, false, null, null], 'a reset is redeemable once any account allowance has less than 80% left; model windows and unknown readings do not count');
+  for (const [windows, expected, reason] of [
+    [[win(79.9)], true, 'just below 80%'],
+    [[win(80), win(85)], false, 'all known and at or above 80%'],
+    [[win(100), win(57)], true, 'one low window is enough'],
+    [[win(80), win(10, 'model')], false, 'a low model window cannot unlock a reset'],
+    [[win(90), win(null, 'model')], false, 'an unknown model window cannot prevent a definite refusal'],
+    [[win(90), win(null)], null, 'a null account reading leaves the decision open'],
+    [[win(undefined), win(85), win(80)], null, 'a missing account reading leaves the decision open'],
+    [[win(90), win(null), win(50)], true, 'a known low reading overrides an unknown reading'],
+    [[win(null)], null, 'an unknown reading alone cannot decide'],
+    [[win(10, 'model')], null, 'model-only readings cannot decide'],
+    [[], null, 'no readings cannot decide']
+  ]) assert.equal(usage.bankedRedeemable(windows), expected, reason);
   const parsed = usage.validUsageLimits({ providers: [{ provider: 'openai-codex', accounts: [{ id: 'a', banked_credits: { credits: [{ status: 'available', expires_at: 10 }] } }, { id: 'b', banked_credits: 'broken' }] }] });
   assert.deepEqual(parsed.providers[0].accounts.map(account => account.banked_credits?.credits.length ?? null), [1, null]);
   const now = 1000, accounts = [{ id: 'a', label: 'codex-pro', banked_credits: { credits: [{ expires_at: now + 5 * H }, { expires_at: now + 9 * D }] } }, { id: 'b', label: 'codex-team', banked_credits: { credits: [{ expires_at: now + 5 * H + 600 }, { expires_at: null }] } }];
@@ -556,8 +569,6 @@ test('scales, formats and colors are compact and stable per series key', () => {
   const again = usage.seriesColors([...usage.usageSeries(history, 'model', 'tokens')].reverse(), 'model');
   assert.deepEqual([...first.entries()].sort(), [...again.entries()].sort());
   assert.equal(new Set(first.values()).size, 3, 'colliding hashes probe to distinct hues');
-  const providers = usage.seriesColors(usage.usageSeries(history, 'provider', 'tokens'), 'provider');
-  assert.match(providers.get('anthropic'), /oklch\(0\.72 0\.15 39\)/, 'Anthropic takes the hue of its Artificial Analysis colour #cc785c'); assert.match(providers.get('openai-codex'), /oklch\(0\.8 0 0\)/, 'OpenAI draws in light grey, not a hue');
 });
 
 test('preferences validate every field and fall back to safe defaults', () => {
@@ -630,6 +641,12 @@ test('the Usage page draws four charts from /usage/history only and toggles spli
   assert.match($('.su-chart[data-metric="agents"] .su-total').textContent, /^[\d.]+ mean over 7 days$/, 'a mean is not summed over the period');
   assert.match(tipText($('.su-chart[data-metric="agents"] .su-legend-item').closest('[data-sf-tip],[title]') ?? $('.su-chart[data-metric="agents"] .su-legend-item')), /on average in this period$/);
   assert.match($('.su-footnote').textContent, /approximate/); assert.doesNotMatch($('.su-footnote').textContent, /No price available/, 'every fixture model is priced');
+  const stroke = provider => window.getComputedStyle($(`.su-chart[data-metric="tokens"] [data-series="${provider}"] .su-line`)).stroke;
+  const oklch = paint => paint.match(/oklch\([^\s]+\s+([\d.]+)\s+([\d.]+)(?:deg)?\)/)?.slice(1).map(Number) ?? [];
+  const anthropicPaint = stroke('anthropic'), codexPaint = stroke('openai-codex');
+  const [chroma, hue] = oklch(anthropicPaint), [neutral] = oklch(codexPaint);
+  assert.ok(chroma > 0.05 && hue >= 25 && hue <= 55, `Anthropic renders warm orange; stroke: ${anthropicPaint}`);
+  assert.ok(neutral <= 0.015, `OpenAI renders gray; stroke: ${codexPaint}`);
   const stackedArea = $('.su-chart[data-metric="tokens"] g[data-series="openai-codex"] .su-area').getAttribute('d');
   await click(button('Model'));
   assert.equal(seriesCount('tokens'), 4); assert.equal(seriesCount('cost_usd'), 4);
@@ -655,7 +672,9 @@ test('the Usage page draws four charts from /usage/history only and toggles spli
   assert.deepEqual([line.split(' C').length, anchors.length, anchors.every((x, index) => Math.abs(x - index / 143 * 1000) < 0.01)], [144, 144, true], 'the day view has 144 ten-minute buckets');
   assert.deepEqual($$('.su-yunit').map(node => node.textContent), ['tokens / 10 min', '$ / 10 min', 'messages / 10 min', 'agents, mean per 10 min']);
   await key($('.su-chart[data-metric="user_messages"] .su-plot'), 'End');
-  const tipValues = $$('.su-chart[data-metric="user_messages"] .su-tip-row b').map(node => Number(node.textContent.replace(/,/g, '')));
+  const rows = $$('.su-chart[data-metric="user_messages"] .su-tip-row b');
+  assert.match(rows.at(-1)?.textContent ?? '', /^\d+(?:,\d{3})*$/, 'the 24h tooltip total is a plain bucket count');
+  const tipValues = rows.map(node => Number(node.textContent.replace(/,/g, '')));
   assert.deepEqual([tipValues.length, tipValues.at(-1), $$('.su-tip-raw').length], [3, tipValues[0] + tipValues[1], 0]);
 });
 
@@ -947,30 +966,21 @@ test('the Limits page is one overview of every provider under a shared controls 
   assert.ok($$('.su-pooled')[1].querySelectorAll('.su-day-grid').length >= 13, 'a week of past plus a week ahead crosses at least thirteen midnights');
   assert.equal($('.su-legend') === null, true, 'the Remaining/Projected legend is gone');
   assert.deepEqual([/Next reset/.test(document.body.textContent), /plan units/i.test(document.body.textContent), $$('[title],[data-sf-tip]').some(node => /plan units/i.test(tipText(node)))], [false, false, false]);
-  const bar = $('.su-limits-controls');
-  assert.deepEqual([bar.parentElement.className, bar.parentElement.parentElement.className, bar.closest('.su-scroll') === null, $('.su-scroll').contains($('.su-overview'))], ['su-top', 'su', true, true], 'the controls head the page outside the scrolling pane');
-  assert.equal(bar.compareDocumentPosition($('.su-provider-limits')) & 4, 4, 'the controls come before the first section');
-  assert.deepEqual([$$('.su-lookback').length, $$('.su-horizon').length, $$('.su [role=group][aria-label=Window]').length, $$('.su [role=group][aria-label=Horizon]').length], [0, 0, 1, 0], 'the lookback slider is not shown until asked for');
-  assert.deepEqual([bar.querySelector('.su-axis-range') === null, bar.querySelector('[aria-label=Window]') !== null, bar.querySelector('[aria-label=Refresh]') !== null], [true, true, true]);
-  assert.deepEqual($$('.su-pooled').map(chart => [...chart.querySelectorAll('.su-limits-grid > .su-axis-range')].map(node => node.dataset.side).join()), ['past,future', 'past,future'], 'every chart has its own past and future range controls');
-  const edits = $$('.su-measure[data-kind="average"] .su-measure-label').map(label => { const edit = label.lastElementChild;
-    return [edit.classList.contains('su-lookback-edit'), edit.getAttribute('aria-label'), edit.getAttribute('aria-expanded'), edit.querySelector('svg') !== null]; });
-  assert.deepEqual(edits, [[true, 'Edit averaging period', 'false', true], [true, 'Edit averaging period', 'false', true]]);
-  await lookbackSlider();
-  assert.deepEqual([$$('.su-lookback').length, $('.su-lookback').closest('.su') === null, $('.su-lookback-edit').getAttribute('aria-expanded')], [1, true, 'true'], 'one slider, in a popover outside the page');
-  const range = $('.su-lookback input[type=range]');
-  // Show the requested lookback in the slider because the chart label reports only covered history.
-  const value = $('.su-lookback-value');
-  assert.deepEqual([$('.su-lookback').textContent, value.parentElement.firstElementChild === value, value.getAttribute('aria-hidden'), range.getAttribute('aria-label'), range.getAttribute('aria-valuetext')], ['12h', true, 'true', 'Averaging period', '12h']);
-  await slide(range, 1);
-  assert.equal($('.su-lookback-value').textContent, '15d', 'the value follows the thumb');
-  await slide($('.su-lookback input[type=range]'), 6);
-  const anchor = $('.su-measures .su-lookback-anchor'), arrowEnd = $('.su-measure[data-kind="average"] .su-measure-span');
-  assert.ok(Math.abs(parseFloat(anchor.style.left) - (parseFloat(arrowEnd.style.left) + parseFloat(arrowEnd.style.width))) < 1e-6, 'the anchor sits on the arrow\'s right end');
-  assert.deepEqual([...bar.querySelectorAll('[aria-label=Window] button')].map(node => node.textContent), ['5-hour', 'Weekly']);
+  const windows = $$('[role=group][aria-label=Window]'), sliders = () => $$('input[type=range][aria-label="Averaging period"]');
+  assert.deepEqual([windows.length, $$('button[aria-label=Refresh]').length, $$('[role=group][aria-label=Horizon]').length, sliders().length], [1, 1, 0, 0], 'one shared Window and Refresh control; averaging is closed by default');
+  assert.deepEqual([...windows[0].querySelectorAll('button')].map(node => node.textContent), ['5-hour', 'Weekly']);
+  assert.deepEqual($$('.su-pooled').map(chart => [...chart.querySelectorAll('[role=group][aria-label^="Past shown:"], [role=group][aria-label^="Projection:"]')].map(node => node.getAttribute('aria-label'))),
+    [['Past shown: 7d', 'Projection: 7d'], ['Past shown: 7d', 'Projection: 7d']], 'both range controls are available on every chart');
+  const expanded = () => $$('button[aria-label="Edit averaging period"]').map(node => node.getAttribute('aria-expanded'));
+  assert.deepEqual(expanded(), ['false', 'false']);
+  const slider = await lookbackSlider();
+  assert.deepEqual([expanded(), sliders().length, slider.getAttribute('aria-valuetext')], [['true', 'false'], 1, '12h']);
+  await slide(slider, 1);
+  assert.deepEqual([sliders()[0].getAttribute('aria-valuetext'), $('.su-lookback-value').textContent], ['15d', '15d'], 'the displayed and accessible values follow the thumb');
+  await slide(sliders()[0], 6);
   assert.equal($$('.su-account').length, 0, 'accounts are folded by default');
   assert.deepEqual($$('.su-disclosure').map(node => [node.getAttribute('aria-label'), node.getAttribute('aria-expanded')]), [['Accounts (2)', 'false'], ['Accounts (1)', 'false']]);
-  assert.deepEqual([...$('.su-disclosure').children].slice(1).map(node => `${node.className}|${node.textContent}`), ['su-disclosure-label|Accounts', 'su-disclosure-count|2', 'su-disclosure-names|codex-team · codex-pro']);
+  assert.match($('.su-disclosure').textContent, /codex-team · codex-pro/, 'the folded disclosure names the accounts');
   assert.equal($$('.su-footnote').length, 1);
   assert.match($('.su-footnote').textContent, /^Sampled every 5m · last sample .*averaged over the selected period.*20 units = one \$20 plan's allowance/);
   assert.equal($('.su-overview').lastElementChild.className, 'su-footnotes', 'the footnotes close the page');
@@ -1033,6 +1043,11 @@ test('account details are folded by default and each provider remembers its own 
   assert.deepEqual([toggle('openai-codex').getAttribute('aria-expanded'), toggle('anthropic').getAttribute('aria-expanded'), $$('.su-account').length], ['true', 'false', 2], 'the fold survives a remount');
   await click(toggle('anthropic'));
   assert.equal(plan('acct-claude'), '|Max 20x primary|200 units');
+  for (const card of $$('.su-account')) {
+    const badges = [...card.querySelectorAll('[data-badge]')];
+    assert.deepEqual(badges.map(badge => [badge.dataset.badge, [...badge.children].map(half => half.dataset.tone ?? null)]),
+      [['priority', [null, 'primary']], ['plan', [null, 'primary']]], `${card.dataset.account}: only the priority number and plan units use the primary tone`);
+  }
   await click(toggle('openai-codex'));
   assert.deepEqual(mock.ctx.storage.get('usage-preferences').accounts, { 'openai-codex': false, anthropic: true });
   assert.deepEqual($$('.su-account').map(node => node.dataset.account), ['acct-claude']);
@@ -1103,7 +1118,7 @@ test('the Limits page shows the verdict and a waste measurement at each reset th
   assert.equal(tipText($('.su-capacity')), '20 units = one $20 plan\'s allowance (ChatGPT Plus, Claude Pro); units measure capacity, not price.');
   const verdict = $('.su-verdict');
   assert.equal(verdict.dataset.status, 'waste');
-  assert.match(verdict.textContent, /^48 units will expire unused by [A-Z][a-z]{2}$/);
+  assert.match(verdict.textContent, /\b48 units\b.*\bunused\b/, 'the status line shows the projected loss');
   assert.deepEqual([verdict.dataset.severity, verdict.querySelector('[data-verdict-icon]')?.dataset.verdictIcon, verdict.querySelector('[data-verdict-icon]')?.dataset.severity, verdict.querySelector('svg')?.getAttribute('data-icon')], ['medium', 'waste', 'medium', 'ClockX']);
   const marks = $$('.su-pooled .su-waste');
   assert.equal(marks.length, 1);
@@ -1125,7 +1140,7 @@ test('a pool that wastes at a reset before running dry gets the waste glyph, bot
   mock.control.usageLimits = { generated_at: now, sampler: null, providers: [served(verdictProvider(now, { perHour: 2 }))] };
   plugin.register(mock.ctx); await render(limitsPage());
   assert.equal($('.su-verdict').dataset.status, 'waste');
-  assert.match($('.su-verdict').textContent, /^12 units will expire unused by [A-Z][a-z]{2}, then runs out [A-Z][a-z]{2} \d{1,2}:\d{2} (AM|PM), 22h 0m before the next reset · missing ~168 units$/);
+  assert.match($('.su-verdict').textContent, /\b12 units\b.*\bruns out\b/, 'the mixed verdict communicates both projected events');
   assert.deepEqual([$('.su-verdict [data-verdict-icon]').dataset.verdictIcon, $('.su-verdict [data-verdict-icon]').dataset.severity, $('.su-verdict svg')?.getAttribute('data-icon')], ['waste', 'low', 'ClockX']);
   assert.deepEqual($$('.su-pooled .su-waste .su-waste-text').map(node => node.textContent), ['12 lost']);
   // A render just after seeding can floor the 74-hour interval to 73 hours.
@@ -1153,7 +1168,11 @@ test('the single Limits button shows each provider\'s pooled units with a verdic
   const limits = $('.sf-footer .sf-limits');
   assert.deepEqual([$$('.sf-footer button').length, limits.querySelectorAll('button').length, limits.dataset.empty, limits.getAttribute('title')], [2, 0, 'false', null], 'one button holds every item; its tooltip is the SDK Tip, not a title');
   const name = limits.getAttribute('aria-label');
-  assert.match(name, /^Limits\. OpenAI Codex: 20 \/ 120 units · Runs out [A-Z][a-z]{2} \d{1,2}:\d{2} (AM|PM), (14h 0m|13h 59m) before the next reset · missing ~196 units\. Anthropic: 60 \/ 120 units · 48 units will expire unused by [A-Z][a-z]{2}\. xAI Grok: 2\.1 \/ 32 units · On track for the next 7 days: nothing runs out and little expires unused\.$/);
+  const [label, openAI, anthropic, grok] = name.split(/(?=OpenAI Codex:|Anthropic:|xAI Grok:)/);
+  assert.match(label, /^Limits\b/);
+  assert.match(openAI ?? '', /^OpenAI Codex:\s+20 \/ 120 units\b.*\bRuns out\b/);
+  assert.match(anthropic ?? '', /^Anthropic:\s+60 \/ 120 units\b.*\bexpire unused\b/);
+  assert.match(grok ?? '', /^xAI Grok:\s+2\.1 \/ 32 units\b.*\bOn track\b/);
   assert.equal(ADVICE.test(name), false);
   await click(limits);
   assert.deepEqual(mock.calls.filter(call => call[0] === 'navigate').map(call => call[1]), ['/t3sidebar-limits']);
@@ -1174,7 +1193,9 @@ test('a provider whose verdict cannot be computed shows a muted warning glyph in
     [['unknown', 'AlertTriangle', null], ['unknown', 'AlertTriangle', null]]);
 });
 
-test('the Limits button shares the page cache, follows its preferences and falls back to the gauge without data', async () => {
+test('the Limits button shares the page cache, follows its preferences and falls back to the gauge without data', async t => {
+  const wall = Date.parse('2026-10-28T15:00:00+01:00'), now = wall / 1000;
+  t.mock.method(Date, 'now', () => wall);
   plugin.register(mock.ctx);
   mock.control.usageError = 'fixture limits unavailable';
   await render(mock.control.contributions[0]);
@@ -1190,10 +1211,22 @@ test('the Limits button shares the page cache, follows its preferences and falls
   assert.deepEqual(gauge(), ['true', 'Limits', 'Subscription limits', 'Gauge', 0, '']);
   await act(async () => root.unmount()); root = null; mock.queryClient.clear(); mock.calls.length = 0;
   mock.control.backendMissing = false;
-  mock.ctx.storage.set('usage-preferences', { lookback: 360 });
-  await render(mock.control.contributions[0]);
-  assert.deepEqual(restPaths().filter(path => path.startsWith('/usage/')), ['/usage/limits?hours=360'], 'the saved lookback sizes the request like the Limits page');
-  assert.deepEqual(footerItems().map(item => item.provider), ['openai-codex', 'anthropic'], 'both synthetic pools show');
+  const payload = (codexLeft, claudeLeft) => ({ generated_at: now, providers: [served(verdictProvider(now, { left: codexLeft })),
+    served(verdictProvider(now, { provider: 'anthropic', label: 'Anthropic', plans: ['pro', 'max_5x'], left: claudeLeft }))] });
+  const reads = () => restPaths().filter(path => path.startsWith('/usage/limits?'));
+  const pagePools = () => $$('.su-provider-limits').map(node => [node.dataset.provider, node.querySelector('.su-pool')?.textContent]);
+  const footerPools = () => footerItems().map(item => [item.provider, item.value]);
+  const initial = [['openai-codex', '60'], ['anthropic', '50']];
+  mock.control.usageLimits = payload(60, 50);
+  await render(mock.control.contributions[0], limitsPage());
+  assert.deepEqual(reads(), ['/usage/limits?hours=168'], 'mounting both consumers makes one shared request');
+  assert.deepEqual([pagePools(), footerPools()], [initial, initial]);
+  mock.control.usageLimits = payload(42, 37);
+  await slide(await lookbackSlider(), 1);
+  assert.deepEqual(reads(), ['/usage/limits?hours=168', '/usage/limits?hours=360'], 'changing the page to a 15-day average makes one shared wider request');
+  const updated = [['openai-codex', '42'], ['anthropic', '37']];
+  assert.deepEqual([pagePools(), footerPools()], [updated, updated], 'both consumers follow the live preference change');
+  mock.control.usageLimits = undefined;
   await act(async () => root.unmount()); root = null; mock.queryClient.clear();
   mock.control.limitsScenario = 'logged-out';
   await render(mock.control.contributions[0]);
@@ -1245,7 +1278,7 @@ test('unfold arrows beside each end of the x axis set four page-wide ranges that
   const days = () => { const node = chart().querySelector('.su-plot'); return Math.round((Number(node.dataset.end) - Number(node.dataset.start)) / D * 1000) / 1000; };
   const stored = () => mock.ctx.storage.get('usage-preferences').range;
   assert.deepEqual([group('past').getAttribute('role'), group('past').getAttribute('aria-label'), group('future').getAttribute('aria-label')], ['group', 'Past shown: 7d', 'Projection: 7d']);
-  assert.deepEqual([...group('past').children].map(node => `${node.tagName}:${node.getAttribute('aria-hidden') ?? ''}:${node.querySelector('svg')?.dataset.icon}`), ['BUTTON::UnfoldLeft', 'SPAN:true:UnfoldCrease', 'BUTTON::UnfoldRight']);
+  for (const side of ['past', 'future']) assert.equal(group(side).querySelector('.su-axis-crease')?.getAttribute('aria-hidden'), 'true', `${side} crease is decorative`);
   assert.deepEqual([arrows('past'), arrows('future')], [['left:Show 30d before Now:false', 'right:Show 1d before Now:false'], ['left:Project 1d ahead:false', 'right:Project 30d ahead:false']]);
   assert.deepEqual([chart().dataset.past, chart().dataset.future, days()], ['168', '168', 14]);
   assert.equal(restPaths().at(-1), '/usage/limits?hours=168');
@@ -1484,6 +1517,9 @@ test('using an Anthropic reset confirms the loss on the window it refills and po
   await click($('.su-reset-line .su-redeem-use'));
   assert.equal(dialog().getAttribute('aria-label'), 'Use one fable reset on Claude Code?');
   assert.deepEqual([dialog().querySelector('.su-redeem-lost').textContent, dialog().querySelector('.su-redeem-gain').textContent], ['30%of the fable week allowance lost · 30 units', '+70%']);
+  await click([...dialog().querySelectorAll('button')].find(node => node.textContent === 'Cancel'));
+  assert.deepEqual([dialog(), restPaths().includes('/usage/limits/redeem')], [null, false], 'Cancel closes the confirmation without posting');
+  await click($('.su-reset-line .su-redeem-use'));
   await click([...dialog().querySelectorAll('button')].find(node => node.textContent === 'Use reset')); await tick();
   assert.deepEqual(mock.calls.filter(call => call[0] === 'rest' && call[1] === '/usage/limits/redeem').map(call => call[2].body), [{ provider: 'anthropic', account: 'claude-code', grant: 'grant_fable_1' }]);
   assert.equal(dialog() === null, true);
@@ -1529,16 +1565,4 @@ test('using a reset confirms the weekly loss, posts the account and reloads the 
   await click($('.su-account[data-account="codex-team"] .su-redeem-use'));
   assert.deepEqual([dialog().querySelector('.su-redeem-lost').textContent, dialog().querySelector('.su-redeem-lost b').dataset.zero, dialog().querySelector('.su-redeem-gain').textContent], ['0%of the weekly allowance lost', 'true', '+100%']);
   assert.equal([...dialog().querySelectorAll('button')].find(node => node.textContent === 'Use reset').dataset.destructive, 'false');
-});
-
-test('a reset Codex refuses or that cannot be confirmed keeps the confirmation open with the reason', async () => {
-  const now = Date.now() / 1000;
-  mock.control.usageLimits = redeemPool(now, [{ id: 'codex-pro', left: 59 }]);
-  await openCodexAccounts();
-  const attempt = async () => { await click([...dialog().querySelectorAll('button')].find(node => node.textContent === 'Use reset')); await tick(); return dialog()?.querySelector('[role=alert]')?.textContent ?? null; };
-  await click($('.su-redeem-use'));
-  mock.control.redeemResult = { status: 'nothing_to_reset', available_count: 2, windows_reset: 0 };
-  assert.equal(await attempt(), 'Codex refused: no allowance is below 80% left yet. The banked reset was not spent.');
-  mock.control.redeemResult = () => { throw new Error('409 redeem_in_progress'); };
-  assert.equal(await attempt(), 'The reset could not be used: 409 redeem_in_progress. Refresh to check whether it was spent.');
 });

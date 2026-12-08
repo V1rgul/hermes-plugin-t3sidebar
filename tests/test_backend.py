@@ -91,14 +91,23 @@ class BackendTests(unittest.TestCase):
 			self.assertEqual(response.json()["build"], sha1, "mutation responses carry it too, so a cached state never looks like an older companion")
 
 	def test_the_shipped_desktop_ui_keeps_one_build_constant_the_backend_can_read(self):
-		text = (ROOT / "desktop/plugin.js").read_text(encoding="utf-8")
+		path = "desktop/plugin.js"
+		text = (ROOT / path).read_text(encoding="utf-8")
 		self.assertEqual(text.count("$Id"), 1, "Git's ident filter rewrites every keyword in the file, so only the constant may carry it")
-		self.assertRegex(text, r"(?m)^const BUILD_ID = '\$Id(: (?:[0-9a-f]{40}|[0-9a-f]{64}) )?\$';$", "the backend reads this exact line, collapsed in a fresh commit or expanded at checkout")
-		if (ROOT / ".git").exists():
-			attribute = subprocess.check_output(["git", "check-attr", "ident", "--", "desktop/plugin.js"], cwd=ROOT, text=True)
-			self.assertEqual(attribute.strip(), "desktop/plugin.js: ident: set")
-		else:
-			self.assertIn("desktop/plugin.js ident", (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines())
+		try:
+			checkout = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=ROOT, capture_output=True, text=True)
+		except FileNotFoundError:
+			self.skipTest("Git ident needs Git and a checkout")
+		if checkout.returncode or Path(checkout.stdout.strip()) != ROOT:
+			self.skipTest("Git ident needs the plugin checkout, not a source archive")
+		blob_id = subprocess.check_output(["git", "rev-parse", f":{path}"], cwd=ROOT, text=True).strip()
+		expanded = subprocess.check_output(["git", "cat-file", "--filters", f":{path}"], cwd=ROOT)
+		artifact = Path(self.temp.name) / "plugin.js"
+		artifact.write_bytes(expanded)
+		self.assertEqual(backend.ui_build(artifact), blob_id, "the installed UI must carry the Git blob ID")
+		keyword = f"$Id: {blob_id} $"
+		artifact.write_text(text.replace("$Id$", keyword), encoding="utf-8")
+		self.assertEqual(backend.ui_build(artifact), blob_id, "the working-tree UI must keep a usable build marker")
 
 	def test_empty_and_full_response_shape(self):
 		self.assertEqual(self.state(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD})
@@ -238,7 +247,6 @@ class BackendTests(unittest.TestCase):
 		self.assertEqual(self.state()["sessions"], sessions)
 		self.assertTrue(self.act("pin", "new")["pinned"])
 		with closing(sqlite3.connect(self.path)) as connection:
-			self.assertEqual(len(connection.execute("PRAGMA table_info(session_metadata)").fetchall()), 8)
 			self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 			with self.assertRaises(sqlite3.IntegrityError):
 				connection.execute("UPDATE session_metadata SET state = 'invalid' WHERE session_id = 'due'")
@@ -483,23 +491,52 @@ class BackendTests(unittest.TestCase):
 			self.assertEqual((raised.exception.status_code, raised.exception.detail), (503, "session_store_unavailable"))
 
 	def test_no_native_history_mutation_or_execution_dependencies(self):
-		from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+		blocked = {
+			"persistence_assembly.open_persistence", "persistence.conversation.session_mutations",
+			"tui_gateway.server", "tui_gateway.session_workdir._ensure_session_db_row",
+			"os.system", "os.popen", "pty.spawn", "pty.fork",
+			*(f"subprocess.{name}" for name in ("Popen", "call", "check_call", "check_output", "run", "getoutput", "getstatusoutput")),
+			*(f"asyncio.{name}" for name in ("create_subprocess_exec", "create_subprocess_shell")),
+		}
 
-		for file in ("dashboard/plugin_api.py", "native_store.py"):
-			source = (ROOT / file).read_text()
-			imports = set()
-			for node in ast.walk(ast.parse(source)):
-				if isinstance(node, ast.Import):
-					imports.update(alias.name for alias in node.names)
-				elif isinstance(node, ast.ImportFrom):
-					imports.update(f"{node.module}.{alias.name}" for alias in node.names)
-			for name in imports:
-				with self.subTest(file=file, dependency=name):
-					self.assertNotIn(name, {"os.system", "persistence_assembly.open_persistence"})
-					self.assertNotIn(name.split(".")[0], {"subprocess", "pty"})
-					self.assertFalse(name == "tui_gateway.server" or name.startswith("tui_gateway.server."))
-			for prohibited in ("_ensure_session_db_row", "session_mutations", "read_only=False", "ATTACH"):
-				self.assertNotIn(prohibited, source)
+		def forbidden(name):
+			return any(name == target or name.startswith(target + ".") for target in blocked)
+
+		for file in ("dashboard/plugin_api.py", "native_store.py", "completion_state.py", "session_drafts.py"):
+			nodes = list(ast.walk(ast.parse((ROOT / file).read_text())))
+			bindings, violations = {}, []
+			for node in nodes:
+				if isinstance(node, (ast.Import, ast.ImportFrom)):
+					for alias in node.names:
+						qualified = f"{node.module}.{alias.name}" if isinstance(node, ast.ImportFrom) else alias.name
+						local = alias.asname or alias.name.split(".")[0]
+						bindings.setdefault(local, set()).add(qualified if isinstance(node, ast.ImportFrom) or alias.asname else local)
+						if forbidden(qualified):
+							violations.append((node.lineno, qualified))
+
+			def names(expression):
+				if isinstance(expression, ast.Name):
+					return bindings.get(expression.id, {expression.id})
+				if isinstance(expression, ast.Attribute):
+					return {f"{root}.{expression.attr}" for root in names(expression.value)}
+				return set()
+
+			for node in nodes:
+				if not isinstance(node, ast.Call):
+					continue
+				callees = names(node.func)
+				violations.extend((node.lineno, name) for name in callees if forbidden(name))
+				if any(name.startswith(("persistence_assembly.", "persistence.", "hermes_state.", "native_store.")) for name in callees):
+					if any(kw.arg == "read_only" and isinstance(kw.value, ast.Constant) and kw.value.value is False for kw in node.keywords):
+						violations.append((node.lineno, "native storage call with read_only=False"))
+				if isinstance(node.func, ast.Attribute) and node.func.attr in {"execute", "executescript"} and node.args:
+					sql = node.args[0]
+					if isinstance(sql, ast.Constant) and isinstance(sql.value, str) and sql.value.lstrip().upper().startswith("ATTACH "):
+						violations.append((node.lineno, "SQLite ATTACH"))
+			self.assertEqual(violations, [], file)
+
+	def test_organization_does_not_change_native_store_or_transcript(self):
+		from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 		home = Path(self.temp.name)
 		db_path = home / "state.db"
@@ -530,12 +567,6 @@ class BackendTests(unittest.TestCase):
 			reset_hermes_home_override(token)
 		self.assertEqual(native_contents(), before, "organization changed the native database")
 		self.assertEqual(history.read_bytes(), transcript, "organization changed the native transcript")
-
-	def test_packaging(self):
-		manifest = json.loads((ROOT / "dashboard/manifest.json").read_text())
-		self.assertEqual(manifest["name"], "hermes-t3sidebar")
-		self.assertEqual(manifest["api"], "plugin_api.py")
-		self.assertTrue(manifest["tab"]["hidden"])
 
 
 if __name__ == "__main__":

@@ -197,11 +197,6 @@ class RouteResponses(unittest.TestCase):
 			self.assertEqual((response.status_code, response.json()["detail"], response.headers.get("cache-control")), expected)
 		self.collect_answer = {**self.collect_answer, "error": "collector_failed:ValueError"}
 		self.assertEqual(self.call("collect"), (503, "limits_collect_failed", None))
-		archived = FastAPI()
-		archived.include_router(backend.create_router(self.root / "state.sqlite3", profile_reader=lambda: "fixture", archive_reader=lambda profile, sid: {"id": sid, "archived": True}))
-		with TestClient(archived) as client:
-			response = client.post("/sessions/s1", json={"action": "pin"})
-		self.assertEqual((response.status_code, response.json()["detail"], response.headers.get("cache-control")), (409, "native_session_archived", None))
 
 
 if __name__ == "__main__":

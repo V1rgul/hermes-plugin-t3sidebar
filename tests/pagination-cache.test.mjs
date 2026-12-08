@@ -163,9 +163,10 @@ test('repeated sidebar expansion retains one aggregate per feed, never every agg
 		const button = [...document.querySelectorAll('button')].find(node => node.textContent === label);
 		assert.ok(button, label); await act(async () => button.click()); await tick(); await tick();
 	};
-	for (let index = 0; index < 2; index++) {
-		await click('Browse older sessions'); await click('Browse older archives');
-	}
+	for (let index = 0; index < 2; index++) await click('Browse older archives');
+	const sessionPages = () => mock.calls.filter(([kind, path]) => kind === 'rest' && path.startsWith('/sessions?') && new URLSearchParams(path.split('?')[1]).get('offset') > 0).map(([, path]) => path);
+	assert.deepEqual(sessionPages(), [], 'browsing archives cannot request older active sessions');
+	for (let index = 0; index < 2; index++) await click('Browse older sessions');
 	const queries = client.getQueryCache().findAll({ queryKey: scopeKey(scope) });
 	assert.equal(queries.filter(query => query.queryKey[4] === 'expanded').length, 1);
 	assert.equal(queries.filter(query => query.queryKey[4] === 'archives').length, 1);

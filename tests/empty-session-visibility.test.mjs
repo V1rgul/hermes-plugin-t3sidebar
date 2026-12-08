@@ -43,6 +43,10 @@ test('both persisted and runtime-only empty sessions are absent without a prompt
 	assert.ok(row('history')); assert.ok(row('unknown'));
 	assert.ok(mock.calls.some(call => call[0] === 'getDraft' && call[1] === 'live-empty'), 'hidden rows still inspect their own draft');
 	assert.equal(Boolean(document.querySelector('[data-section="active"] .sf-empty')), false);
+	mock.control.drafts['stored-empty'] = 'typed in its composer';
+	await act(async () => mock.queryClient.invalidateQueries({ queryKey: [...scopeKey(captureScope()), 'runtime'], exact: true }));
+	await tick(); await tick();
+	assert.equal(row('stored-empty')?.dataset.hasDraft, 'true', 'the runtime refresh reveals a new draft in an unfocused hidden session');
 });
 
 async function sync() {
@@ -80,12 +84,35 @@ test('draft-bearing empty session displays exact runtime project, glyph, color a
 	assert.ok(row('live-empty'), 'the hidden draft observer survives card removal');
 });
 
+// The sidebar's empty-draft presence Set has no DOM representation once history takes over.
+function presence() {
+	const container = document.getElementById('app');
+	const reactRoot = Object.keys(container).find(key => key.startsWith('__reactContainer$'));
+	const pending = [container[reactRoot].stateNode.current];
+	for (let fiber; (fiber = pending.pop());) {
+		if (fiber.type?.name === 'ScopedSidebar') {
+			for (let hook = fiber.memoizedState; hook; hook = hook.next) if (hook.memoizedState instanceof Set) return [...hook.memoizedState];
+			break;
+		}
+		if (fiber.sibling) pending.push(fiber.sibling);
+		if (fiber.child) pending.push(fiber.child);
+	}
+	throw new Error('Empty-draft presence state not found in ScopedSidebar');
+}
+
 test('inactive stored draft survives filtering, and the first real message keeps its card after draft clears', async () => {
 	fixtures(); mock.control.drafts['stored-empty'] = 'stashed prompt';
-	await mount(); assert.ok(row('stored-empty'));
-	mock.control.drafts['stored-empty'] = '';
+	await mount();
+	assert.equal(row('stored-empty')?.dataset.hasDraft, 'true');
+	assert.deepEqual(presence(), [JSON.stringify(['stored-empty', 'stored-empty'])]);
 	Object.assign(mock.control.rows[0], { title: 'First reply', message_count: 2 });
-	await refresh(); assert.ok(row('stored-empty'));
+	await refresh();
+	assert.equal(row('stored-empty')?.querySelector('.sf-row-title').textContent, 'First reply');
+	assert.deepEqual(presence(), [], 'history retires empty-only presence before the draft is cleared');
+	mock.control.drafts['stored-empty'] = '';
+	const queryKey = ['hermes-t3sidebar-drafts'];
+	await act(async () => mock.queryClient.refetchQueries({ queryKey, type: 'active' })); await tick();
+	assert.equal(row('stored-empty')?.dataset.hasDraft, 'false');
 	assert.equal(row('stored-empty').querySelector('.sf-row-title').textContent, 'First reply');
 });
 

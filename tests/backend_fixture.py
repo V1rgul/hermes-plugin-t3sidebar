@@ -56,11 +56,6 @@ with tempfile.TemporaryDirectory(prefix="hermes-t3sidebar-http-") as directory:
 	if not drafts_only:
 		completion_store = module.CompletionStore(Path(directory) / "state.sqlite3")
 		completion_store.record("durable", "fixture-offline-turn")
-		@app.post("/fixture/complete")
-		def complete(params: dict):
-			# Production has no endpoint for creating Done.
-			completion_store.record(params["session_id"], params["turn_id"])
-			return {"ok": True}
 
 	edits = []
 	async def native_sidebar_edit(request, profile, session_id, kind, **fields):

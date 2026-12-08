@@ -1,6 +1,6 @@
 """Run the backend unittest suite one module per task across worker processes, reporting like unittest.
 
-The suite's cost is spread evenly (hundreds of tests, none near a second), so a serial run costs their sum; modules share no state, and separate processes keep them isolated. Workers take the next module as they free up, so no static split needs tuning. T3SIDEBAR_TEST_JOBS overrides the worker count.
+The suite's cost is spread evenly (hundreds of tests, none near a second), so a serial run costs their sum; modules share no state, and separate processes keep them isolated. Workers take the next module as they free up, so no static split needs tuning. Each module gets a fresh process, so no test depends on which module a worker ran before (patched sys.modules entries can otherwise outlive their test). T3SIDEBAR_TEST_JOBS overrides the worker count.
 """
 import io
 import multiprocessing
@@ -30,11 +30,11 @@ def _run_module(name):
 		suite = unittest.defaultTestLoader.loadTestsFromName(name)
 	except Exception as error:  # an import failure is a failed module, not a crashed run
 		return name, 0, False, 0, f"ERROR: cannot load {name}: {error!r}\n", time.perf_counter() - started
-	result = unittest.TextTestResult(stream, descriptions=True, verbosity=2)
+	result = unittest.TextTestResult(stream, descriptions=True, verbosity=0)
 	suite(result)
 	# Errors only: the parent prints the one summary for the whole run.
 	result.printErrors()
-	return name, result.testsRun, result.wasSuccessful(), len(result.skipped), stream.getvalue(), time.perf_counter() - started
+	return name, result.testsRun, result.wasSuccessful(), len(result.skipped), stream.getvalue().strip(), time.perf_counter() - started
 
 
 def main():
@@ -43,10 +43,11 @@ def main():
 	started = time.perf_counter()
 	ran = skipped = 0
 	failed, timings = [], []
-	with multiprocessing.get_context("spawn").Pool(jobs, initializer=_start_worker) as pool:
+	with multiprocessing.get_context("spawn").Pool(jobs, initializer=_start_worker, maxtasksperchild=1) as pool:
 		for name, count, ok, skips, output, seconds in pool.imap_unordered(_run_module, [path.stem for path in modules]):
-			sys.stdout.write(f"\n== {name} ({count} tests, {seconds:.2f}s)\n{output}")
-			sys.stdout.flush()
+			if output:
+				sys.stdout.write(f"\n== {name} ({count} tests, {seconds:.2f}s)\n{output}\n")
+				sys.stdout.flush()
 			ran += count
 			skipped += skips
 			timings.append((seconds, name))

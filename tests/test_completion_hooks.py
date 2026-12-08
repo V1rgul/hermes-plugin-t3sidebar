@@ -20,6 +20,8 @@ from native_fixture import NativeWriter, native_fixture
 
 
 ROOT = Path(__file__).resolve().parents[1]
+# A real deadline only guards against a hang: under concurrent load a worker can take seconds to be scheduled.
+HANG_GUARD_S = 60
 SPEC = importlib.util.spec_from_file_location("t3sidebar_hook_test", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
 assert SPEC is not None and SPEC.loader is not None
 plugin = importlib.util.module_from_spec(SPEC)
@@ -61,7 +63,7 @@ class CompletionHookTests(unittest.TestCase):
 		plugin.register(self.context)
 		self.observer = getattr(self.manager._hooks["on_session_end"][0], "__self__")
 		self.addCleanup(self.manager.unload, self.context.manifest)
-		self.timeout_patch = patch("hermes_cli.plugins._resolve_hook_callback_timeout", return_value=5)
+		self.timeout_patch = patch("hermes_cli.plugins._resolve_hook_callback_timeout", return_value=HANG_GUARD_S)
 		self.timeout_patch.start()
 		self.addCleanup(self.timeout_patch.stop)
 		self.ledger_path = self.home / "plugin-data/hermes-t3sidebar/state.sqlite3"
@@ -181,12 +183,11 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertEqual(blocks, ["Blocked fixture"])
 		self.assertIsNone(self.runs()["human"]["ended_at"])
 		state: Any = SimpleNamespace()
-		with patch("agent.conversation_loop._finalize_from_state", return_value={"completed": True}) as finalize:
-			self.assertEqual(_turn_without_loop(agent, state, blocks[0]), {"completed": True})
-		finalize.assert_called_once_with(agent, state)
+		with patch("agent.conversation_loop._finalize_from_state", return_value=None):
+			_turn_without_loop(agent, state, blocks[0])
 		self.assertEqual(state._turn_exit_reason, PRE_LLM_BLOCK_EXIT_REASON)
-		self.end(turn="veto-turn", turn_exit_reason=PRE_LLM_BLOCK_EXIT_REASON)
-		self.assertEqual(self.markers()["human"]["done_token"], "veto-turn")
+		self.end(turn="veto-turn", turn_exit_reason=state._turn_exit_reason)
+		self.assertEqual({sid: marker["done_token"] for sid, marker in self.markers().items()}, {"human": "veto-turn"})
 
 	def test_flags_must_be_present_and_exact_booleans(self):
 		cases = [dict(completed=False), dict(completed=1), dict(completed=None), dict(failed=True), dict(failed=0), dict(failed=None), dict(interrupted=True), dict(interrupted=0), dict(interrupted=None)]
@@ -375,6 +376,11 @@ class CompletionHookTests(unittest.TestCase):
 				raise AssertionError("content consumed")
 		trap = ContentTrap()
 		prompt = "private-staged-fixture-prompt"
+		def assert_content_free(phase):
+			with closing(sqlite3.connect(self.ledger_path)) as connection:
+				dump = "\n".join(connection.iterdump())
+			self.assertNotIn(prompt, dump, phase)
+			self.assertNotIn(prompt.encode().hex(), dump.lower(), phase)
 		for turn, history in (("staged", self.staged(prompt)), ("poison", trap)):
 			with self.subTest(turn=turn):
 				self.begin(turn=turn, user_message=trap, conversation_history=history, result=trap)
@@ -382,9 +388,17 @@ class CompletionHookTests(unittest.TestCase):
 				open_receipt = repr(self.observer._receipts[("task", turn)])
 				self.assertNotIn(prompt, open_receipt)
 				self.assertNotIn("ContentTrap", open_receipt)
-				self.end(turn=turn, final_response=trap, result=trap, messages=trap)
+				if turn == "staged":
+					assert_content_free("ledger after start")
+				self.end(turn=turn, final_response=prompt if turn == "staged" else trap, result=trap, messages=trap)
 				self.assertEqual(self.markers()["human"]["done_token"], turn)
 				self.assertNotIn("ContentTrap", repr(self.observer._receipts))
+				if turn == "staged":
+					assert_content_free("ledger before acknowledgment")
+					with closing(sqlite3.connect(self.ledger_path)) as connection:
+						self.assertTrue(CompletionStore.acknowledge(connection, "human", turn))
+						connection.commit()
+					assert_content_free("ledger after acknowledgment")
 
 	def test_unknown_schema_and_io_errors_fail_open(self):
 		with patch.object(hooks, "native_snapshot", side_effect=RuntimeError("unavailable")):
@@ -408,16 +422,16 @@ class CompletionHookTests(unittest.TestCase):
 		snapshot = hooks.native_snapshot(self.home, "human")
 		def delayed(*args, **kwargs):
 			entered.set()
-			self.assertTrue(release.wait(5))
+			self.assertTrue(release.wait(HANG_GUARD_S))
 			return snapshot
 		with patch.object(hooks, "native_snapshot", side_effect=delayed):
 			from contextvars import copy_context
 			with ThreadPoolExecutor(max_workers=1) as executor:
 				future = executor.submit(copy_context().run, self.observer.on_pre_llm_call, **self.payload())
-				self.assertTrue(entered.wait(5))
+				self.assertTrue(entered.wait(HANG_GUARD_S))
 				self.assertIsNone(self.observer.on_session_end(**self.payload(completed=True, failed=False, interrupted=False)))
 				release.set()
-				self.assertIsNone(future.result(timeout=5))
+				self.assertIsNone(future.result(timeout=HANG_GUARD_S))
 		self.end()
 		self.assertEqual(self.markers(), {})
 		self.assertEqual(self.runs(), {})
@@ -932,19 +946,19 @@ class CompletionHookTests(unittest.TestCase):
 				def delayed(*args, **kwargs):
 					calls.append(args)
 					entered.set()
-					self.assertTrue(release.wait(5))
+					self.assertTrue(release.wait(HANG_GUARD_S))
 					return snapshot
 				with patch.object(hooks, "native_snapshot", side_effect=delayed):
 					with ThreadPoolExecutor(max_workers=1) as executor:
 						future = executor.submit(copy_context().run, observer.on_pre_llm_call, **self.payload())
-						self.assertTrue(entered.wait(5))
+						self.assertTrue(entered.wait(HANG_GUARD_S))
 						observer.on_pre_llm_call(**self.payload())
 						if stop == "end":
 							observer.on_session_end(**self.payload(completed=True, failed=False, interrupted=False))
 						else:
 							observer.close()
 						release.set()
-						self.assertIsNone(future.result(timeout=5))
+						self.assertIsNone(future.result(timeout=HANG_GUARD_S))
 				self.assertEqual(len(calls), 1)
 				self.assertEqual(self.native_flags(), {"human": 1})
 				self.assertEqual(self.markers(), {})

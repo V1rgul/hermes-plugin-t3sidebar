@@ -1,7 +1,6 @@
 import asyncio
 from contextlib import closing, contextmanager
 from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 from types import SimpleNamespace, ModuleType
@@ -147,49 +146,6 @@ class NativeContracts(unittest.TestCase):
 			self.assertEqual(client.get("/sessions?profile=foreign").status_code, 422)
 			self.assertEqual(client.get("/sessions?limit=501").status_code, 422)
 		self.assertEqual(db_path.read_bytes(), before)
-
-	def test_backfill_exact_id_after_500_substring_collisions(self):
-		fake = ModuleType("hermes_cli.web_server_sessions")
-		calls = []
-		class DB:
-			def __init__(self):
-				self.connection = sqlite3.connect(":memory:")
-			def list_sessions_rich(self, **options):
-				calls.append(options)
-				if not options.get("id_query"):
-					return []
-				if options["offset"] == 0:
-					return [{"id": f"prefix-old-{i}"} for i in range(500)]
-				return [{"id": "old", "cwd": "/retained"}]
-			def read_snapshot(self):
-				return changed_snapshot()
-			def close(self):
-				self.connection.close()
-		self.enterContext(patch.object(backend, "open_session_db", lambda *args, **kwargs: DB()))
-		with patch.dict(sys.modules, {fake.__name__: fake}):
-			value = backend.native_sessions("exact-profile", 0, 500, ("old",))
-		self.assertEqual(value["sessions"], [{"id": "old", "cwd": "/retained", "archived": False,
-			"project": {"id": "/retained", "name": "retained", "icon": None, "color": None, "cwd": "/retained"},
-			"provider": None, "model": None, "source": None, "input_tokens": None, "output_tokens": None, "total_tokens": None}])
-		self.assertEqual([(c.get("id_query"), c["offset"]) for c in calls], [(None, 0), (None, 0), ("old", 0), ("old", 500)])
-
-	def test_loaded_root_tip_and_segment_aliases_do_not_repeat_rich_listing(self):
-		fake = ModuleType("hermes_cli.web_server_sessions")
-		calls = []
-		row = {"id": "tip", "_lineage_root_id": "root", "_lineage_ids": ["root", "middle", "tip"]}
-		class DB:
-			def list_sessions_rich(self, **options):
-				calls.append(options)
-				return [row]
-			def read_snapshot(self):
-				return changed_snapshot()
-			def close(self):
-				pass
-		self.enterContext(patch.object(backend, "open_session_db", lambda *args, **kwargs: DB()))
-		with patch.dict(sys.modules, {fake.__name__: fake}), patch.object(backend, "card_rows", side_effect=lambda db, rows: list(rows)):
-			value = backend.native_sessions("exact-profile", 0, 500, ("root", "tip", "middle", "tip"))
-		self.assertEqual(value["sessions"], [row])
-		self.assertEqual(len(calls), 1)
 
 	def test_backfilled_aliases_also_cover_later_organized_ids(self):
 		fake = ModuleType("hermes_cli.web_server_sessions")

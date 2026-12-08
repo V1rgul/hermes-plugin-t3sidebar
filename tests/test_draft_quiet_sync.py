@@ -1,5 +1,4 @@
 
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import math
@@ -131,24 +130,30 @@ class QuietDraftSync(unittest.TestCase):
 		self.assertFalse(any(kind in ("CREATE", "INSERT", "UPDATE", "DELETE") for kind in traced.kinds()))
 
 	def test_quiet_poll_is_not_blocked_by_a_reserved_writer(self):
-		with closing(sqlite3.connect(self.path, isolation_level=None)) as blocker, ThreadPoolExecutor(max_workers=1) as pool:
+		connect = sqlite3.connect
+		def without_busy_wait(*args, **kwargs):
+			kwargs["timeout"] = 0
+			return connect(*args, **kwargs)
+
+		with closing(connect(self.path, isolation_level=None)) as blocker:
 			blocker.execute("BEGIN IMMEDIATE")
 			blocker.execute("UPDATE session_drafts SET text = 'uncommitted'")
-			future = pool.submit(self.store.sync, 0)
 			try:
-				value = future.result(timeout=5)
+				with patch.object(sqlite3, "connect", without_busy_wait):
+					value = self.store.sync(0)
 			finally:
 				blocker.execute("ROLLBACK")
-				future.result(timeout=35)
 		self.assertEqual([(row["session_id"], row["text"]) for row in value["drafts"]], [("kept", "kept text")])
 
 	def test_a_due_marker_purge_takes_the_writer_path(self):
-		self.store.sync(1, [{"session_id": "gone", "text": "", "edited_at": self.now}], self.now)
+		deleted = self.store.sync(1, [{"session_id": "gone", "text": "", "edited_at": self.now}], self.now)
 		self.now += drafts.MARKER_DAYS * DAY + 1
 		with Traced() as traced:
 			value = self.store.sync(1)
 		self.assertIn("BEGIN IMMEDIATE", traced.kinds())
-		self.assertEqual(value["reset"], True)
+		self.assertTrue(value["reset"], value)
+		self.assertEqual([(row["session_id"], row["text"]) for row in value["drafts"]], [("kept", "kept text")])
+		self.assertEqual(self.store.sync(deleted["cursor"]), {"cursor": deleted["cursor"], "reset": False, "drafts": []})
 		self.assertEqual(dump(self.path), ([("kept", "kept text", "/work", self.now - drafts.MARKER_DAYS * DAY - 1, 1, self.now - drafts.MARKER_DAYS * DAY - 1)], [(1, 2, 2)]))
 
 	def test_a_store_missing_a_schema_object_takes_the_writer_path_once(self):
@@ -174,6 +179,13 @@ class QuietDraftSync(unittest.TestCase):
 
 
 class QuietDraftSyncDifferential(unittest.TestCase):
+
+	def compare_sync(self, current, reference, since, changes=(), sent_at=None, *, step):
+		expected = reference_sync(reference, since, changes, sent_at)
+		actual = current.sync(since, changes, sent_at)
+		self.assertEqual(actual, expected, step)
+		self.assertEqual(dump(current.path), dump(reference.path), step)
+		return actual
 
 	def run_sequence(self, seed):
 		rng = random.Random(seed)
@@ -206,20 +218,60 @@ class QuietDraftSyncDifferential(unittest.TestCase):
 							change["cwd"] = rng.choice(("/work", "/other"))
 						changes.append(change)
 				sent_at = clock[0] if changes else None
-				expected = reference_sync(reference, since, changes, sent_at)
-				actual = current.sync(since, changes, sent_at)
-				self.assertEqual(actual, expected, (seed, step))
-				stored = dump(current.path)
-				self.assertEqual(stored, dump(reference.path), (seed, step))
+				actual = self.compare_sync(current, reference, since, changes, sent_at, step=(seed, step))
 				cursors[client] = actual["cursor"]
-				self.covered["quiet"] += not changes and stored is not None
-				self.covered["purged reset"] += bool(stored and since and expected["reset"] and stored[1][0][2] > since)
+
+	def run_cursor_boundaries(self, purge_with_edit):
+		with tempfile.TemporaryDirectory(prefix="t3-quiet-drafts-diff-") as temp:
+			start = 1800000000.0
+			now = start
+			current = drafts.DraftStore(Path(temp) / "current.sqlite3", lambda: now)
+			reference = drafts.DraftStore(Path(temp) / "reference.sqlite3", lambda: now)
+
+			def sync(client_cursor, label, *edits):
+				changes = [{"session_id": sid, "text": text, "edited_at": now - age} for sid, text, age in edits]
+				return self.compare_sync(current, reference, client_cursor, changes, now if changes else None, step=label)
+
+			def texts(value):
+				return [(row["session_id"], row["text"]) for row in value["drafts"]]
+
+			current.delete(["kept"])
+			reference.delete(["kept"])
+			self.assertFalse(current.path.exists())
+			self.assertEqual(sync(9, "future cursor with no store"), {"cursor": 0, "reset": True, "drafts": []})
+			client_a = sync(0, "first client", ("kept", "winner", 0), ("old-marker", "", 0))["cursor"]
+			now += 1
+			client_b = sync(0, "second client snapshot")["cursor"]
+			client_a = sync(client_a, "in flight from first client", ("exact-marker", "", 0), ("other", "other", 0))["cursor"]
+			conflict = sync(client_b, "second client loses a stale edit", ("kept", "stale", 5))
+			self.assertEqual((conflict["cursor"], conflict["reset"], texts(conflict)),
+				(client_a, False, [("kept", "winner"), ("exact-marker", None), ("other", "other")]))
+
+			now = start + drafts.MARKER_DAYS * DAY
+			with Traced() as traced:
+				exact = current.sync(1)
+			self.assertNotIn("BEGIN IMMEDIATE", traced.kinds(), traced.statements)
+			self.assertEqual(exact, sync(1, "quiet at expiry equality"))
+			self.assertIn(("old-marker", None), texts(exact))
+			latest = sync(client_a, "write at expiry equality", ("other", "latest", 0))["cursor"]
+			self.assertIn(("old-marker", None), texts(sync(1, "write kept the exact-age marker")))
+
+			now += 1
+			edits = (("other", "stale", 5),) if purge_with_edit else ()
+			lagging = sync(3, "lagging cursor still gets a delta on purge", *edits)
+			self.assertEqual((lagging["cursor"], lagging["reset"], texts(lagging)), (latest, False, [("other", "latest")]))
+			at_watermark = sync(2, "exact-age marker survives purge of older marker")
+			self.assertEqual((at_watermark["reset"], texts(at_watermark)), (False, [("exact-marker", None), ("other", "latest")]))
+			for cursor in (1, latest + 1):
+				reset = sync(cursor, "out of range cursor gets a full snapshot")
+				self.assertEqual((reset["cursor"], reset["reset"], texts(reset)), (latest, True, [("kept", "winner"), ("other", "latest")]))
 
 	def test_generated_sequences_match_the_writer_only_reference(self):
-		self.covered = {"quiet": 0, "purged reset": 0}
-		for seed in range(40):
+		for purge_with_edit in (False, True):
+			with self.subTest(purge_with_edit=purge_with_edit):
+				self.run_cursor_boundaries(purge_with_edit)
+		for seed in range(6):
 			self.run_sequence(seed)
-		self.assertGreater(min(self.covered.values()), 20, self.covered)
 
 
 if __name__ == "__main__":

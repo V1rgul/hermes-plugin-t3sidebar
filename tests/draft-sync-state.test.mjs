@@ -289,12 +289,15 @@ test('a discarded draft whose composer could not be cleared stays discarded, whi
 	await controller.syncDrafts(scope);
 	mock.control.mountedDrafts.design = 'synced copy';
 	await controller.enterDraft(scope, design);
+	mock.control.mountedDrafts.design = 'unpolled edit';
 	mock.control.composerUnmounted = true;
 	await controller.discardDraft(scope, { id: 'design' });
-	assert.equal(mock.control.mountedDrafts.design, 'synced copy');
+	assert.deepEqual(controller.localDrafts(scope), []);
+	assert.equal(mock.control.mountedDrafts.design, 'unpolled edit');
 	mock.control.composerUnmounted = false;
 	await controller.noteDraft(scope, design);
 	assert.equal(mock.control.mountedDrafts.design, '', 'the next focused check clears it');
+	assert.deepEqual(controller.localDrafts(scope), []);
 	await controller.syncDrafts(scope);
 	assert.equal(lastSent('design')?.text, '');
 	assert.equal(mock.control.serverDrafts[0].text, null);

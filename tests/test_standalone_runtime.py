@@ -1,4 +1,5 @@
 from contextlib import contextmanager, closing
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -14,9 +15,13 @@ from gateway.session_contract import SessionActor
 from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
 from persistence.conversation.sessions import INTERNAL_LISTING_SOURCES
 import hermes_cli.web_server_sessions as native_sessions
-import tui_gateway.server as native_server
-import tui_gateway.server_requests as server_requests
-import tui_gateway.ws_legacy_fallback as legacy
+# Importing the native server loads the user's ~/.hermes/.env into os.environ; drop it so credentials never reach tests or the fixtures they spawn.
+_environment = dict(os.environ)
+import tui_gateway.server as native_server  # noqa: E402
+os.environ.clear()
+os.environ.update(_environment)
+import tui_gateway.server_requests as server_requests  # noqa: E402
+import tui_gateway.ws_legacy_fallback as legacy  # noqa: E402
 import gateway.session_ancillary as ancillary
 from agent.subagents import registry as subagent_registry
 from terminal_backends.process_registry import ProcessSession, process_registry
@@ -94,23 +99,20 @@ class StandaloneRuntime(unittest.TestCase):
 
 	def test_native_scoped_helper_and_real_waiting_mapper_keep_colliding_owners_separate(self):
 		before = {home: (home / "state.db").read_bytes() for home in self.homes.values()}
-		with patch.object(legacy, "_own_profile_read", wraps=legacy._own_profile_read) as scoped:
-			response = self.client.get("/runtime?profile=exact-profile")
-			self.assertEqual(response.status_code, 200, response.text)
-			self.assertIs(scoped.call_args.args[0]._sessions, sys.modules["tui_gateway.server"]._sessions)
-			self.assertIs(scoped.call_args.args[0]._launch_home, native_server._launch_home)
-			self.assertEqual(Path(scoped.call_args.args[2]), self.current)
-			self.assertEqual([(r["id"], r["session_key"], r["status"]) for r in response.json()["sessions"]], [("runtime-a", "collision", "waiting")])
-			self.assertNotIn("private-", response.text)
-			self.assertEqual(response.headers["cache-control"], "no-store")
-			token = set_hermes_home_override(str(self.homes["other-profile"]))
-			self.grant_home = self.homes["other-profile"]
-			try:
-				response = self.client.get("/runtime?profile=other-profile")
-			finally:
-				reset_hermes_home_override(token)
-			self.assertEqual(response.status_code, 200, response.text)
-			self.assertEqual([(r["id"], r["session_key"], r["status"]) for r in response.json()["sessions"]], [("runtime-b", "collision", "working")])
+		for profile, runtime_id, status in (("exact-profile", "runtime-a", "waiting"), ("other-profile", "runtime-b", "working")):
+			with self.subTest(profile=profile):
+				self.grant_home = self.homes[profile]
+				token = set_hermes_home_override(str(self.grant_home))
+				try:
+					response = self.client.get(f"/runtime?profile={profile}")
+				finally:
+					reset_hermes_home_override(token)
+				self.assertEqual(response.status_code, 200, response.text)
+				data = response.json()
+				self.assertEqual(data["profile"], profile, data)
+				self.assertEqual([(r["id"], r["session_key"], r["status"]) for r in data["sessions"]], [(runtime_id, "collision", status)])
+				self.assertNotIn("private-", response.text)
+				self.assertEqual(response.headers["cache-control"], "no-store")
 		self.assertEqual(self.lookups, ["exact-profile", "other-profile"])
 		for home in self.homes.values():
 			self.assertEqual((home / "state.db").read_bytes(), before[home])
@@ -157,26 +159,36 @@ class StandaloneRuntime(unittest.TestCase):
 	def test_manual_compaction_is_timed_from_first_observation_and_never_replaces_a_native_turn(self):
 		# Native /compress sets running without a turn or hook.
 		session = self.registry["runtime-a"]
+		native_turn = {"started_at": 4000.0, "user": "private-live-prompt"}
 		self.start_patch(patch.dict(backend._compression_seen, clear=True))
 		session["_manual_compress_active"] = True
 		with patch.object(backend.time, "time", return_value=5000.0):
 			self.assertEqual(self.runtime_row()["turn_started_at"], 5000.0)
 		with patch.object(backend.time, "time", return_value=5030.0):
 			self.assertEqual(self.runtime_row()["turn_started_at"], 5000.0)
-			session["inflight_turn"] = {"started_at": 4000.0, "user": "private-live-prompt"}
+			session["inflight_turn"] = native_turn
 			self.assertEqual(self.runtime_row()["turn_started_at"], 4000.0)
 			session["inflight_turn"] = None
 			self.assertEqual(self.runtime_row()["turn_started_at"], 5000.0)
+			session["inflight_turn"] = native_turn
+			session.pop("_manual_compress_active")
+			self.assertEqual(self.runtime_row()["turn_started_at"], 4000.0)
+		session["inflight_turn"] = None
+		session["_manual_compress_active"] = True
+		with patch.object(backend.time, "time", return_value=6000.0):
+			self.assertEqual(self.runtime_row()["turn_started_at"], 6000.0, "the next compaction must not inherit the one cleared during the native turn")
 			session.pop("_manual_compress_active")
 			self.assertIsNone(self.runtime_row()["turn_started_at"])
 		session["_manual_compress_active"] = True
-		with patch.object(backend.time, "time", return_value=6000.0):
-			self.assertEqual(self.runtime_row()["turn_started_at"], 6000.0)
+		with patch.object(backend.time, "time", return_value=6050.0):
+			self.assertEqual(self.runtime_row()["turn_started_at"], 6050.0)
 		self.registry["runtime-a"] = {**session}
 		with patch.object(backend.time, "time", return_value=6100.0):
 			self.assertEqual(self.runtime_row()["turn_started_at"], 6100.0)
 		del self.registry["runtime-a"]
-		self.client.get("/runtime?profile=exact-profile")
+		response = self.client.get("/runtime?profile=exact-profile")
+		self.assertEqual(response.status_code, 200, response.text)
+		self.assertEqual(response.json()["sessions"], [])
 		self.assertNotIn((str(self.current), "runtime-a"), backend._compression_seen)
 
 	def test_compacting_reports_manual_compress_and_a_running_automatic_compaction_heartbeat(self):
@@ -272,9 +284,14 @@ class StandaloneRuntime(unittest.TestCase):
 		parent, db = self.attach_subagents()
 		self.child("one", parent, db)
 		self.assertEqual(self.runtime_row()["running_subagents"], 1)
-		for helper in (None, Mock(side_effect=RuntimeError("projection unavailable")), Mock(return_value=None)):
+		for helper in (None, Mock(return_value=None)):
 			with self.subTest(helper=helper), patch.object(ancillary, "subagent_records", helper):
 				self.assertIsNone(self.runtime_row()["running_subagents"])
+		secret = "private-subagent-projection-message"
+		with self.assertLogs(backend.__name__, "DEBUG") as logs, patch.object(ancillary, "subagent_records", side_effect=RuntimeError(secret)):
+			self.assertIsNone(self.runtime_row()["running_subagents"])
+		self.assertIn("Running subagent count unavailable (RuntimeError)", [record.getMessage() for record in logs.records])
+		self.assertNotIn(secret, "\n".join(logs.output))
 		parent_db = parent._session_db
 		del parent._session_db
 		self.assertIsNone(self.runtime_row()["running_subagents"])

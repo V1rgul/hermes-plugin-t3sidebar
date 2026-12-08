@@ -228,23 +228,19 @@ test('Copy path copies the project root, checks clipboard failure and fences sta
   assert.equal(mock.calls.length, count);
 });
 
-test('Project menu: name line with Rename, one line per folder with Filter and Copy; tall resets and selectors persist native changes', async () => {
-  controller = createController(mock.ctx);
-  root = createRoot(document.getElementById('app'));
-  await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(HermesT3Sidebar, { ctx: mock.ctx, controller }))));
-  await tick(); await tick();
+test('Project menu shows its name and folder actions; resets and selectors persist native changes', async () => {
+  await mountSidebar();
   const open = async () => { await click(button('Actions for Sidebar layout')); await click(button('Project')); assert.ok(dialog()); };
   await open();
-  const head = dialog().querySelector('.sf-project-head');
-  assert.deepEqual([...head.children].map(node => node.querySelector('button')?.getAttribute('aria-label') ?? node.className),
-    ['sf-project-head-mark', 'sf-menu-heading', 'Rename project', 'Filter for /projects/hermes-t3sidebar', 'sf-menu-path', 'Copy path']);
-  assert.equal(head.querySelector('.sf-menu-heading').textContent, 'hermes-t3sidebar');
-  assert.equal(head.querySelector('.sf-menu-path').textContent, '/projects/hermes-t3sidebar');
-  assert.deepEqual([...dialog().querySelectorAll('.sf-project-icons button')].map(node => node.getAttribute('aria-label')),
-    PROJECT_ICON_GROUPS.flatMap(group => group.icons.map(icon => `Project icon: ${icon}`)));
-  assert.deepEqual([...dialog().querySelectorAll('[aria-label="Project color"] button')].map(node => node.getAttribute('aria-label')),
-    ['No color', ...PROJECT_PALETTE.map(color => `Project color: ${color.name}`)]);
-  assert.deepEqual([...dialog().querySelectorAll('.sf-project-choices')].map(set => set.firstElementChild.getAttribute('aria-label')), ['No color', 'Default icon']);
+  assert.equal(dialog().querySelector('.sf-menu-heading').textContent, 'hermes-t3sidebar');
+  assert.equal(dialog().querySelector('.sf-menu-path').textContent, '/projects/hermes-t3sidebar');
+  for (const [group, labels] of [
+    ['Project icon', ['Default icon', ...PROJECT_ICON_GROUPS.flatMap(group => group.icons.map(icon => `Project icon: ${icon}`))]],
+    ['Project color', ['No color', ...PROJECT_PALETTE.map(color => `Project color: ${color.name}`)]]
+  ]) {
+    const names = [...dialog().querySelectorAll(`[aria-label="${group}"] button`)].map(node => node.getAttribute('aria-label'));
+    assert.deepEqual(names.sort(), labels.sort(), `${group} offers exactly one named button per choice`);
+  }
   await click(button('Rename project', dialog()));
   const nameInput = dialog().querySelector('[aria-label="Project name"]');
   await act(async () => nameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })));
@@ -277,6 +273,31 @@ test('Project menu: name line with Rename, one line per folder with Filter and C
   await click(button('Clear filter', dialog()));
   assert.ok(document.querySelector('[data-session-id="readme"]'));
   assert.equal(button('Filter for /projects/hermes-t3sidebar', dialog()).getAttribute('aria-pressed'), 'false');
+});
+
+test('project rename starts from the project name current when Rename is chosen and keeps the typed text across polls', async () => {
+  await mountSidebar();
+  await context(document.querySelector('[data-session-id="design"]'));
+  await click(button('Project'));
+  assert.ok(dialog());
+  const key = [...scopeKey(captureScope()), 'sessions'];
+  const poll = async name => {
+    await act(async () => mock.queryClient.setQueryData(key, previous => ({ ...previous,
+      sessions: previous.sessions.map(row => row.id === 'design' ? { ...row, project: { ...row.project, name } } : row) })));
+    await tick();
+  };
+  await poll('Renamed project');
+  await click(button('Rename project', dialog()));
+  const field = () => dialog().querySelector('input[aria-label="Project name"]');
+  assert.equal(field().value, 'Renamed project');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(field(), 'My project');
+    field().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  assert.equal(field().value, 'My project');
+  await poll('Renamed again');
+  assert.equal(document.querySelector('[data-session-id="design"] .sf-project-name').textContent, 'Renamed again');
+  assert.equal(field().value, 'My project');
 });
 
 test('project write errors stay visible in submenu and do not close or fabricate success', async () => {
@@ -411,8 +432,11 @@ test('filter project context menu owns its gesture before the native window capt
   window.addEventListener('contextmenu', coordinator, true);
   try {
     const choice = button('Filter by docs');
-    await context(choice.querySelector('.sf-project-name'));
-    assert.equal(fallbackMenus, 0);
+    choice.setAttribute('data-slot', 'button');
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    await act(async () => choice.querySelector('.sf-project-name').dispatchEvent(event)); await tick();
+    assert.equal(fallbackMenus, 0, 'the native coordinator must not claim the gesture after the button overwrites data-slot');
+    assert.equal(event.defaultPrevented, true);
     assert.ok(dialog());
     assert.equal(dialog().querySelector('.sf-menu-heading').textContent, 'docs');
     assert.equal(button('All projects').getAttribute('aria-pressed'), 'true');

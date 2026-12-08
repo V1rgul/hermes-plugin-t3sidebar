@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeRows, mergeStored, overlayLive, aliases, durableId, visibleSource, isEmptySession } from '../desktop/plugin.js';
+import { mergeRows, mergeStored, overlayLive, aliases, durableId, visibleSource } from '../desktop/plugin.js';
 
 function reference(rich, extra = [], live = [], extraRich = false, archives = []) {
 	const rows = new Map();
@@ -37,74 +37,44 @@ test('indexed lineage merge preserves baseline ordering, rich/archive precedence
 	}
 });
 
-const knownWorkspace = row => typeof row.cwd === 'string' || row.project?.is_home === true;
-const knownProvider = value => typeof value === 'string' && value.trim().length > 0 && !/^(auto|unknown|default|none)$/i.test(value.trim());
-function unsplit(rich, extra = [], live = [], extraRich = false, archives = []) {
-	const rows = new Map(), aliasIndex = new Map(), order = new Map();
-	let sequence = 0;
-	for (const [list, limited] of [[extra, !extraRich], [rich, false], [archives, false]]) for (const row of list) {
-		const key = durableId(row);
-		if (!key || !visibleSource(row)) continue;
-		const incoming = aliases(row);
-		let previousKey = rows.has(key) ? key : undefined;
-		if (previousKey === undefined) {
-			for (const alias of incoming) for (const candidate of aliasIndex.get(alias) || []) {
-				if (previousKey === undefined || order.get(candidate) < order.get(previousKey)) previousKey = candidate;
-			}
-		}
-		const previous = rows.get(previousKey), previousAliases = previous ? aliases(previous) : [];
-		for (const alias of previousAliases) {
-			const owners = aliasIndex.get(alias);
-			owners.delete(previousKey);
-			if (!owners.size) aliasIndex.delete(alias);
-		}
-		if (previousKey && previousKey !== key) { rows.delete(previousKey); order.delete(previousKey); }
-		const lineage = [...new Set([...previousAliases, ...incoming])];
-		if (!rows.has(key)) order.set(key, sequence++);
-		rows.set(key, { ...previous, ...row, _limited: limited, _lineage_ids: lineage });
-		for (const alias of lineage) {
-			if (!aliasIndex.has(alias)) aliasIndex.set(alias, new Set());
-			aliasIndex.get(alias).add(key);
-		}
-	}
-	const known = new Set([...rows.values()].flatMap(aliases)), byStoredId = new Map();
-	for (const item of live) {
-		if (!visibleSource(item) || !item.session_key) continue;
-		byStoredId.set(item.session_key, byStoredId.has(item.session_key) ? null : item);
-		if (known.has(item.session_key)) continue;
-		const row = { ...item, id: item.session_key, _limited: !knownWorkspace(item), _liveOnly: true };
-		rows.set(row.id, row); known.add(row.id);
-	}
-	return [...rows.values()].map(row => {
-		const runtime = byStoredId.get(row.resolved_id || row.id);
-		if (!runtime) return row;
-		const fields = {};
-		if (isEmptySession(row, [runtime]) && knownWorkspace(runtime) && runtime.project) Object.assign(fields, { cwd: runtime.cwd ?? null, project: runtime.project });
-		if (!knownProvider(row.provider) && knownProvider(runtime.provider)) fields.provider = runtime.provider;
-		return { ...row, ...fields };
-	});
-}
-
 test('a stored merge reused under successive live snapshots matches the unsplit merge, runtime fill-in and ambiguous runtimes included', () => {
-	let seed = 777;
-	const random = max => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % max; };
-	const statuses = ['idle', 'working', 'waiting', 'starting'], providers = [null, 'auto', 'anthropic', 'openai-codex'];
-	const rich = [{ id: 'fill', message_count: 0 }, { id: 'ambiguous', message_count: 0 }];
-	const extra = [{ id: 'older' }], archives = [{ id: 'archive', archived: true }];
-	const workspace = { cwd: '/project', project: { id: 'p' }, provider: 'anthropic' };
-	const runtimes = [{ session_key: 'fill', ...workspace }, { session_key: 'ambiguous', ...workspace },
-		{ session_key: 'ambiguous', provider: 'openai-codex' }, { session_key: 'new' }, { session_key: 'internal', source: 'cron' }];
-	assert.deepEqual(mergeRows(rich, extra, runtimes, true, archives), unsplit(rich, extra, runtimes, true, archives));
-	for (let run = 0; run < 120; run++) {
-		const sets = Array.from({ length: 3 }, () => Array.from({ length: 35 }, () => ({ id: `id${random(18)}`, _lineage_root_id: random(3) ? undefined : `id${random(18)}`,
-			_lineage_ids: Array.from({ length: random(3) }, () => `id${random(18)}`), ...(random(4) ? {} : { resolved_id: `id${random(18)}` }), title: `Version ${random(1000)}`,
-			source: random(10) ? 'desktop' : 'cron', archived: !!random(2), message_count: random(3), provider: providers[random(4)], ...(random(4) ? { cwd: `/p${random(3)}` } : {}) })));
-		const base = mergeStored(sets[0], sets[1], true, sets[2]), frozen = structuredClone(base);
-		for (let snapshot = 0; snapshot < 4; snapshot++) {
-			const live = Array.from({ length: random(7) }, () => ({ id: `rt${random(9)}`, session_key: `id${random(25)}`, source: random(8) ? 'desktop' : 'cron', status: statuses[random(4)],
-				message_count: random(2), provider: providers[random(4)], ...(random(3) ? {} : { cwd: null, project: { is_home: true } }), ...(random(5) ? {} : { cwd: `/p${random(3)}`, project: { id: 'p' } }) }));
-			assert.deepEqual(overlayLive(base, live), unsplit(sets[0], sets[1], live, true, sets[2]));
-			assert.deepEqual(base, frozen, 'an overlay never changes the stored merge it reads');
+	const rich = [{ id: 'fill', message_count: 0, provider: 'auto' }, { id: 'ambiguous', message_count: 0 }];
+	const extra = [{ id: 'older', message_count: 2 }];
+	const archives = [{ id: 'archive', archived: true, message_count: 3, cwd: '/old', project: { id: 'old' }, provider: 'anthropic' }];
+	const project = { id: 'p' }, secondProject = { id: 'p2' }, home = { is_home: true };
+	const workspace = { cwd: '/project', project, provider: 'anthropic' };
+	const otherWorkspace = { cwd: '/second', project: secondProject, provider: 'openai-codex' };
+	const base = mergeStored(rich, extra, true, archives), original = structuredClone(base);
+	const savedArchive = ['archive', '/old', { id: 'old' }, 'anthropic'];
+	const projectFields = rows => rows.map(row => [row.id, row.cwd, row.project, row.provider]);
+	for (const [label, live, expected] of [
+		['unique and conflicting runtimes', [
+			{ session_key: 'fill', ...workspace }, { session_key: 'ambiguous', ...workspace },
+			{ session_key: 'ambiguous', ...otherWorkspace }, { session_key: 'older', provider: 'openai-codex' },
+			{ session_key: 'new' }, { session_key: 'internal', source: 'cron' }
+		], [
+			['older', undefined, undefined, 'openai-codex'], ['fill', '/project', project, 'anthropic'],
+			['ambiguous', undefined, undefined, undefined], savedArchive, ['new', undefined, undefined, undefined]
+		]],
+		['changed workspace and provider', [
+			{ session_key: 'fill', ...otherWorkspace }, { session_key: 'ambiguous', cwd: null, project: home, provider: 'unknown' },
+			{ session_key: 'archive', ...otherWorkspace }
+		], [
+			['older', undefined, undefined, undefined], ['fill', '/second', secondProject, 'openai-codex'],
+			['ambiguous', null, home, undefined], savedArchive
+		]],
+		['no runtime', [], [
+			['older', undefined, undefined, undefined], ['fill', undefined, undefined, 'auto'],
+			['ambiguous', undefined, undefined, undefined], savedArchive
+		]]
+	]) {
+		const split = overlayLive(base, live);
+		assert.deepEqual(projectFields(split), expected, label);
+		assert.deepEqual(split, mergeRows(rich, extra, live, true, archives), label);
+		assert.deepEqual(base, original, `${label} must not change the reused stored merge`);
+		if (label === 'unique and conflicting runtimes') {
+			assert.equal(split.at(-1)._liveOnly, true);
+			assert.equal(split.at(-1)._limited, true);
 		}
 	}
 });

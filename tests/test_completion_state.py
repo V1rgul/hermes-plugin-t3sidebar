@@ -1,6 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-import ast
 import importlib.util
 import json
 from pathlib import Path
@@ -366,7 +365,7 @@ with socket.socket(fileno=int(sys.argv[4])) as gate:
 print(json.dumps([shared, store.record(sid, "turn-0"), store.record(sid, "turn-1")]))
 '''
 		def run(index, fd):
-			result = subprocess.run([sys.executable, "-c", source, str(ROOT / "completion_state.py"), str(self.path), str(index), str(fd)],
+			result = subprocess.run([sys.executable, "-I", "-S", "-c", source, str(ROOT / "completion_state.py"), str(self.path), str(index), str(fd)],
 									capture_output=True, text=True, timeout=60, check=True, pass_fds=(fd,))
 			return json.loads(result.stdout)
 		gate, peer = socket.socketpair()
@@ -399,20 +398,6 @@ print(json.dumps([shared, store.record(sid, "turn-0"), store.record(sid, "turn-1
 				*((f"process-{i}", turn) for i in range(2) for turn in ("turn-0", "turn-1")),
 			])
 			self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-
-	def test_ledger_is_stdlib_and_persists_only_identifiers_and_timestamp(self):
-		tree = ast.parse((ROOT / "completion_state.py").read_text())
-		imports = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
-		imports |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
-		self.assertTrue(imports <= sys.stdlib_module_names, imports)
-		self.producer.record("same", "turn-1")
-		client = self.client()
-		self.act(client, "ack_done", done_token="turn-1")
-		with closing(sqlite3.connect(self.path)) as connection:
-			for table, columns in (("session_completions", ["session_id", "done_at", "done_token"]),
-								   ("completion_receipts", ["session_id", "turn_id"])):
-				self.assertEqual([row[1] for row in connection.execute(f"PRAGMA table_info({table})")], columns)
-		self.assertEqual(backend.FlowState(sessions={}).completions, {})
 
 
 if __name__ == "__main__":

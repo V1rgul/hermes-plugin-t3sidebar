@@ -107,7 +107,7 @@ class SessionStats(unittest.TestCase):
 
 	def test_existence_is_checked_without_the_full_record_by_exact_id(self):
 		with closing(native_fixture(self.db_path)) as db:
-			db.create_session("present", "desktop", system_prompt="private-prompt " * 20000)
+			db.create_session("present", "desktop", system_prompt="private-prompt")
 			db.create_session("present-longer", "desktop")
 			db.update_token_counts("present", input_tokens=3, output_tokens=4, model="fixture", absolute=True)
 		with patch.object(NativeStore, "get_session", side_effect=AssertionError("full record read")):

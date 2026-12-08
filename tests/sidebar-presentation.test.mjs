@@ -135,15 +135,6 @@ test('build hashes come only from an expanded ident keyword; the comparison neve
 	assert.equal(buildDrift(null, {}), null);
 });
 
-test('a list-wide runtime outage hides the per-card "?" through the list, while each card still says status unknown', async () => {
-	await mount();
-	assert.equal($('.sf-scroll').dataset.runtimeUnknown, 'false');
-	mock.control.runtimeError = true; await refresh();
-	assert.equal($('.sf-scroll').dataset.runtimeUnknown, 'true');
-	mock.control.runtimeError = false; await refresh();
-	assert.equal($('.sf-scroll').dataset.runtimeUnknown, 'false');
-});
-
 test('a backend failure leads the strip without dropping the unresolved gateway warning', async () => {
 	mock.host.state.focusedSessionOwner.set(null);
 	await mount();

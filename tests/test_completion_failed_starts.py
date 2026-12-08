@@ -21,6 +21,7 @@ class FailedStartOrderingTests(unittest.TestCase):
 	begin = base.CompletionHookTests.begin
 	end = base.CompletionHookTests.end
 	markers = base.CompletionHookTests.markers
+	runs = base.CompletionHookTests.runs
 
 	def acknowledge(self, token):
 		with closing(sqlite3.connect(self.ledger_path)) as connection:
@@ -33,9 +34,11 @@ class FailedStartOrderingTests(unittest.TestCase):
 	def test_failed_start_of_the_older_turn_does_not_mark_the_running_turn_done(self):
 		with self.unwritable_start():
 			self.begin(turn="first")
+		self.assertEqual(self.runs(), {})
 		self.begin(turn="second")
 		self.end(turn="first")
 		self.assertEqual(self.markers(), {})
+		self.assertIsNone(self.runs()["human"]["ended_at"])
 		self.end(turn="second")
 		self.assertEqual(self.markers()["human"]["done_token"], "second")
 
@@ -62,6 +65,7 @@ class FailedStartOrderingTests(unittest.TestCase):
 		with self.unwritable_start():
 			self.begin(turn="first")
 			self.begin(turn="second")
+		self.assertEqual(self.runs(), {})
 		self.end(turn="first")
 		self.assertEqual(self.markers(), {})
 		self.end(turn="second")

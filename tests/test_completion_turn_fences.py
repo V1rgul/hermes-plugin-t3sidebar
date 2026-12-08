@@ -38,8 +38,13 @@ class TurnFenceTests(unittest.TestCase):
 
 	def test_late_end_of_a_superseded_turn_cannot_replace_the_newer_completion(self):
 		self.begin(turn="first")
-		self.begin(turn="second")
-		self.end(turn="second")
+		# The observers share the ledger but not their in-memory turn order.
+		other = hooks.CompletionObserver(self.observer.home)
+		self.addCleanup(other.close)
+		newer = self.payload(turn="second")
+		other.on_pre_llm_call(**newer)
+		other.on_session_end(**newer, completed=True, failed=False, interrupted=False)
+		self.assertEqual(self.markers()["human"]["done_token"], "second")
 		self.end(turn="first")
 		self.assertEqual(self.markers()["human"]["done_token"], "second")
 

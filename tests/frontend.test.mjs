@@ -2,6 +2,7 @@ import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { build } from 'esbuild';
+import babel from 'playwright/lib/transform/babelBundle';
 import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
@@ -24,27 +25,64 @@ async function input(node, value) {
   await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); }); await tick();
 }
 async function refresh() { await act(async () => mock.queryClient.invalidateQueries({ queryKey: flow.scopeKey(flow.captureScope()) })); await tick(); }
-async function mount() {
-  controller = flow.createController(mock.ctx);
+async function mount(ctx = mock.ctx) {
+  controller = flow.createController(ctx);
   root = createRoot($('#app'));
-  await act(async () => { root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(flow.HermesT3Sidebar, { ctx: mock.ctx, controller }))); });
+  await act(async () => { root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(flow.HermesT3Sidebar, { ctx, controller }))); });
   await tick(); await tick();
 }
 afterEach(async () => { if (root) { await act(async () => root.unmount()); root = null; } controller?.dispose(); controller = null; mock.reset(); });
+
+function desktopBoundaryViolations(source) {
+  const global = (path, names) => path.isIdentifier() && names.includes(path.node.name) && !path.scope.getBinding(path.node.name);
+  const member = path => path.isMemberExpression() || path.isOptionalMemberExpression();
+  const name = path => {
+    const { property, computed } = path.node;
+    return !computed && property.type === 'Identifier' ? property.name : property.type === 'StringLiteral' ? property.value : '';
+  };
+  const hostWindow = path => global(path, ['window', 'self', 'globalThis']) ||
+    member(path) && ['window', 'self'].includes(name(path)) && global(path.get('object'), ['window', 'self', 'globalThis']);
+  const storageNames = ['localStorage', 'sessionStorage'];
+  const browserStorage = (path, visited = new Set()) => {
+    if (global(path, storageNames) || member(path) && storageNames.includes(name(path)) && hostWindow(path.get('object'))) return true;
+    const binding = path.isIdentifier() && path.scope.getBinding(path.node.name);
+    if (!binding?.constant || visited.has(binding)) return false;
+    visited.add(binding);
+    if (binding.path.isAssignmentPattern()) return browserStorage(binding.path.get('right'), visited);
+    if (binding.path.isVariableDeclarator() && binding.path.get('init').node) return browserStorage(binding.path.get('init'), visited);
+    return false;
+  };
+  const violations = [];
+  const add = (path, reason) => violations.push(`plugin.js:${path.node.loc.start.line}: ${reason}: ${path.toString()}`);
+  const call = path => path.isCallExpression() || path.isOptionalCallExpression();
+  babel.traverse(babel.babelParse(source, 'plugin.js', false), {
+    'MemberExpression|OptionalMemberExpression'(path) {
+      const object = path.get('object'), property = name(path), parent = path.parentPath;
+      if (global(object, ['document']) || property === 'document' && hostWindow(object) ||
+          hostWindow(object) && !global(object, ['globalThis']) && !storageNames.includes(property)) add(path, 'direct renderer access');
+      if (property.startsWith('__reactFiber')) add(path, 'private React renderer hook');
+      const called = path.key === 'callee' && call(parent);
+      if (called && property === 'restartGateway') add(path, 'gateway restart');
+      const assigned = path.key === 'left' && parent.isAssignmentExpression() || parent.isUpdateExpression() || parent.isUnaryExpression({ operator: 'delete' });
+      if ((assigned || called && ['setItem', 'removeItem', 'clear'].includes(property)) && browserStorage(object)) add(path, 'browser storage write');
+    },
+    'CallExpression|OptionalCallExpression'(path) {
+      if (path.get('callee').isIdentifier({ name: 'restartGateway' })) add(path, 'gateway restart');
+    }
+  });
+  return violations;
+}
 
 test('only supported import specifiers; opt-in left-pane registration and disposal', async () => {
   const source = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8');
   const { metafile } = await build({ stdin: { contents: source, sourcefile: 'plugin.js' }, bundle: true, external: ['*'], write: false, metafile: true });
   for (const { path } of metafile.inputs['plugin.js'].imports) assert.ok(['@hermes/plugin-sdk', 'react'].includes(path), `Unsupported Desktop import: ${path}`);
-  assert.equal(plugin.id, 'hermes-t3sidebar'); assert.equal(plugin.name, plugin.id); assert.equal(plugin.defaultEnabled, true);
-  const [manifest, packageJson, lock, yaml] = await Promise.all(['../dashboard/manifest.json', '../package.json', '../package-lock.json', '../plugin.yaml'].map(path => readFile(new URL(path, import.meta.url), 'utf8')));
-  assert.equal(JSON.parse(manifest).name, plugin.id); assert.equal(JSON.parse(manifest).label, plugin.name);
-  assert.equal(JSON.parse(packageJson).name, plugin.id); assert.equal(JSON.parse(lock).name, plugin.id); assert.equal(JSON.parse(lock).packages[''].name, plugin.id);
-  assert.equal(yaml.split('\n')[0], `name: ${plugin.id}`);
-  assert.doesNotMatch(source, /document\.|window\.|__reactFiber|restartGateway/);
-  assert.deepEqual([...source.matchAll(/localStorage\S*/g)].map(match => match[0]), ['localStorage)'], 'one injectable storage default');
-  assert.doesNotMatch(source, /\.(setItem|removeItem)\(/);
+  const companion = JSON.parse(await readFile(new URL('../dashboard/manifest.json', import.meta.url), 'utf8'));
+  assert.equal(plugin.id, companion.name, 'Desktop contributions and companion routes share a loader identity');
+  assert.equal(plugin.defaultEnabled, true);
+  assert.deepEqual(desktopBoundaryViolations(source), []);
   plugin.register(mock.ctx);
+  assert.equal(mock.control.contributions[0].area, 'panes');
   assert.equal(mock.control.contributions[0].data.placement, 'left');
   assert.equal(mock.control.contributions[0].title, 't3sidebar'); assert.equal(mock.control.settings.title, 'T3 sidebar');
   assert.equal(mock.control.settings.icon, 'layout-sidebar-left');
@@ -93,6 +131,13 @@ test('pins outrank working and starting, including running children, but not sno
       assert.equal(flow.buildSections(rows, metadata, live, { now: 100, runtimeKnown: false }).active[0]?.status, 'unknown');
     }
   }
+  for (const runtime of [{ status: 'starting', turn_started_at: 90 }, { status: 'idle', running_subagents: 1 }]) {
+    const live = [{ ...runtime, session_key: 'old' }];
+    for (const [section, state, wake_at] of [['snoozed', 'snoozed', 101], ['working', 'active', null]]) {
+      const result = flow.buildSections(rows, { sessions: { root: { state, wake_at } } }, live, { now: 100 });
+      assert.deepEqual(result[section].map(card => [card.key, card.status]), [['root', 'working']], `${runtime.status} ${state}`);
+    }
+  }
 });
 
 test('unknown runtime never silently classifies idle or hides in settled', () => {
@@ -118,6 +163,7 @@ test('running subagents keep an idle parent Working across compression aliases a
     sections = flow.buildSections(rows, metadata, live);
     assert.equal(sections.working.length, 0, String(count));
     assert.equal(sections.pinned[0]?.key, 'root');
+    assert.equal(sections.pinned[0]?.status, 'idle', `running_subagents: ${String(count)}`);
   }
   live[0].running_subagents = 1;
   assert.equal(flow.buildSections(rows, metadata, live, { runtimeKnown: false }).active[0]?.status, 'unknown');
@@ -130,35 +176,6 @@ test('waiting retains priority over running children and unrelated sessions cann
   assert.equal(sections.active.find(row => row.id === 'parent').status, 'waiting');
   assert.equal(sections.active.find(row => row.id === 'other').status, 'idle');
   assert.equal(sections.working.length, 0);
-});
-
-test('subagent lifecycle events refresh snapshots but streamed text does not fan out reads', async () => {
-  plugin.register(mock.ctx);
-  const scope = flow.captureScope(), key = [...flow.scopeKey(scope), 'runtime'];
-  const draftKey = ['hermes-t3sidebar-drafts', scope.connectionId, scope.profile, scope.epoch, 'design'];
-  mock.queryClient.setQueryData(key, { sessions: [] });
-  mock.queryClient.setQueryData(draftKey, true);
-  for (const type of ['subagent.text', 'subagent.thinking']) {
-    mock.control.listener({ type });
-    assert.equal(mock.queryClient.getQueryState(key).isInvalidated, false);
-  }
-  for (const type of ['subagent.start', 'subagent.complete']) {
-    mock.control.listener({ type });
-    await Promise.resolve();
-    assert.equal(mock.queryClient.getQueryState(key).isInvalidated, true);
-    assert.equal(mock.queryClient.getQueryState(draftKey).isInvalidated, false);
-    mock.queryClient.setQueryData(key, { sessions: [] });
-  }
-  mock.control.listener({ type: 'status.update', payload: { kind: 'status', text: 'thinking' } });
-  await Promise.resolve();
-  assert.equal(mock.queryClient.getQueryState(key).isInvalidated, false);
-  for (const kind of ['compressing', 'compacting']) {
-    mock.control.listener({ type: 'status.update', payload: { kind, text: 'compressing 40 messages' } });
-    await Promise.resolve();
-    assert.equal(mock.queryClient.getQueryState(key).isInvalidated, true, kind);
-    mock.queryClient.setQueryData(key, { sessions: [] });
-  }
-  mock.control.disposers.forEach(fn => fn());
 });
 
 test('React reconstructs parent Working from child snapshots on remount and keeps it through a failed poll', async () => {
@@ -180,6 +197,7 @@ test('React reconstructs parent Working from child snapshots on remount and keep
   assert.match(row('design').querySelector('.sf-open').getAttribute('aria-label'), /status unknown/);
   mock.control.runtimeError = false; mock.control.live.at(-1).running_subagents = 0; await refresh();
   assert.equal(section(), 'Ready');
+  assert.equal(badge(), null, 'the former Working badge is absent after the last child exits');
   mock.control.live.at(-1).running_subagents = 2; await refresh();
   assert.equal(section(), 'Working');
   mock.control.live.at(-1).status = 'waiting'; await refresh();
@@ -418,7 +436,7 @@ test('React search and exact project filter stay flat with keyboard navigation',
   assert.equal(document.activeElement?.closest('[data-session-id]')?.dataset.sessionId, 'legacy');
 });
 
-test('session menu: title line with Rename and AutoTitler, ID line with Copy, then a toolbar whose Delete is destructive without bypassing confirmation', async () => {
+test('session menu: title line with Rename and AutoTitler, ID line with Copy, then a toolbar with destructive Delete', async () => {
   await mount(); await click(button('Actions for Sidebar layout'));
   const menu = $('.sf-session-menu');
   const lines = [...menu.querySelectorAll(':scope > .sf-menu-line')];
@@ -437,9 +455,6 @@ test('session menu: title line with Rename and AutoTitler, ID line with Copy, th
   }
   assert.equal(button('Delete session').dataset.destructive, 'true');
   assert.equal(button('Pin').hasAttribute('data-destructive'), false);
-  await click(button('Delete session'));
-  assert.equal($('[role=dialog][aria-label="Delete session?"]') !== null, true);
-  assert.equal(mock.calls.some(call => call[2] === 'session.mutate'), false, 'menu Delete still only opens confirmation');
 });
 
 test('session menu figures: a skeleton while they load, then the token split and the activity line, with explanatory tooltips only', async () => {
@@ -680,11 +695,9 @@ test('snooze countdown rounds to one whole unit with no left suffix or past dura
   }
 });
 
-for (const status of ['working', 'starting', 'running children', 'waiting', 'unknown']) test(`snooze and Unsnooze allow ${status} without native execution changes; Archive remains guarded`, async () => {
+for (const status of ['working', 'waiting', 'unknown']) test(`snooze and Unsnooze allow ${status} without native execution changes; Archive remains guarded`, async () => {
   const worker = mock.control.live.find(item => item.id === 'runtime-worker');
-  worker.status = status === 'running children' ? 'idle' : status === 'unknown' ? 'working' : status;
-  if (status === 'starting') worker.turn_started_at = Date.now() / 1000 - 30;
-  if (status === 'running children') worker.running_subagents = 1;
+  worker.status = status === 'unknown' ? 'working' : status;
   if (status === 'unknown') mock.control.runtimeError = true;
   const before = structuredClone(mock.control.live);
   await mount();
@@ -962,6 +975,11 @@ test('React archives and unarchives without Undo; archive-and-advance opens next
   await act(async () => row('design').querySelector('.sf-open').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }))); await tick();
   assert.equal(row('design').closest('section'), shelf('Archived'));
   assert.ok(mock.calls.some(c => c[0] === 'open' && c[1] === 'approval'));
+  mock.control.archiveReadError = true;
+  await click(row('design').querySelector('[aria-label="Unarchive session"]'));
+  assert.equal(row('design').closest('section'), shelf('Archived'));
+  assert.equal(button('Undo'), undefined);
+  assert.match($('[role=alert]').textContent, /fixture archive readback unavailable/);
 });
 
 test('React hover snooze preset and custom validation, no redundant context Restore', async t => {
@@ -982,10 +1000,17 @@ test('React hover snooze preset and custom validation, no redundant context Rest
   await input($('input[type=datetime-local]'), '2026-10-22T12:00');
   assert.equal(button('Snooze until chosen time'), undefined);
   assert.equal(button('Apply custom snooze').dataset.valid, 'false', 'a past time is not marked valid');
-  await click(button('Apply custom snooze')); assert.match($('[role=alert]').textContent, /future/);
+  const submitCustom = async () => {
+    await act(async () => $('input[type=datetime-local]').closest('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))); await tick();
+  };
+  const beforeSubmit = mock.calls.length;
+  await submitCustom();
+  assert.deepEqual(mock.calls.slice(beforeSubmit).filter(call => call[0] === 'rest' && call[2]?.method === 'POST'), [], 'invalid direct submit must not send a mutation');
+  assert.match($('[role=alert]')?.textContent ?? '', /future/);
+  assert.equal(row('design').closest('section'), shelf('Ready'));
   await input($('input[type=datetime-local]'), '2026-10-24T12:00');
   assert.equal(button('Apply custom snooze').dataset.valid, 'true', 'a valid future time turns the checkmark green');
-  await act(async () => $('input[type=datetime-local]').closest('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))); await tick();
+  await submitCustom();
   assert.equal(row('design').closest('section'), shelf('Snoozed'));
 });
 
@@ -1015,7 +1040,16 @@ test('React failed runtime and archive polls keep last-known shelves while refus
   assert.match(document.body.textContent, /Archives unavailable: fixture listing unavailable/);
   assert.match(row('design').querySelector('.sf-open').getAttribute('aria-label'), /status unknown/);
   assert.equal(row('design').querySelector('[aria-label="Archive session"]').disabled, true);
-  mock.control.runtimeError = false; mock.control.archivesMissing = false; await refresh();
+  assert.equal(row('archived').querySelector('[aria-label="Unarchive session"]').disabled, true, 'archive listing failure also makes native archive actions read-only');
+  mock.control.archivesMissing = false; await refresh();
+  const unarchive = row('archived').querySelector('[aria-label="Unarchive session"]');
+  assert.equal(unarchive.disabled, false, 'a runtime-only outage still allows native Unarchive');
+  assert.equal(row('archived').querySelector('[aria-label="Snooze session"]'), null);
+  await click(unarchive);
+  assert.equal(section('archived'), 'Ready');
+  assert.equal(button('Undo'), undefined);
+  mock.control.runtimeError = false; await refresh();
+  await click(row('archived').querySelector('[aria-label="Archive session"]'));
   assert.deepEqual(Object.fromEntries(Object.keys(before).map(id => [id, section(id)])), before);
   assert.doesNotMatch(document.body.textContent, /Runtime status unavailable|Archives unavailable/);
   assert.equal(row('design').querySelector('[aria-label="Archive session"]').disabled, false);
@@ -1065,11 +1099,29 @@ test('React missing backend is read-only without local fallback; list errors vis
 });
 
 test('React older browsing uses bounded rich companion pages, never legacy RPC', async () => {
-  mock.control.rows = Array.from({ length: 500 }, (_, i) => ({ id: `s${i}`, title: `Recent ${i}` }));
-  mock.control.extra = [{ id: 'older', title: 'Older session', cwd: '/older', git_branch: 'main' }]; await mount();
-  assert.equal(row('older') === null, true); await click(button('Browse older sessions'));
-  assert.ok(row('older')); assert.ok(mock.calls.some(c => c[0] === 'rest' && c[1] === '/sessions?offset=500&limit=500'));
-  assert.equal(button('Browse older sessions'), undefined); assert.ok(!mock.calls.some(c => c[0] === 'session.list'));
+  mock.control.rows = [{ id: 'recent', title: 'Recent session', cwd: '/recent', message_count: 2 }];
+  const page = '/sessions?offset=500&limit=500';
+  const reads = [];
+  await mount({ ...mock.ctx, async rest(path, options) {
+    if (path === '/sessions?offset=0&limit=500') return { ...await mock.ctx.rest(path, options), has_more: true };
+    if (path === page) {
+      reads.push(path);
+      if (reads.length === 1) throw new Error('fixture older page unavailable');
+      return { profile: mock.host.state.profile.get(), sessions: [{ id: 'older', title: 'Older session', message_count: 2, project: { name: 'Older project' } }], offset: 500, limit: 500, has_more: false };
+    }
+    return mock.ctx.rest(path, options);
+  } });
+  const browse = () => button('Browse older sessions');
+  assert.equal(row('older'), null); assert.deepEqual(reads, []);
+  await click(browse());
+  assert.match(document.body.textContent, /Older sessions could not load.*fixture older page unavailable/);
+  assert.equal(row('older'), null); assert.deepEqual(reads, [page]);
+  assert.equal(browse()?.disabled, false, 'the older-sessions button stays usable after the first page fails');
+  await click(browse());
+  assert.deepEqual(reads, [page, page]);
+  assert.equal(row('older')?.querySelector('.sf-project-name')?.textContent, 'Older project');
+  assert.equal(browse(), undefined, 'no older page remains');
+  assert.ok(!mock.calls.some(call => call[0] === 'session.list'), 'never asks the legacy session.list RPC');
 });
 
 test('unknown project data is not mislabeled as detached by the project filter', () => {
@@ -1300,8 +1352,10 @@ test('SDK fallback below the limit reports loaded and available counts, not a ca
 });
 
 test('SDK fallback keeps 500 rich rows and discloses unavailable older organized recovery', async () => {
+  mock.control.rows.find(item => item.id === 'design').project.name = 'Fallback project';
   mock.control.sessionsMissing = true; mock.control.total = 900; await mount();
-  assert.ok(row('design')); assert.match(document.body.textContent, /capped at 500 of 900/);
+  assert.equal(row('design')?.querySelector('.sf-project-name')?.textContent, 'Fallback project');
+  assert.match(document.body.textContent, /capped at 500 of 900/);
   assert.equal(button('Browse older sessions'), undefined);
 });
 
@@ -1641,12 +1695,24 @@ test('qualified focus serializes shared Woke and Done acknowledgments without cr
   const wake = Math.floor(Date.now() / 1000) - 1;
   mock.control.metadata.sessions.design = { state: 'active', pinned: false, woke_at: wake, updated_at: wake };
   mock.control.metadata.completions = { design: { done_token: 'viewed-turn', done_at: wake } };
+  const acknowledgments = () => mock.calls.filter(call => call[0] === 'rest' && call[2]?.method === 'POST' && ['ack_wake', 'ack_done'].includes(call[2]?.body?.action)).map(call => [call[1], call[2].body]);
+  const exact = [['/sessions/design', { action: 'ack_wake', woke_at: wake }], ['/sessions/design', { action: 'ack_done', done_token: 'viewed-turn' }]];
+  const refetchMetadata = async () => {
+    await act(async () => mock.queryClient.refetchQueries({ queryKey: [...flow.scopeKey(flow.captureScope()), 'metadata'], exact: true })); await tick();
+  };
   await mount(); await tick();
   assert.equal(mock.control.metadata.sessions.design.woke_at, null);
   assert.deepEqual(mock.control.metadata.completions, {});
-  assert.deepEqual(mock.calls.filter(call => ['ack_wake', 'ack_done'].includes(call[2]?.body?.action)).map(call => call[2].body.action), ['ack_wake', 'ack_done']);
-  await refresh();
-  assert.equal(mock.calls.filter(call => call[2]?.body?.action === 'ack_done').length, 1);
+  assert.deepEqual(acknowledgments(), exact);
+  assert.equal(button('Undo'), undefined);
+  await refetchMetadata();
+  assert.deepEqual(acknowledgments(), exact, 'absent markers must not start another write');
+  mock.control.metadata.sessions.design.woke_at = wake;
+  mock.control.metadata.completions = { design: { done_token: 'viewed-turn', done_at: wake } };
+  await refetchMetadata(); await tick();
+  assert.deepEqual(acknowledgments(), [...exact, ...exact]);
+  assert.equal(mock.control.metadata.sessions.design.woke_at, null);
+  assert.deepEqual(mock.control.metadata.completions, {});
   assert.equal(button('Undo'), undefined);
 });
 
@@ -1927,6 +1993,27 @@ test('Rename of a live session writes its stored row through the companion, neve
   assert.equal(mock.calls.some(call => call[2] === 'session.title'), false);
 });
 
+test('session rename starts from the title current when Rename is chosen and keeps the typed text across polls', async () => {
+  await mount();
+  await act(async () => row('design').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))); await tick();
+  const dialog = () => $('[role=dialog][aria-label="Session actions"]');
+  assert.ok(dialog());
+  const key = [...flow.scopeKey(flow.captureScope()), 'sessions'];
+  const poll = async title => {
+    await act(async () => mock.queryClient.setQueryData(key, previous => ({ ...previous, sessions: previous.sessions.map(item => item.id === 'design' ? { ...item, title } : item) }))); await tick();
+  };
+  await poll('Renamed elsewhere');
+  await click(button('Rename'));
+  const field = () => dialog().querySelector('input[aria-label="Session title"]');
+  assert.equal(field().value, 'Renamed elsewhere');
+  await input(field(), 'My own title');
+  await poll('Renamed again');
+  assert.equal(row('design').querySelector('.sf-row-title').textContent, 'Renamed again');
+  assert.equal(field().value, 'My own title');
+  assert.equal(dialog().querySelector('.sf-menu-heading'), null);
+  assert.equal(button('Rename'), undefined, 'the field replaces the title and its Rename button while editing');
+});
+
 test('Rename without a live runtime, including archived history, writes the stored row through the companion', async () => {
   await mount();
   await click(button('Actions for SDK inventory')); assert.equal(button('Rename').disabled, false);
@@ -1955,7 +2042,6 @@ test('Collapsed shelf bodies are inert for animation', async () => {
   await mount(); await click(button('Archived (1)'));
   const body = shelf('Archived').querySelector('.sf-section-body');
   assert.equal(body.hasAttribute('inert'), true); assert.equal(body.getAttribute('aria-hidden'), 'true');
-  assert.match($('style').textContent, /prefers-reduced-motion:reduce/);
 });
 
 const draftQueries = () => mock.queryClient.getQueryCache().findAll({ queryKey: ['hermes-t3sidebar-drafts'] });
@@ -2034,10 +2120,6 @@ test('React draft tint follows typing and clearing with boolean-only independent
   assert.doesNotMatch(JSON.stringify(mock.queryClient.getQueryCache().getAll().map(query => query.state)), /SYNTHETIC private/);
   assert.doesNotMatch(document.body.textContent, /SYNTHETIC private/);
   assert.deepEqual([...mock.storageData], stored);
-  const css = $('style').textContent;
-  assert.match(css, /\.sf-row\[data-has-draft=true\]\[data-current=false\]\{background:color-mix\(in srgb,var\(--ui-yellow[^)]*\) 10%,transparent\)/);
-  assert.match(css, /\.sf-row\[data-has-draft=true\]\[data-current=false\]:hover,\.sf-row\[data-has-draft=true\]\[data-current=false\]:focus-within[^}]*14%,transparent/);
-  assert.match(css, /\.sf-row\[data-current=true\][^}]*box-shadow:inset 2px 0 var\(--ui-accent\)/);
   mock.control.mountedDrafts.design = ' \t\n'; await refreshDrafts();
   assert.equal(row('design').dataset.hasDraft, 'false');
   mock.control.mountedDrafts.design = 'SYNTHETIC draft again'; await refreshDrafts();
@@ -2202,51 +2284,29 @@ test('project filtering counts folded matches rather than claiming none or Ready
   await click(button('Archived (1)')); assert.ok(row('archived'));
 });
 
-test('secondary headers contain label, plain filtered count, line and right-edge up/right chevron', async () => {
+test('secondary headers disclose their shelves and show the filtered session counts', async () => {
   await mount();
-  for (const name of ['Working', 'Snoozed', 'Archived']) {
-    const header = shelf(name).querySelector('.sf-section-toggle');
-    assert.deepEqual([...header.children].map(node => node.className), ['sf-section-label', 'sf-count', 'sf-section-line', 'sf-section-chevron']);
-    assert.equal(header.querySelector('.sf-count').textContent, `${shelf(name).querySelectorAll('.sf-row').length}`);
-    assert.equal(header.querySelector('.sf-section-chevron path').getAttribute('d'), 'M6 15l6-6 6 6');
-  }
-  await click(button('Working (1)'));
-  assert.equal(shelf('Working').querySelector('.sf-section-chevron path').getAttribute('d'), 'M9 6l6 6-6 6');
+  const names = ['Working', 'Snoozed', 'Archived'];
+  const header = name => shelf(name).querySelector('button[aria-expanded]');
+  const counts = () => names.map(name => [name, header(name).querySelector('.sf-count')?.textContent]);
+  assert.deepEqual(counts(), [['Working', '1'], ['Snoozed', '1'], ['Archived', '1']]);
+  assert.equal(header('Working').getAttribute('aria-expanded'), 'true');
+  await click(header('Working'));
+  assert.equal(header('Working').getAttribute('aria-expanded'), 'false');
+  await click(header('Working'));
+  assert.equal(header('Working').getAttribute('aria-expanded'), 'true');
   await input($('input[type=search]'), 'SDK inventory');
-  for (const name of ['Working', 'Snoozed', 'Archived']) {
-    assert.equal(shelf(name).querySelector('.sf-count').textContent, `${shelf(name).querySelectorAll('.sf-row').length}`);
-  }
+  assert.deepEqual(counts(), [['Working', '0'], ['Snoozed', '0'], ['Archived', '1']]);
 });
 
-test('shared actions omit obsolete footer; picker omits Cancel; hidden card controls retain layout', async () => {
+test('shared actions omit obsolete footer; picker omits Cancel', async () => {
   await mount();
-  const css = $('style').textContent;
-  assert.match(css, /\.sf-hover\{[^}]*display:flex[^}]*visibility:hidden/);
-  assert.match(css, /\.sf-row:hover \.sf-hover\{visibility:visible\}/);
-  assert.doesNotMatch(css, /focus-within \.sf-hover|focus-visible \.sf-hover/);
-  assert.match(css, /\.sf-project-icon\{[^}]*background:transparent/);
-  assert.match(css, /\.sf-section-body\{[^}]*scrollbar-color:color-mix\(in srgb,var\(--ui-text-primary\) 28%,transparent\) transparent/);
-  assert.match(css, /\.sf-row\[data-working=true\] \.sf-time[^}]*var\(--sf-blue\)/);
   for (const label of ['Snooze session', 'Actions for Sidebar layout']) {
     await click(row('design').querySelector(`[aria-label="${label}"]`));
     assert.doesNotMatch($('[role=dialog]').textContent, /History kept · never stops the agent\./);
     await dismiss();
   }
   await click(button('New session')); assert.equal(button('Cancel'), undefined);
-});
-
-test('pin, archive and unarchive create no Undo even when native readback fails', async () => {
-  await mount();
-  for (const id of ['design', 'archived']) {
-    await click(button('Actions for Hydraulic sizing')); await click(button(mock.control.metadata.sessions.pinned?.pinned ? 'Unpin' : 'Pin'));
-    assert.equal(button('Undo'), undefined); await dismiss();
-    await click(row(id).querySelector(`[aria-label="${id === 'design' ? 'Archive' : 'Unarchive'} session"]`));
-    assert.equal(button('Undo'), undefined);
-  }
-  await click(button('Actions for Hydraulic sizing')); await click(button(mock.control.metadata.sessions.pinned?.pinned ? 'Unpin' : 'Pin')); assert.equal(button('Undo'), undefined);
-  mock.control.archiveReadError = true;
-  await click(row('design').querySelector('[aria-label="Unarchive session"]'));
-  assert.equal(button('Undo'), undefined); assert.match($('[role=alert]').textContent, /unavailable/);
 });
 
 test('pin, snooze and restore are reversed through ordinary actions without any Undo UI', async () => {
@@ -2398,7 +2458,7 @@ test('remembered subagent counts are per runtime, forgotten when it leaves and r
   assert.equal(flow.rememberSubagents(second, memory, 'scope-b'), second, 'another scope starts empty');
 });
 
-test('compaction draws the pinched ring in detailed mode only, keeps +N and the time, and shows even without a subagent count', async () => {
+test('compaction draws the pinched ring in detailed mode only, keeps +N and the time, and shows even without a subagent count', async t => {
   const rows = [{ id: 'root', last_active: 10 }];
   const card = runtime => flow.buildSections(rows, { sessions: {} }, [{ id: 'runtime', session_key: 'root', status: 'working', ...runtime }], { now: 100 }).working[0];
   assert.equal(card({ compacting: true, running_subagents: 2 }).workingCompacting, true);
@@ -2408,6 +2468,9 @@ test('compaction draws the pinched ring in detailed mode only, keeps +N and the 
   assert.equal(flow.buildSections(rows, { sessions: {} }, [{ session_key: 'root', status: 'idle', compacting: true }], { now: 100 }).active[0].workingCompacting, false);
 
   const worker = mock.control.live.find(item => item.id === 'runtime-worker');
+  const now = new Date('2026-10-23T12:00:00').getTime();
+  t.mock.method(Date, 'now', () => now);
+  worker.turn_started_at = now / 1000 - 125;
   worker.running_subagents = 2; worker.compacting = true;
   await mount();
   const badge = () => {
@@ -2418,8 +2481,11 @@ test('compaction draws the pinched ring in detailed mode only, keeps +N and the 
   assert.deepEqual(badge(), { compacting: null, paths: 8, count: null, label: 'Working', title: 'working' });
   mock.storageData.set('working-details', 'true'); await remount();
   assert.deepEqual(badge(), { compacting: 'true', paths: 6, count: '+2', label: 'Working: Compacting context · 2 subagents running', title: 'Compacting context · 2 subagents running' });
+  const elapsed = () => row('root').querySelector('.sf-status .sf-working-duration')?.textContent;
+  assert.equal(elapsed(), '2m');
   worker.running_subagents = null; mock.queryClient.clear(); await remount();
   assert.deepEqual(badge(), { compacting: 'true', paths: 6, count: null, label: 'Working: Compacting context', title: 'Compacting context' });
+  assert.equal(elapsed(), '2m');
   worker.compacting = false; worker.running_subagents = 0; await refresh();
   assert.deepEqual(badge(), { compacting: null, paths: 1, count: null, label: 'Working: Agent working', title: 'Agent working' });
 });

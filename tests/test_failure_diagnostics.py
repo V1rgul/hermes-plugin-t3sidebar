@@ -75,11 +75,6 @@ class SubagentDiagnostics(unittest.TestCase):
 
 
 class BackendDiagnostics(unittest.TestCase):
-	def test_failed_standalone_count_stays_unknown_and_names_its_class(self):
-		with self.assertLogs(backend.__name__, "DEBUG") as logs:
-			self.assertIsNone(backend.standalone_subagent_count(None, {}, None, None, None))
-		self.assertEqual([record.getMessage() for record in logs.records], ["Running subagent count unavailable (TypeError)"])
-
 	def test_failed_sampler_start_never_fails_the_runtime_poll_and_names_its_class(self):
 		temp = tempfile.TemporaryDirectory(prefix="hermes-t3sidebar-diagnostics-")
 		self.addCleanup(temp.cleanup)

@@ -42,13 +42,23 @@ for (const [transport, message] of Object.entries(REFUSALS)) test(`the companion
 });
 
 test('other write failures keep their own message', async () => {
-	for (const message of ['409: {"detail":"another_conflict"}', '503: {"detail":"native_archive_state_unavailable"}', 'fixture metadata write failed']) {
+	for (const message of [
+		'409: {"detail":"another_conflict"}',
+		'503: {"detail":"native_archive_state_unavailable"}',
+		'fixture metadata write failed',
+		'409: {"detail":"not_native_session_archived"}',
+		'409: {"detail":"another_conflict","diagnostic":"native_session_archived"}',
+		'Error invoking remote method \'hermes:api\': Error: 409: {"detail":"native_session_archived_soon"}',
+		'409: native_session_archived',
+		'503: {"detail":"native_session_archived"}'
+	]) {
 		mock.reset();
 		const controller = controllerWith(async (path, options) => {
 			if (options?.method === 'POST') throw new Error(message);
 			return mock.ctx.rest(path, options);
 		});
-		await assert.rejects(controller.mutate(captureScope(), 'design', { action: 'pin' }), error => error.message === message);
-		controller.dispose();
+		try {
+			await assert.rejects(controller.mutate(captureScope(), 'design', { action: 'pin' }), { message });
+		} finally { controller.dispose(); }
 	}
 });

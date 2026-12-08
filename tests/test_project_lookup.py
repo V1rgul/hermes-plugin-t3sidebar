@@ -1,4 +1,5 @@
 
+import importlib
 import ntpath
 from pathlib import Path
 import sys
@@ -8,7 +9,6 @@ import unittest
 from unittest.mock import patch
 
 import hermes_cli
-from hermes_cli import projects_db
 
 from test_backend import backend
 
@@ -51,7 +51,8 @@ class WindowsDescendants(unittest.TestCase):
 	def setUp(self):
 		# Hermes's Windows normalizer returns backslash paths.
 		normalize = lambda path: ntpath.abspath(str(path).strip()).rstrip("/\\") or path
-		for patcher in (patch.object(projects_db, "_normalize_path", normalize), patch.object(backend, "os", SimpleNamespace(sep="\\"))):
+		# Patch the module the backend imports from at call time: an earlier test can leave the package attribute pointing at a stale copy.
+		for patcher in (patch.object(importlib.import_module("hermes_cli.projects_db"), "_normalize_path", normalize), patch.object(backend, "os", SimpleNamespace(sep="\\"))):
 			patcher.start()
 			self.addCleanup(patcher.stop)
 

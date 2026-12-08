@@ -98,16 +98,6 @@ class DraftSync(unittest.TestCase):
 		self.sync(changes=[{"session_id": "a", "text": "two"}])
 		self.assertEqual(self.sync()["drafts"][0]["cwd"], "/work/robot")
 
-	def test_a_cursor_older_than_purged_markers_gets_a_full_snapshot(self):
-		self.sync(changes=[{"session_id": "gone", "text": "x"}, {"session_id": "kept", "text": "y"}])
-		cursor = self.sync(changes=[{"session_id": "gone", "text": ""}])["cursor"]
-		self.now += backend.session_drafts.MARKER_DAYS * 86400 + 1
-		value = self.sync(since=1)
-		self.assertEqual((value["reset"], self.texts(value)), (True, {"kept": "y"}))
-		self.assertEqual(self.sync(since=cursor)["reset"], False)
-		with closing(sqlite3.connect(self.path)) as connection:
-			self.assertEqual(connection.execute("SELECT session_id FROM session_drafts").fetchall(), [("kept",)])
-
 	def test_invalid_requests_are_refused_without_writing(self):
 		for body in ({"since": 0, "sent_at": 1, "extra": True}, {"since": -1, "sent_at": 1}, {"since": "0", "sent_at": 1},
 			{"since": 0, "sent_at": 1, "changes": [{"session_id": "../x", "text": "x", "edited_at": 1}]},
@@ -123,25 +113,22 @@ class DraftSync(unittest.TestCase):
 		self.hermes_home.mkdir()
 		with closing(projects_db.connect(self.hermes_home / "projects.db")) as conn:
 			pid = projects_db.create_project(conn, name="Robot", folders=["/work/robot"])
-		with patch.object(backend, "card_projects", wraps=backend.card_projects) as projects:
-			project = self.sync(changes=[{"session_id": "a", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
-		projects.assert_called_once_with(self.hermes_home / "state.db")
-		self.assertEqual((project["id"], project["name"], project["cwd"]), (pid, "Robot", "/work/robot"))
+		cwd = "/work/robot/firmware"
+		state = self.hermes_home / "state.db"
+		cursor = 0
+		for sid in ("missing", "empty", "broken-catalog"):
+			with self.subTest(sid=sid):
+				if sid == "empty":
+					state.touch()
+				elif sid == "broken-catalog":
+					(self.hermes_home / "projects.db").write_bytes(b"not a database")
+				value = self.sync(since=cursor, changes=[{"session_id": sid, "text": "x", "cwd": cwd}])
+				cursor = value["cursor"]
+				(draft,) = value["drafts"]
+				project = draft["project"]
+				expected = (cwd, "firmware", cwd) if sid == "broken-catalog" else (pid, "Robot", "/work/robot")
+				self.assertEqual((project["id"], project["name"], project["cwd"]), expected)
 		self.opener.assert_not_called()
-		(self.hermes_home / "projects.db").write_bytes(b"not a database")
-		drafts = self.sync(changes=[{"session_id": "b", "text": "y", "cwd": "/work/robot/firmware"}])["drafts"]
-		project = next(draft for draft in drafts if draft["session_id"] == "b")["project"]
-		self.assertEqual((project["id"], project["cwd"]), ("/work/robot/firmware", "/work/robot/firmware"))
-
-	def test_the_catalog_is_read_beside_a_missing_or_empty_session_store(self):
-		from hermes_cli import projects_db
-
-		self.hermes_home.mkdir()
-		with closing(projects_db.connect(self.hermes_home / "projects.db")) as conn:
-			pid = projects_db.create_project(conn, name="Robot", folders=["/work/robot"])
-		(self.hermes_home / "state.db").touch()
-		project = self.sync(changes=[{"session_id": "b", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
-		self.assertEqual((project["id"], project["name"]), (pid, "Robot"))
 
 	def test_deleting_a_session_marks_its_drafts_deleted(self):
 		cursor = self.sync(changes=[{"session_id": sid, "text": sid} for sid in ("root", "tip", "other")])["cursor"]
@@ -174,13 +161,18 @@ class IntegrationFixture(unittest.TestCase):
 	def fixture(self, temp, ambient):
 		env = dict(os.environ, HERMES_HOME=str(ambient), HOME=temp, CLAUDE_CONFIG_DIR=str(Path(temp) / "claude"))
 		fixture = Path(__file__).resolve().parent / "backend_fixture.py"
-		process = subprocess.Popen([sys.executable, str(fixture)], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+		# A file, not a pipe: nobody drains stderr while the fixture serves, and a full pipe would stall it.
+		errors = open(Path(temp) / "fixture.stderr", "w+")
+		self.addCleanup(errors.close)
+		process = subprocess.Popen([sys.executable, str(fixture)], env=env, stdout=subprocess.PIPE, stderr=errors, text=True)
 		try:
 			announced = []
 			reader = threading.Thread(target=lambda: announced.append(process.stdout.readline()), daemon=True)
 			reader.start()
 			reader.join(60)
-			self.assertTrue(announced and announced[0].strip().isdigit(), announced)
+			if not (announced and announced[0].strip().isdigit()):
+				errors.seek(0)
+				self.fail(f"the fixture announced no port: {announced!r}; stderr tail: {errors.read()[-2000:]}")
 			base = f"http://127.0.0.1:{int(announced[0])}{PREFIX}"
 
 			def call(path, body=None):

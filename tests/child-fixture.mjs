@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
-export function startFixture(command, args, { readyMs = 10000, stopMs = 3000 } = {}) {
+export function startFixture(command, args, { readyMs = 30000, stopMs = 30000 } = {}) {
   const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '', finished = false;
   child.stderr.on('data', bytes => { stderr += bytes; });

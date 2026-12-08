@@ -79,24 +79,6 @@ test('a sync answered before a session\'s verified deletion cannot bring its dra
   } finally { release.resolve(); mock.ctx.rest = rest; }
 });
 
-test('Discard retires the text its composer actually held when the clear fails, even if no poll had seen that text yet', async () => {
-  const scope = captureScope(), controller = make(), design = target('design');
-  mock.control.serverDrafts = [{ session_id: 'design', text: 'old synced text', cwd: null, project: null, seq: 1, edited_at: 100 }];
-  await controller.syncDrafts(scope);
-  mock.control.mountedDrafts.design = 'old synced text';
-  await controller.enterDraft(scope, design);
-  mock.control.mountedDrafts.design = 'text actually discarded';
-  mock.control.composerUnmounted = true;
-  await controller.discardDraft(scope, { id: 'design' });
-  assert.deepEqual(controller.localDrafts(scope).map(draft => draft.session_id), []);
-  mock.control.composerUnmounted = false;
-  await controller.noteDraft(scope, design);
-  assert.equal(mock.control.mountedDrafts.design, '');
-  assert.deepEqual(controller.localDrafts(scope).map(draft => draft.session_id), []);
-  await controller.syncDrafts(scope);
-  assert.equal(mock.control.serverDrafts[0].text, null);
-});
-
 test('reopening keeps the source draft when only its folder changed during the handoff', async () => {
   const scope = captureScope(), arrived = deferred(), release = deferred();
   const host = Object.create(mock.host, { request: { value: async (method, params) => {

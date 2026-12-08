@@ -1,7 +1,6 @@
 
 import copy
 import random
-import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -104,17 +103,23 @@ class RenderBuckets(unittest.TestCase):
 				data = history._Series(width)
 				data.values["input"] = [rng.choice((1.0, 2.0)) for _ in range(width)]
 				series[(provider, model)] = data
-		built = []
-		def profiler(frame, event, arg):
-			if event == "call" and frame.f_code.co_name == "empty" and frame.f_code.co_filename.endswith("usage_history.py"):
-				built.append(frame.f_locals["key"])
-		sys.setprofile(profiler)
-		try:
-			payload = render(series, width)
-		finally:
-			sys.setprofile(None)
-		self.assertEqual(sorted(built), sorted(["m1", "m2", "m3", "m4", "m5", "openai", "anthropic", "zai"]))
+		now = 1800000000.0
+		buckets = [now + 3600.0 * i for i in range(width)]
+		initialized = 0
+
+		class MeasuredWidth(int):
+			def __rmul__(self, values):
+				nonlocal initialized
+				initialized += len(values) * int(self)
+				return values * int(self)
+
+		# Count slots allocated by width-sized initializers rather than calls to a named helper.
+		with patch.object(history, "len", lambda value: MeasuredWidth(width) if value is buckets else len(value), create=True):
+			payload = history._render(7, "UTC", now, buckets, now + 3600.0 * width, series, {"x"})
 		self.assertEqual(len(payload["by_model"]) + len(payload["by_provider"]), 8)
+		self.assertGreater(initialized, 0, "the render did not exercise the allocation counter")
+		# Ten metric buffers per output series and one total peak buffer are enough.
+		self.assertLessEqual(initialized, (8 * 10 + 1) * width, f"initialized {initialized // width} full-width buffers for eight series")
 
 	def test_generated_series_render_as_the_reference_does(self):
 		for seed in range(80):

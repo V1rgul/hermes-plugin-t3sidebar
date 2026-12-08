@@ -173,7 +173,8 @@ test("the automatic sound plays the chosen Desktop preset and respects Desktop's
 	localStorage.setItem('hermes.desktop.hapticsMuted', 'false');
 	mock.control.metadata.completions = { pinned: marker('turn-2') };
 	await poll();
-	assert.ok(audio.tones > 0); assert.equal(audio.starts, 0);
+	assert.equal(audio.tones, 5, 'Harp lift starts five oscillators');
+	assert.equal(audio.starts, 0, 'a Desktop preset never plays the T3 recording');
 });
 
 test('the player reports a sound as playing until its last voice stops, and refuses another meanwhile', async () => {

@@ -78,34 +78,6 @@ test('memoized cards refresh title/provider/project/tokens and retain exact open
   assert.equal(mock.calls.filter(call => call[0] === 'open').at(-1)[1], 'new-tip', 'memo equality must not preserve a stale handler row');
 });
 
-test('successful structurally-shared poll advances age and due snooze without a new timer', async () => {
-  const realNow = Date.now, start = Math.floor(realNow() / 1000) * 1000;
-  let now = start;
-  Date.now = () => now;
-  try {
-    mock.control.rows.find(item => item.id === 'design').last_active = (start - 59_000) / 1000;
-    mock.control.metadata.sessions.snoozed.wake_at = start / 1000 + 3600;
-    await mount();
-    const key = [...flow.scopeKey(flow.captureScope()), 'sessions'];
-    const previousData = mock.queryClient.getQueryData(key);
-    assert.equal(row('design').querySelector('.sf-time').textContent, 'now');
-    assert.equal(row('snoozed').querySelector('.sf-snooze-time').textContent, '1h');
-    now += 6_000;
-    await act(async () => mock.queryClient.refetchQueries({ queryKey: key, exact: true })); await tick();
-    assert.equal(mock.queryClient.getQueryData(key), previousData, 'the age test must exercise structural sharing');
-    assert.equal(row('design').querySelector('.sf-time').textContent, '1m');
-    now = start + 61_000;
-    await act(async () => mock.queryClient.refetchQueries({ queryKey: key, exact: true })); await tick();
-    assert.equal(mock.queryClient.getQueryData(key), previousData);
-    assert.equal(row('snoozed').querySelector('.sf-snooze-time').textContent, '59m', 'existing structurally-shared polls advance the countdown');
-    const deadline = mock.control.metadata.sessions.snoozed.wake_at;
-    now = deadline * 1000 + 1;
-    await act(async () => mock.queryClient.refetchQueries({ queryKey: key, exact: true })); await tick();
-    assert.equal(row('snoozed').closest('section').dataset.section, 'active', 'clock-dependent classification updates on the existing successful poll');
-    assert.equal(row('snoozed').querySelector('.sf-status').textContent, 'Woke');
-  } finally { Date.now = realNow; }
-});
-
 function denseHistory(active = 500, archives = 500) {
 	mock.control.rows = Array.from({ length: active + archives }, (_, index) => ({ id: `dense-${index}`, title: `Dense conversation ${index}`, archived: index >= active, last_active: Date.now() / 1000 - index, total_tokens: 12345 }));
 	mock.control.extra = []; mock.control.live = []; mock.control.metadata = { version: 1, sessions: {} };
@@ -242,6 +214,12 @@ test('token/delta events do zero reads; a 20-event runtime/input/subagent burst 
     for (let index = 0; index < 20; index++) mock.control.listener({ type: types[index % types.length] });
     await tick();
     assert.deepEqual(resources.reads, { sessions: 0, runtime: 1, metadata: 0, archives: 0, expanded: 0, page: 0, projects: 0, draft: 0 });
+    for (const [kind, text, runtimeReads] of [['status', 'thinking', 0], ['compressing', 'compressing 40 messages', 1], ['compacting', 'compressing 40 messages', 1]]) {
+      const before = { ...resources.reads };
+      mock.control.listener({ type: 'status.update', payload: { kind, text } });
+      await tick();
+      assert.deepEqual(resources.reads, { ...before, runtime: before.runtime + runtimeReads }, `status.update (${kind})`);
+    }
   } finally { resources.stop(); }
 });
 

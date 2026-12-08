@@ -44,19 +44,64 @@ class DraftMarkerPurgeIndex(unittest.TestCase):
 		self.store = backend.session_drafts.DraftStore(self.path, lambda: self.now)
 		self.store.sync(0, [{"session_id": "kept", "text": "kept text", "edited_at": NOW}, {"session_id": "gone", "text": "", "edited_at": NOW}], NOW)
 
-	def marker_statements(self, *calls):
-		statements = [sql for call in calls for sql in traced(*call) if "text IS NULL AND updated_at <" in sql]
-		self.assertTrue(statements)
-		return statements
-
 	def test_every_expired_marker_lookup_uses_the_marker_age_index(self):
-		quiet = self.marker_statements((self.store.sync, 2))
-		writer = self.marker_statements((self.store.sync, 2, [{"session_id": "kept", "text": "newer", "edited_at": NOW}], NOW))
-		self.now += backend.session_drafts.MARKER_DAYS * DAY + 1
-		purge = self.marker_statements((self.store.sync, 3))
-		self.assertEqual(len(purge), 3)
-		for sql in quiet + writer + purge:
-			self.assertIn("USING INDEX session_drafts_marker_age", plan(self.path, sql), sql)
+		def measure(store):
+			connect = sqlite3.connect
+			steps = 0
+
+			def count():
+				nonlocal steps
+				steps += 1
+				return 0
+
+			def instrumented(*args, **kwargs):
+				connection = connect(*args, **kwargs)
+				connection.set_progress_handler(count, 1)
+				return connection
+
+			def read_delta(connection, *args):
+				# Delta projection has a separate scan; measure the work of finding and purging markers.
+				connection.set_progress_handler(None, 0)
+				try:
+					return changed_rows(connection, *args)
+				finally:
+					connection.set_progress_handler(count, 1)
+
+			def measured(*args):
+				nonlocal steps
+				steps = 0
+				with patch.object(sqlite3, "connect", instrumented), patch.object(store, "_changed_rows", read_delta):
+					value = store.sync(*args)
+				return value, steps
+
+			changed_rows = store._changed_rows
+
+			self.now = NOW
+			quiet = measured(cursor)
+			edit = measured(cursor, [{"session_id": "kept", "text": "newer", "edited_at": NOW}], NOW)
+			self.now += backend.session_drafts.MARKER_DAYS * DAY + 1
+			purge = measured(cursor + 1)
+			with closing(connect(store.path)) as connection:
+				self.assertIsNone(connection.execute("SELECT text FROM session_drafts WHERE session_id = 'gone'").fetchone())
+			return quiet, edit, purge
+
+		cursor = 4002
+		busy_path = self.path.with_name("more-live-drafts.sqlite3")
+		for path in (self.path, busy_path):
+			if path == busy_path:
+				path.write_bytes(self.path.read_bytes())
+			with closing(sqlite3.connect(path)) as connection, connection:
+				connection.execute("UPDATE session_drafts_sync SET seq = ?", (cursor,))
+				if path == busy_path:
+					# Every added draft is older than the client cursor, so neither the delta nor marker count grows.
+					connection.executemany("INSERT INTO session_drafts VALUES (?, 'live', NULL, ?, ?, ?)",
+						[(f"live-{seq}", NOW, seq, NOW) for seq in range(3, cursor + 1)])
+		busy = backend.session_drafts.DraftStore(busy_path, lambda: self.now)
+		for phase, (small_value, small_steps), (large_value, large_steps) in zip(("quiet", "edit", "purge"), measure(self.store), measure(busy)):
+			with self.subTest(phase=phase):
+				self.assertEqual(large_value, small_value)
+				self.assertGreater(small_steps, 0, (phase, small_steps, large_steps))
+				self.assertLessEqual(large_steps, small_steps + 128, f"{phase}: {small_steps} → {large_steps} SQLite VM steps for the same delta")
 
 	def test_a_store_from_before_the_index_gets_it_on_its_next_sync(self):
 		with closing(sqlite3.connect(self.path)) as connection:

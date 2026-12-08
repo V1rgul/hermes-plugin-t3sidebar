@@ -138,7 +138,7 @@ test('snooze clock-only polls retain classification/search until deadlines cross
 		mock.control.extra = []; mock.control.live = [];
 		mock.control.metadata = { version: 1, sessions: {
 			'deadline-1': { state: 'snoozed', pinned: false, wake_at: start / 1000 + 60 },
-			'deadline-2': { state: 'snoozed', pinned: false, wake_at: start / 1000 + 120 }
+			'deadline-2': { state: 'snoozed', pinned: false, wake_at: start / 1000 + 3600 }
 		} };
 		mock.host.state.focusedStoredSessionId.set('deadline-0');
 		controller = flow.createController(mock.ctx);
@@ -154,11 +154,16 @@ test('snooze clock-only polls retain classification/search until deadlines cross
 			now = start + seconds * 1000;
 			await act(async () => mock.queryClient.refetchQueries({ queryKey: [...prefix, resource], exact: true })); await tick();
 		};
+		const time = (id, selector) => document.querySelector(`[data-session-id="deadline-${id}"] ${selector}`).textContent;
+		assert.equal(time(0, '.sf-time'), 'now');
+		assert.equal(time(2, '.sf-snooze-time'), '1h');
 		for (const [index, resource] of ['sessions', 'runtime', 'metadata', 'archives'].entries()) await poll(10 + index, resource);
-		assert.equal(mock.queryClient.getQueryData([...prefix, 'sessions']), previous);
+		await poll(59);
+		assert.equal(mock.queryClient.getQueryData([...prefix, 'sessions']), previous, 'the countdown advances on a structurally shared poll');
+		assert.equal(time(2, '.sf-snooze-time'), '59m');
 		assert.equal(sorts, 0, 'future snoozes must not cause clock-only shelf sorts');
 		assert.equal(corpora, 0, 'future snoozes must not discard cached search text');
-		assert.equal(document.querySelector('[data-session-id="deadline-0"] .sf-time').textContent, '1m');
+		assert.equal(time(0, '.sf-time'), '1m');
 		const section = id => document.querySelector(`[data-session-id="deadline-${id}"]`).closest('section').dataset.section;
 		await poll(60);
 		assert.equal(section(1), 'active', 'the exact first deadline wakes');
@@ -170,10 +175,10 @@ test('snooze clock-only polls retain classification/search until deadlines cross
 		assert.equal(sorts, 0); assert.equal(corpora, 0);
 		await poll(30);
 		assert.equal(section(1), 'snoozed', 'a backwards clock re-evaluates unmaterialized deadlines');
-		await poll(180);
+		await poll(3600);
 		assert.equal(section(1), 'active'); assert.equal(section(2), 'active', 'a clock jump crosses every due deadline');
 		sorts = 0; corpora = 0;
-		await poll(240);
+		await poll(3660);
 		assert.equal(sorts, 0, 'already-due snoozes do not rebuild on every later poll'); assert.equal(corpora, 0);
 	} finally { Array.prototype.sort = originalSort; String.prototype.toLowerCase = lower; Date.now = realNow; }
 });

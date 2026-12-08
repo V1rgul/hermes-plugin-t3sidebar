@@ -45,7 +45,7 @@ class PrunedOrderTests(unittest.TestCase):
 			payload = self.payload(turn=turn, completed=True, failed=False, interrupted=False, turn_exit_reason="text_response(stop)")
 			future = pool.submit(copy_context().run, self.observer.on_session_end, **payload)
 			try:
-				self.assertTrue(entered.wait(10), "end did not reach its native snapshot")
+				self.assertTrue(entered.wait(base.HANG_GUARD_S), "end did not reach its native snapshot")
 				yield
 			finally:
 				release.set()

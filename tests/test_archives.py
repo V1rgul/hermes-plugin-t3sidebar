@@ -192,18 +192,21 @@ class NativeArchives(unittest.TestCase):
 	def test_a_row_whose_listing_columns_do_not_convert_still_reads_its_archive_flag_over_http(self):
 		with closing(native_fixture(self.db_path)) as db:
 			db.create_session("broken-time", "cli")
+			db.create_session("broken-archived", "cli")
+			db.set_session_archived("broken-archived", True, notify=False)
 			db.create_session("ordinary", "cli")
 			db.set_session_archived("ordinary", True, notify=False)
 		# SQLite permits text in a non-STRICT REAL column.
 		with closing(sqlite3.connect(self.db_path)) as conn:
-			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id = 'broken-time'")
+			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id IN ('broken-time', 'broken-archived')")
 			conn.commit()
 		client = self.client()
 		with patch.object(backend, "open_session_db", side_effect=self.open_db):
-			answers = {sid: (response.status_code, response.json()) for sid in ("broken-time", "ordinary", "absent")
+			answers = {sid: (response.status_code, response.json()) for sid in ("broken-time", "broken-archived", "ordinary", "absent")
 				for response in [client.get(f"/sessions/{sid}/archive")]}
 		self.assertEqual(answers, {
 			"broken-time": (200, {"profile": self.profile, "id": "broken-time", "archived": False}),
+			"broken-archived": (200, {"profile": self.profile, "id": "broken-archived", "archived": True}),
 			"ordinary": (200, {"profile": self.profile, "id": "ordinary", "archived": True}),
 			"absent": (404, {"detail": "session_not_found"})})
 
@@ -250,28 +253,13 @@ class NativeArchives(unittest.TestCase):
 		self.traced_reads(reads, after_read=release)
 		client = self.client()
 		answers = {}
-		with patch.object(sqlite_holder, "_READ_BUSY_TIMEOUT_S", 0.2), patch.object(backend, "open_session_db", side_effect=opener):
+		with patch.object(sqlite_holder, "_READ_BUSY_TIMEOUT_S", 0), patch.object(backend, "open_session_db", side_effect=opener):
 			for route in ("archive", "stats"):
 				response = client.get(f"/sessions/absent/{route}")
 				answers[route] = (response.status_code, response.json(), list(reads))
 		self.assertEqual(answers, {
 			"archive": (503, {"detail": "native_archive_state_unavailable"}, ["list_row"]),
 			"stats": (503, {"detail": "native_session_stats_unavailable"}, ["list_row"])})
-
-	def test_an_archived_row_whose_listing_columns_do_not_convert_reads_archived(self):
-		with closing(native_fixture(self.db_path)) as db:
-			db.create_session("broken-archived", "cli")
-			db.set_session_archived("broken-archived", True, notify=False)
-		with closing(sqlite3.connect(self.db_path)) as conn:
-			conn.execute("UPDATE sessions SET started_at = 'not-an-epoch' WHERE id = 'broken-archived'")
-			conn.commit()
-		reads = []
-		self.traced_reads(reads)
-		client = self.client()
-		with patch.object(backend, "open_session_db", side_effect=self.open_db):
-			response = client.get("/sessions/broken-archived/archive")
-		self.assertEqual((response.status_code, response.json(), reads),
-			(200, {"profile": self.profile, "id": "broken-archived", "archived": True}, ["list_row", "get"]))
 
 	def test_a_base_exception_from_the_narrow_read_propagates_without_a_full_read(self):
 		class Fatal(BaseException):

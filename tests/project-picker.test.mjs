@@ -55,19 +55,37 @@ test('home shortening uses the exact owning home with segment boundaries and lea
 });
 
 test('grouping deduplicates folders, keeps different native identities apart and retains multi-path shape after search', () => {
-	const entries = [
-		{ id: 'one:a', projectId: 'one', name: 'Same', path: '/home/fixture/a' },
-		{ id: 'one:b', projectId: 'one', name: 'Same', path: '/home/fixture/b' },
-		{ id: 'one:again', projectId: 'one', name: 'Same', path: '/home/fixture/a' },
-		{ id: 'two:c', projectId: 'two', name: 'Same', path: '/elsewhere/c' },
-		{ id: '__no_project__', name: 'Home', path: null, isNoProject: true }
+	const first = { id: 'a:z', projectId: 'a', name: 'Alpha', path: '/home/u/z' };
+	const second = { id: 'a:a', projectId: 'a', name: 'Later name', path: '/home/u/a' };
+	const duplicate = { ...first, id: 'a:duplicate' };
+	const windows = { id: 'b:win', projectId: 'b', name: 'Alpha', path: 'C:\\Users\\U\\win' };
+	const last = { id: '0', name: 'Zulu', path: '/srv/z' };
+	const excluded = [
+		{ id: '__no_project__', name: 'Home', path: '/home/u' }, { id: 'detached', path: '/detached', isNoProject: true },
+		{ id: 'empty', path: '' }, { id: 'missing', path: null }
 	];
-	const groups = projectChoiceGroups(entries);
-	assert.equal(groups.length, 2); assert.equal(groups[0].choices.length, 2);
-	assert.equal(groups[0].multiple, true); assert.equal(groups[1].multiple, false);
-	const searched = projectChoiceGroups(entries, '~/b', '/home/fixture');
-	assert.equal(searched.length, 1); assert.equal(searched[0].multiple, true);
-	assert.deepEqual(searched[0].choices.map(choice => choice.path), ['/home/fixture/b']);
+	const entries = [last, windows, first, second, duplicate, ...excluded];
+	const alpha = { id: 'a', name: 'Alpha', multiple: true, choices: [second, first] };
+	const otherAlpha = { id: 'b', name: 'Alpha', multiple: false, choices: [windows] };
+	const zulu = { id: '0', name: 'Zulu', multiple: false, choices: [last] };
+	for (const [query, home, expected] of [
+		['', undefined, [alpha, otherAlpha, zulu]],
+		['  ALPHA  ', undefined, [alpha, otherAlpha]],
+		['/srv/z', undefined, [zulu]],
+		['/home/u/a', '/home/u', [{ ...alpha, choices: [second] }]],
+		['~/z', '/home/u', [{ ...alpha, choices: [first] }]],
+		['C:\\Users\\U\\win', 'c:\\users\\u', [otherAlpha]],
+		['~\\win', 'c:\\users\\u', [otherAlpha]],
+		['no match', undefined, []]
+	]) {
+		const actual = projectChoiceGroups(entries, query, home);
+		assert.deepEqual(actual, expected, `grouping for ${JSON.stringify({ query, home })}`);
+		for (const [i, group] of actual.entries()) for (const [j, choice] of group.choices.entries()) {
+			assert.strictEqual(choice, expected[i].choices[j], `preserve object identity for ${choice.id} in ${query}`);
+		}
+	}
+	assert.deepEqual(projectChoiceGroups([]), []);
+	assert.deepEqual(projectChoiceGroups(excluded), []);
 });
 
 for (const mode of ['filter', 'new']) {

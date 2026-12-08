@@ -81,6 +81,30 @@ test('a limits read already under way when a returned Source/profile learns of a
   assert.deepEqual(postedAccounts(), ['a', 'a'], 'a confirmation opened after the newer read may spend');
 });
 
+test('a page opened again shows the account waiting when an attempt from the previous page ends without a known outcome', async () => {
+  const source = 'pre-outcome-reopened';
+  await start(source);
+  const gates = gatedRedeems();
+  await confirm('a');
+  assert.deepEqual(postedAccounts(), ['a']);
+  await act(async () => mock.switchScope('reopened-away')); await open();
+  await act(async () => mock.switchScope(source)); await open();
+  assert.equal(redeemButton('a')?.dataset.state, 'usable', 'the reopened page starts with a visible usable button');
+  const reads = gatedReads();
+  try {
+    advance(); await act(async () => gates[0].resolve({ status: 'reset', available_count: 1, windows_reset: 2 })); await tick(); await tick();
+    assert.equal(reads.length, 1, 'the outcome starts a new read whose response is still held');
+    assert.equal(redeemButton('a')?.dataset.state, 'locked', 'the page opened again shows the account waiting for the newer read');
+    await click(redeemButton('a'));
+    assert.equal($('[role=dialog]'), null, 'the locked button opens no confirmation');
+    assert.deepEqual(postedAccounts(), ['a'], 'clicking the locked button sends no second request');
+  } finally { if (reads[0]) await deliver(reads[0]); }
+  assert.equal(redeemButton('a')?.dataset.state, 'usable', 'the newer read releases the account');
+  mock.control.redeemResult = { status: 'not_exhausted' };
+  await confirm('a');
+  assert.deepEqual(postedAccounts(), ['a', 'a'], 'a confirmation opened after the newer read may spend');
+});
+
 test('a limits read left running by a closed Limits page does not release the reset it predates', async () => {
   await start('pre-outcome-left');
   const reads = gatedReads();

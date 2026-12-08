@@ -84,16 +84,28 @@ test('session search reuses row text and normalizes each query once, then refres
 	} finally { String.prototype.toLowerCase = lower; String.prototype.trim = trim; }
 });
 
-test('toolbar renders reuse the logical visible list without stealing search focus', async () => {
+test('toolbar renders reuse the logical visible list without stealing search focus', async t => {
+	let visits = 0;
+	const fromEntries = Object.fromEntries;
+	// Observe reads of the shelf's rows regardless of how consumers traverse the array.
+	t.mock.method(Object, 'fromEntries', entries => {
+		const result = fromEntries(entries), rows = result.active;
+		if (Array.isArray(rows) && rows[0]?.key?.startsWith('probe-')) {
+			rows.forEach((row, index) => Object.defineProperty(rows, index, { get() { visits++; return row; } }));
+		}
+		return result;
+	});
 	await mount();
-	const original = Array.prototype.flatMap; let traversals = 0;
-	Array.prototype.flatMap = function (...args) { if (this === flow.SECTIONS) traversals++; return original.apply(this, args); };
-	try {
-		const search = document.querySelector('[aria-label="Search sessions"]'); search.focus();
-		await act(async () => button('Filter sessions').click()); await tick();
-		await act(async () => button('Filter sessions').click()); await tick();
-		await act(async () => button('New session').click()); await tick();
-		assert.equal(traversals, 0, 'unrelated toolbar state must not flatten every logical shelf');
-		assert.ok(document.activeElement === search, 'toolbar state must not move focus from search');
-	} finally { Array.prototype.flatMap = original; }
+	assert.ok(document.querySelector('[data-session-id="probe-0"]'));
+	const search = document.querySelector('[aria-label="Search sessions"]'); search.focus();
+	visits = 0;
+	for (const [label, action] of [['Filter sessions', 'open filter'], ['Filter sessions', 'close filter'], ['New session', 'open new-session picker']]) {
+		await act(async () => button(label).click()); await tick();
+		assert.equal(visits, 0, `${action} must not revisit logical shelf rows`);
+	}
+	assert.ok(document.activeElement === search, `toolbar moved focus from search to ${document.activeElement?.outerHTML.slice(0, 120)}`);
+	await input('search probe 1');
+	assert.equal(document.querySelector('[data-session-id="probe-0"]'), null);
+	assert.ok(document.querySelector('[data-session-id="probe-1"]'));
+	assert.ok(visits > 0, `a real membership change must exercise the row probe: ${visits}`);
 });

@@ -53,10 +53,14 @@ class OrganizedIdsBackfill(unittest.TestCase):
 		self.assertEqual((rows.call_count, runs.call_count), (0, 0))
 
 	def test_a_missing_store_is_created_as_before(self):
+		self.assertFalse(self.path.exists())
 		self.assertEqual(self.first_page(), ())
+		self.assertTrue(self.path.is_file())
 		with closing(sqlite3.connect(self.path)) as connection:
-			tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-		self.assertTrue({"session_metadata", "session_completions", "completion_receipts", "session_runs"} <= tables)
+			self.assertEqual(self.ledger.read(connection), {})
+		self.assertTrue(self.ledger.record("done", "first-turn"))
+		self.assertEqual(self.first_page(), ("done",))
+		self.assertEqual(self.store.state()["completions"], {"done": {"done_at": NOW, "done_token": "first-turn"}})
 
 	def test_a_due_wake_is_materialised_by_the_first_page(self):
 		self.store.mutate("sleeper", backend.SessionAction(action="snooze", wake_at=NOW + 10))
@@ -71,27 +75,28 @@ class OrganizedIdsBackfill(unittest.TestCase):
 		with closing(sqlite3.connect(self.path)) as connection:
 			connection.execute("""CREATE TABLE session_metadata (session_id TEXT PRIMARY KEY, state TEXT NOT NULL, settled_at REAL, wake_at REAL,
 				pinned INTEGER NOT NULL, updated_at REAL NOT NULL)""")
-			connection.execute("INSERT INTO session_metadata VALUES ('old', 'settled', 5.0, NULL, 0, 5.0)")
+			connection.execute("INSERT INTO session_metadata VALUES ('old', 'snoozed', NULL, ?, 1, ?)", (NOW - 1, NOW - 10))
 			connection.execute("""CREATE TABLE session_runs (session_id TEXT PRIMARY KEY, started_at REAL NOT NULL, ended_at REAL, turn_id TEXT NOT NULL)""")
 			connection.commit()
 		self.assertEqual(self.first_page(), ("old",))
 		with closing(sqlite3.connect(self.path)) as connection:
-			metadata = {row[1] for row in connection.execute("PRAGMA table_info(session_metadata)")}
-			runs = {row[1] for row in connection.execute("PRAGMA table_info(session_runs)")}
-			tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-		self.assertIn("woke_at", metadata)
-		self.assertIn("pending", runs)
-		self.assertIn("session_completions", tables)
+			self.assertEqual(self.ledger.read(connection), {})
+			self.assertEqual(self.ledger.read_runs(connection), {})
+			rows = connection.execute("SELECT state, wake_at, woke_at, parked_at, pinned FROM session_metadata WHERE session_id = 'old'").fetchall()
+		self.assertEqual(rows, [("active", None, NOW - 1, None, 1)])
 
 	def test_a_store_lacking_only_the_run_column_is_migrated_by_the_first_page(self):
 		self.store.mutate("pinned", backend.SessionAction(action="pin"))
 		with closing(sqlite3.connect(self.path)) as connection:
 			connection.execute("DROP TABLE session_runs")
 			connection.execute("""CREATE TABLE session_runs (session_id TEXT PRIMARY KEY, started_at REAL NOT NULL, ended_at REAL, turn_id TEXT NOT NULL)""")
+			connection.execute("INSERT INTO session_runs VALUES ('running', ?, NULL, 'legacy-turn')", (NOW - 5,))
 			connection.commit()
 		self.assertEqual(self.first_page(), ("pinned",))
 		with closing(sqlite3.connect(self.path)) as connection:
-			self.assertIn("pending", {row[1] for row in connection.execute("PRAGMA table_info(session_runs)")})
+			self.assertEqual(self.ledger.read_runs(connection), {"running": {"started_at": NOW - 5, "ended_at": None, "pending": False}})
+		self.assertTrue(self.ledger.end_run("legacy-turn", pending=True))
+		self.assertEqual(self.store.state()["runs"], {"running": {"started_at": NOW - 5, "ended_at": NOW, "pending": True}})
 
 	def test_generated_stores_give_the_ids_the_full_state_gives(self):
 		for seed in range(25):

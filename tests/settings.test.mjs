@@ -68,11 +68,24 @@ test('preset time persists through a fresh query cache/remount and is a Desktop 
 	assert.ok(tomorrowAt('7:15')); assert.ok(weekAt('7:15'));
 });
 
-for (const saved of ['24:00', '9:00', null, {}]) test(`invalid stored preset time ${JSON.stringify(saved)} safely uses the default`, async () => {
-	storage.set('snooze-time', saved); plugin.register(mock.ctx); await render();
-	assert.equal($('[aria-label="Snooze preset time"]').value, '09:00');
-	await click($('[data-session-id="design"] [aria-label="Snooze session"]'));
-	assert.ok(tomorrowAt('9:00')); assert.ok(weekAt('9:00'));
+for (const [pinned, time, tokens] of [
+	['1', '24:00', 'false'], [3, '9:00', 0], [0, null, null], [true, {}, {}], [null], [{}]
+]) test(`invalid stored settings ${JSON.stringify([pinned, time, tokens])} safely use the defaults`, async () => {
+	storage.set('pinned-lines', pinned);
+	if (time !== undefined) storage.set('snooze-time', time);
+	if (tokens !== undefined) storage.set('show-tokens', tokens);
+	plugin.register(mock.ctx); await render();
+	assert.equal(pressed('Pinned sessions'), '2 lines');
+	assert.equal($('.sf-scroll').dataset.pinnedLines, '2');
+	if (tokens !== undefined) {
+		assert.equal($('[role=switch][aria-label="Show token counts"]').getAttribute('aria-checked'), 'true');
+		assert.ok($('[data-session-id="design"] .sf-token'));
+	}
+	if (time !== undefined) {
+		assert.equal($('[aria-label="Snooze preset time"]').value, '09:00');
+		await click($('[data-session-id="design"] [aria-label="Snooze session"]'));
+		assert.ok(tomorrowAt('9:00')); assert.ok(weekAt('9:00'));
+	}
 });
 
 test('settings rejects empty input and failed storage writes without publishing a false saved value', async () => {
@@ -108,12 +121,6 @@ test('Pinned sessions defaults to two lines, switches the mounted sidebar immedi
 	assert.equal($('.sf-scroll').dataset.pinnedLines, '1');
 	await click(option('Pinned sessions', '2 lines'));
 	assert.equal(storage.get('pinned-lines'), 2);
-	assert.equal($('.sf-scroll').dataset.pinnedLines, '2');
-});
-
-for (const saved of ['1', 3, 0, true, null, {}]) test(`invalid stored pinned line count ${JSON.stringify(saved)} keeps two lines`, async () => {
-	storage.set('pinned-lines', saved); plugin.register(mock.ctx); await render();
-	assert.equal(pressed('Pinned sessions'), '2 lines');
 	assert.equal($('.sf-scroll').dataset.pinnedLines, '2');
 });
 
@@ -169,12 +176,6 @@ test('Show token counts defaults on, updates all shelves immediately and persist
 	assert.equal(storage.get('show-tokens'), true);
 	assert.equal(toggle().getAttribute('aria-checked'), 'true');
 	assert.ok(cards().every(row => row.querySelector('.sf-token')));
-});
-
-for (const saved of ['false', 0, null, {}]) test(`invalid stored token visibility ${JSON.stringify(saved)} keeps counters on`, async () => {
-	storage.set('show-tokens', saved); plugin.register(mock.ctx); await render();
-	assert.equal($('[role=switch][aria-label="Show token counts"]').getAttribute('aria-checked'), 'true');
-	assert.ok($('[data-session-id="design"] .sf-token'));
 });
 
 test('Show token counts removes unavailable-value placeholders as well as zero and known counts', async () => {

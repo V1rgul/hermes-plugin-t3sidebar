@@ -87,31 +87,49 @@ test('search keystrokes do not render the empty-session draft observers again', 
 	assert.equal(identities, 0, 'the observer list is kept while its inputs are unchanged');
 });
 
-test('hidden empty sessions keep their draft observer', async () => {
-	mock.control.rows.push({ id: 'fresh', source: 'desktop', message_count: 0, cwd: '/projects/docs', project: { id: 'synthetic:/projects/docs', name: 'docs', cwd: '/projects/docs', is_home: false }, last_active: Date.now() / 1000 - 30 });
+test('card keydown rejects other keys before scanning the visible cards, and navigation scans them once', async t => {
+	mock.control.rows = Array.from({ length: 20 }, (_, index) => ({ id: `nav-${index}`, title: index ? 'Keep' : 'Remove', message_count: 2, last_active: 100 - index }));
+	mock.control.extra = []; mock.control.live = []; mock.control.metadata = { version: 1, sessions: {} };
+	mock.host.state.focusedStoredSessionId.set(null);
+	const fromEntries = Object.fromEntries, counted = new WeakSet();
+	let rows, visits = 0;
+	// Count reads of logical keys, not which array method performs the scan.
+	t.mock.method(Object, 'fromEntries', entries => {
+		const result = fromEntries(entries);
+		if (!Array.isArray(result.active) || !result.active[0]?.id.startsWith('nav-')) return result;
+		rows = result.active;
+		for (const item of rows) {
+			if (counted.has(item)) continue;
+			const key = item.key;
+			Object.defineProperty(item, 'key', { get() { visits++; return key; } });
+			counted.add(item);
+		}
+		return result;
+	});
 	await mount();
-	assert.equal(row('fresh') === null, true, 'an empty session without a draft is hidden');
-	mock.control.drafts.fresh = 'typed in its composer';
-	await act(async () => mock.queryClient.invalidateQueries({ queryKey: [...scopeKey(captureScope()), 'runtime'] })); await tick(); await tick();
-	assert.equal(row('fresh') !== null, true, 'its observer still notices the draft');
-});
-
-test('card keydown rejects other keys before scanning the visible cards, and navigation scans them once', async () => {
-	await mount();
-	const cards = document.querySelectorAll('.sf-row').length;
+	assert.ok(row('nav-0'));
+	await type(document.querySelector('input[type=search]'), 'keep');
+	assert.equal(row('nav-0'), null);
 	const order = [...document.querySelectorAll('.sf-row')].map(node => node.dataset.sessionId);
-	let visits = 0;
-	// The full card count distinguishes the cross-shelf scan from scans within individual shelves.
-	const count = (array, [callback]) => { if (Array.isArray(array) && array.length === cards && typeof callback === 'function' && array[0]?.section) visits += array.length; };
-	const press = key => act(async () => row(order[1]).querySelector('.sf-open').dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })));
-	for (const name of ['map', 'find', 'findIndex', 'filter', 'some']) await counting(Array.prototype, name, count, () => press('a'));
-	assert.equal(visits, 0, 'a key that does not navigate visits no card');
-	row(order[1]).querySelector('.sf-open').focus();
-	let finds = 0;
-	await counting(Array.prototype, 'find', (array, [callback]) => { if (Array.isArray(array) && array.length === cards && typeof callback === 'function' && array[0]?.section) finds++; }, () => press('ArrowDown'));
-	await tick();
-	assert.equal(finds, 0, 'the target comes from the index already found');
-	assert.equal(document.activeElement.closest('[data-session-id]').dataset.sessionId, order[2]);
+	visits = 0;
+	assert.deepEqual(rows?.map(item => item.key), order, 'the probe follows the changed visible membership');
+	assert.equal(visits, order.length, 'a deliberate traversal reads every probed key');
+	const card = row('nav-18').querySelector('.sf-open');
+	await act(async () => card.focus());
+	const press = async key => {
+		let keyVisits;
+		await act(async () => {
+			visits = 0;
+			card.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+			keyVisits = visits;
+		});
+		return keyVisits;
+	};
+	const inertVisits = await press('a');
+	assert.ok(inertVisits <= 1, `a non-navigation key reads ${inertVisits} keys; only the event's source is needed`);
+	const arrowVisits = await press('ArrowDown');
+	assert.ok(arrowVisits <= order.length + 2, `ArrowDown reads ${arrowVisits} keys for ${order.length} rows, exceeding one scan plus source and target`);
+	assert.equal(document.activeElement.closest('[data-session-id]')?.dataset.sessionId, 'nav-19');
 });
 
 test('hidden token counts are not formatted when a card renders', async () => {
@@ -128,29 +146,29 @@ test('hidden token counts are not formatted when a card renders', async () => {
 	assert.equal(formatted, 0);
 });
 
-test('the custom snooze time is validated only in the snooze menu, for a value, and still on submit', async () => {
+test('the custom snooze time is validated only in the snooze menu, for a value, and still on submit', async t => {
+	t.mock.method(Date, 'now', () => new Date('2026-10-23T12:00:00').getTime());
 	await mount();
-	let validations = 0;
-	const isWakePattern = regex => regex.source === String.raw`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$`;
-	await counting(RegExp.prototype, 'test', regex => { if (isWakePattern(regex)) validations++; }, async () => {
-		await act(async () => row('design').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))); await tick();
-		assert.ok(document.querySelector('[role=dialog][aria-label="Session actions"]'));
-		await act(async () => button('Rename').click()); await tick();
-	});
-	assert.equal(validations, 0, 'the ordinary menu has no custom field to validate');
-	await act(async () => document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))); await tick();
-	await counting(RegExp.prototype, 'test', regex => { if (isWakePattern(regex)) validations++; }, async () => {
-		await act(async () => row('design').querySelector('[aria-label="Snooze session"]').click()); await tick();
-	});
-	assert.equal(validations, 0, 'an empty custom field needs no validation');
-	const field = document.querySelector('[aria-label="Custom snooze date and time"]');
-	await counting(RegExp.prototype, 'test', regex => { if (isWakePattern(regex)) validations++; }, () => type(field, '2001-01-01T09:00'));
-	assert.ok(validations > 0, 'a nonempty field exercises the validation probe');
-	validations = 0;
-	await counting(RegExp.prototype, 'test', regex => { if (isWakePattern(regex)) validations++; }, async () => {
-		await act(async () => {
-			field.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-			assert.ok(validations > 0, 'the submit uses validation before any rerender');
-		});
-	});
+	const custom = () => document.querySelector('[aria-label="Custom snooze date and time"]');
+	await act(async () => row('design').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))); await tick();
+	assert.ok(document.querySelector('[role=dialog][aria-label="Session actions"]'));
+	assert.equal(custom(), null, 'the standard actions menu has no custom date to apply');
+	await act(async () => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))); await tick();
+	await act(async () => row('design').querySelector('[aria-label="Snooze session"]').click()); await tick();
+	const field = custom();
+	assert.ok(field, 'Snooze offers a custom date and time');
+	const apply = () => button('Apply custom snooze');
+	const writes = () => mock.calls.filter(call => call[0] === 'rest' && call[1] === '/sessions/design' && call[2]?.method === 'POST').map(call => call[2].body);
+	const submit = async () => {
+		await act(async () => field.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))); await tick();
+	};
+	assert.equal(apply().disabled, true, 'an empty time cannot be applied');
+	await type(field, '2026-10-22T12:00');
+	await submit();
+	assert.deepEqual(writes(), [], 'submitting a past time must not write');
+	assert.match(document.querySelector('[role=alert]')?.textContent ?? '', /future/);
+	const future = '2026-10-24T12:00';
+	await type(field, future);
+	await submit();
+	assert.deepEqual(writes(), [{ action: 'snooze', wake_at: new Date(future).getTime() / 1000 }]);
 });

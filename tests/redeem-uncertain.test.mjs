@@ -71,11 +71,11 @@ test('a second confirmation while a redemption is in flight sends no second requ
 
 test('after a failed request the account cannot spend again until the limits were read again, and then only through a new confirmation', async () => {
   await start();
-  mock.control.redeemResult = () => { throw new Error('502 bad gateway'); };
+  mock.control.redeemResult = () => { throw new Error('409 redeem_in_progress'); };
   const release = holdReads(), reads = limitsReads();
   await click(redeemButton());
   await click(confirmButton());
-  assert.equal(alertText(), `The reset could not be used: 502 bad gateway. ${UNCONFIRMED}`);
+  assert.equal(alertText(), `The reset could not be used: 409 redeem_in_progress. ${UNCONFIRMED}`);
   assert.equal(posts(), 1);
   mock.control.redeemResult = { status: 'reset', available_count: 1, windows_reset: 1 };
   await click(confirmButton());
@@ -96,16 +96,21 @@ test('after a failed request the account cannot spend again until the limits wer
 
 test('an answer that neither confirms nor refuses the reset blocks the same confirmation, while a definite refusal does not', async () => {
   await start();
-  mock.control.redeemResult = { status: 'not_exhausted', available_count: 2, windows_reset: 0 };
   await click(redeemButton());
-  await click(confirmButton());
-  assert.match(alertText(), /was not spent/);
+  const initial = dialog();
+  for (const [index, status] of ['not_exhausted', 'nothing_to_reset'].entries()) {
+    mock.control.redeemResult = { status, available_count: 2, windows_reset: 0 };
+    await click(confirmButton());
+    assert.equal(posts(), index + 1, `the same confirmation can submit after a definite refusal (${status})`);
+    assert.ok(dialog() === initial, `${status} leaves the same confirmation open (observed: ${dialog()?.getAttribute('aria-label') ?? 'closed'})`);
+    assert.match(alertText(), /^Codex refused:.*was not spent\.$/, status);
+  }
   mock.control.redeemResult = { status: 'unavailable' };
   await click(confirmButton());
-  assert.equal(posts(), 2, 'a definite refusal leaves the confirmation usable');
+  assert.equal(posts(), 3, 'a definite refusal leaves the confirmation usable');
   assert.match(alertText(), /^Codex could not confirm the reset\./);
   await tick(); await tick();
   mock.control.redeemResult = { status: 'reset', available_count: 1, windows_reset: 1 };
   await click(confirmButton());
-  assert.equal(posts(), 2, 'a confirmation given before an unknown outcome cannot spend again');
+  assert.equal(posts(), 3, 'a confirmation given before an unknown outcome cannot spend again');
 });
