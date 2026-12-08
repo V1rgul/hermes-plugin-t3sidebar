@@ -35,7 +35,11 @@ test('archived history is viewable without unarchiving and carries no Done, snoo
 	assert.equal(row.closest('section').getAttribute('aria-label'), 'Archived');
 	assert.equal(row.querySelector('.sf-pin'), null); assert.equal(row.querySelector('.sf-status'), null);
 	assert.equal(row.querySelector('[aria-label="Snooze session"]'), null);
+	const beforeOpen = mock.calls.length;
 	await click(row.querySelector('.sf-open'));
+	const opened = mock.calls.slice(beforeOpen);
+	assert.deepEqual(opened.filter(call => call[0] === 'open'), [['open', 'archived', { profile: 'default', intent: 'in-place' }]]);
+	assert.deepEqual(opened.filter(call => call[0] === 'rest' && call[1].endsWith('/archive') && call[2]?.method === 'POST'), []);
 	assert.equal(mock.control.rows.find(row => row.id === 'archived').archived, true);
 	assert.ok(!mock.calls.some(call => call[2] === 'session.archive'));
 	await click(button('Actions for SDK inventory'));
@@ -53,13 +57,6 @@ test('active archived runtimes immediately leave Archived even before persisted 
 	const opened = buildSections([{ id: 'root', archived: true }], { sessions: {} }, [{ session_key: 'root', status: 'starting' }], { now: 100 });
 	assert.equal(opened.archived[0]?.key, 'root');
 	assert.equal(opened.archived[0].status, 'starting');
-});
-
-test('archived metadata guard prevents pin/snooze writes including stale menu clicks', async () => {
-	controller = createController(mock.ctx);
-	const before = structuredClone(mock.control.metadata);
-	for (const payload of [{ action: 'pin' }, { action: 'snooze', wake_at: Date.now() / 1000 + 3600 }]) await assert.rejects(controller.mutate(captureScope(), 'archived', payload), /Unarchive/);
-	assert.deepEqual(mock.control.metadata, before, 'the companion refuses both writes');
 });
 
 function target() {

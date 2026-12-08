@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 import sys
 import tempfile
+from threading import Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -51,24 +52,11 @@ class ActorGuard(unittest.TestCase):
 		return SimpleNamespace(state=state, query_params=QueryParams(""))
 
 	def standalone(self, request, actor, authority):
-		with patch.dict(sys.modules, {"tui_gateway.server": None}):
-			try:
-				backend.standalone_runtime(request, "fixture", actor)
-			except HTTPException as exc:
-				if exc.detail == "standalone_runtime_unavailable":
-					raise Admitted() from exc
-				raise
+		backend.standalone_runtime(request, "fixture", actor)
 
 	def runtime(self, request, actor, authority):
-		with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(authority, actor)), \
-			patch("gateway.session_active_list.active_list", AsyncMock(side_effect=Admitted())), \
-			patch.dict(sys.modules, {"tui_gateway.server": None}):
-			try:
-				asyncio.run(backend.native_runtime(request, "fixture"))
-			except HTTPException as exc:
-				if exc.detail == "standalone_runtime_unavailable":
-					raise Admitted() from exc
-				raise
+		with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(authority, actor)):
+			asyncio.run(backend.native_runtime(request, "fixture"))
 
 	def control(self, request, actor, authority):
 		with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(authority, actor)):
@@ -78,18 +66,13 @@ class ActorGuard(unittest.TestCase):
 	def route(self, request, actor, authority):
 		api = backend.create_router(Path(self.temp.name) / "state.sqlite3", profile_reader=lambda: "fixture")
 		endpoint = next(route.endpoint for route in api.routes if route.path == "/runtime")
-		with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(authority, actor)), \
-			patch("gateway.session_active_list.active_list", AsyncMock(side_effect=PassedRoute())), \
-			patch.dict(sys.modules, {"tui_gateway.server": None}):
-			try:
-				asyncio.run(endpoint(request))
-			except PassedRoute as exc:
-				raise Admitted() from exc
+		with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(authority, actor)):
+			asyncio.run(endpoint(request))
 
 	def outcome(self, site, request, actor, authority):
 		try:
 			getattr(self, site)(request, actor, authority)
-		except Admitted:
+		except (Admitted, PassedRoute):
 			return "admitted"
 		except HTTPException as exc:
 			return exc.status_code, exc.detail
@@ -129,7 +112,16 @@ class ActorGuard(unittest.TestCase):
 		for name, ((request, actor, authority), expected) in cases.items():
 			for site, outcome in expected.items():
 				with self.subTest(name, site=site):
-					self.assertEqual(self.outcome(site, request, actor, authority), outcome)
+					server = SimpleNamespace(_launch_home=lambda: self.home, _sessions_lock=Lock(), _sessions={})
+					admitted = PassedRoute if site == "route" else Admitted
+					with patch.dict(sys.modules, {"tui_gateway.server": server}), \
+							patch("gateway.session_active_list.active_list", side_effect=admitted) as listing, \
+							patch("tui_gateway.ws_legacy_fallback._own_profile_read", side_effect=admitted) as snapshot:
+						actual = self.outcome(site, request, actor, authority)
+					if outcome != "admitted":
+						listing.assert_not_called()
+						snapshot.assert_not_called()
+					self.assertEqual(actual, outcome)
 
 
 if __name__ == "__main__":

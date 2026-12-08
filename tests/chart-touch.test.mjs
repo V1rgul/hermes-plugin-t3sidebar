@@ -23,9 +23,13 @@ test('a vertical swipe over a Usage or Limits chart still scrolls the page', asy
   for (const id of ['usage', 'limits']) {
     await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, mock.control.contributions.find(item => item.id === id).render())));
     await tick(); await tick();
-    assert.ok(document.querySelector('.su-plot'), `${id} draws a chart`);
-    const css = document.querySelector('.su > style').textContent;
-    const rules = [...css.matchAll(/(^|\})\s*([^{}]*\.su-plot[^{}]*)\{([^}]*)\}/g)].filter(match => /touch-action/.test(match[3])).map(match => `${match[2].trim()}{${match[3].match(/touch-action:[^;]+/)[0]}}`);
-    assert.deepEqual(rules, ['.su-plot{touch-action:pan-y}'], id);
+    const plots = [...document.querySelectorAll('.su-plot')];
+    assert.ok(plots.length > 0, `${id} draws a chart`);
+    const rules = [...document.querySelector('.su > style').sheet.cssRules]
+      .map(rule => [rule.selectorText, rule.style?.getPropertyValue('touch-action').trim()]).filter(([selector, action]) => selector && action);
+    for (const plot of plots) {
+      const actions = rules.filter(([selector]) => plot.matches(selector)).map(([, action]) => action);
+      assert.deepEqual([...new Set(actions)], ['pan-y'], `${id} plots allow vertical panning`);
+    }
   }
 });

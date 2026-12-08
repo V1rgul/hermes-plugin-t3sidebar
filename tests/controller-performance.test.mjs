@@ -67,7 +67,7 @@ function track(promise) {
 }
 
 for (const action of ['pin', 'snooze', 'restore', 'archive', 'unarchive', 'rename', 'delete', 'open', 'open-wake']) {
-  test(`${action} waits for exact verification and reconciles only resources without verified publication`, { timeout: 3000 }, async t => {
+  test(`${action} waits for exact verification and reconciles only resources without verified publication`, { timeout: 30000 }, async t => {
     const f = fixture(t, action), before = f.client.getQueriesData({ queryKey: f.prefix }), operation = track(f.run());
     await f.verification.started;
     assert.equal(operation.settled, false, 'unverified work must remain pending');
@@ -84,7 +84,7 @@ for (const action of ['pin', 'snooze', 'restore', 'archive', 'unarchive', 'renam
 }
 
 for (const action of ['pin', 'archive', 'unarchive', 'rename', 'delete', 'open', 'open-wake']) {
-  test(`${action} cannot publish after an epoch/source ABA during verification`, { timeout: 3000 }, async t => {
+  test(`${action} cannot publish after an epoch/source ABA during verification`, { timeout: 30000 }, async t => {
     const f = fixture(t, action), before = f.client.getQueriesData({ queryKey: f.prefix });
     const operation = track(f.run());
     await f.verification.started;
@@ -98,7 +98,7 @@ for (const action of ['pin', 'archive', 'unarchive', 'rename', 'delete', 'open',
 }
 
 for (const [action, flag] of [['pin', 'dropWrite'], ['archive', 'dropArchiveWrite'], ['rename', 'dropRename'], ['delete', 'dropDelete']]) {
-  test(`${action} verification failure rejects before an unrelated refresh finishes`, { timeout: 3000 }, async t => {
+  test(`${action} verification failure rejects before an unrelated refresh finishes`, { timeout: 30000 }, async t => {
     const f = fixture(t, action, { verify: false });
     mock.control[flag] = true;
     const before = f.client.getQueryData([...f.prefix, 'sessions']);
@@ -370,8 +370,7 @@ test('runtime, stats and Home send their GET only once their route is known, so 
     projectHome: version => ({ profile: 'default', home: version }) };
   const outcome = { runtime: value => value.sessions[0].status, stats: value => value.messages === 1 ? 'old' : 'new', projectHome: value => value };
   const path = { runtime: '/runtime', stats: '/sessions/design/stats', projectHome: '/environment' };
-  const rows = [['succeeds', true], ['fails', true], ['succeeds', false]];
-  for (const name of ['runtime', 'stats', 'projectHome']) for (const [discovery, write] of rows) await t.test(write ? `${name}, discovery ${discovery}` : `${name} without a write sends exactly one GET, after discovery`, async t => {
+  for (const name of ['runtime', 'stats', 'projectHome']) for (const discovery of ['succeeds', 'fails']) await t.test(`${name}, discovery ${discovery}`, async t => {
     let settle, version = 'old', gets = 0;
     const f = readFixture(t, { routes: () => new Promise((resolve, reject) => { settle = discovery === 'succeeds' ? resolve : reject; }), rest: async (requested, options) => {
       if (requested !== path[name]) return mock.ctx.rest(requested, options);
@@ -380,10 +379,8 @@ test('runtime, stats and Home send their GET only once their route is known, so 
     const operation = track(SEQUENTIAL_READS[name](f.controller, f.scope));
     for (let step = 0; step < 20; step++) await turn();
     assert.equal(gets, 0, 'no GET while discovery is pending');
-    if (write) {
-      await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
-      version = 'new';
-    }
+    await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
+    version = 'new';
     settle(discovery === 'succeeds' ? [{ ...f.scope }] : new Error('route discovery failed')); await operation.done;
     if (discovery === 'fails') {
       assert.equal(operation.error?.message, 'route discovery failed');
@@ -391,7 +388,7 @@ test('runtime, stats and Home send their GET only once their route is known, so 
       return;
     }
     assert.equal(operation.error, undefined);
-    assert.equal(outcome[name](operation.value), write ? 'new' : 'old', write ? 'the answer includes the write' : 'the current answer');
+    assert.equal(outcome[name](operation.value), 'new', 'the answer includes the write');
     assert.equal(gets, 1, 'exactly one GET, sent once the route is known');
   });
 });

@@ -10,6 +10,8 @@ npm ci --ignore-scripts --no-audit --no-fund && npm run test:all
 
 `test:all` runs the frontend (Node test runner on the real React tree), backend (`unittest` with a real FastAPI client) and Chromium suites concurrently; `--max-processes 1` runs them serially. The backend suite runs on Hermes's own Python environment; `HERMES_DISABLE_LAZY_INSTALLS=1` disables automatic dependency installs. The browser suite needs a Playwright Chromium (`npx playwright install chromium` or `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`); it never downloads one by itself.
 
+Each suite runs through `tests/run-in-memory.mjs`, which points `TMPDIR` at a private directory in `/dev/shm` (when it has 1 GiB free) and removes it afterwards: the suites' SQLite and Chromium fsyncs on a disk shared with other worktrees used to stall for seconds and trip deadlines. Tests must not depend on wall-clock speed: drive clocks (`t.mock.timers`, injected clocks, Playwright `page.clock`), wait for the observed state instead of sleeping, and keep real deadlines only as generous hang guards. The browser suite writes its review screenshots to `t3-sidebar-ui-verification` in the outer `TMPDIR` only with `T3SIDEBAR_SCREENSHOTS=1`.
+
 `npm run harness` serves the sidebar with synthetic data at `http://127.0.0.1:4173`, for quick visual checks only.
 
 ## Testing a change

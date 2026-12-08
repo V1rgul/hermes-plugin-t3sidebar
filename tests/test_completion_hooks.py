@@ -94,10 +94,24 @@ class CompletionHookTests(unittest.TestCase):
 			except sqlite3.OperationalError:
 				return {}
 
-	def delegate(self, name="deleg_1", session="human", state="running", owner="parent_session_id", delivery="pending", home=None):
+	def pin_epoch(self, start=1800000000.0):
+		epoch = SimpleNamespace(now=start)
+		clock = lambda: epoch.now
+		for patcher in (patch.object(hooks, "time", SimpleNamespace(time=clock)), patch.object(self.observer.store, "clock", clock),
+				patch.object(self.observer, "clock", lambda: epoch.now - start)):
+			patcher.start()
+			self.addCleanup(patcher.stop)
+		return epoch
+
+	def delegate(self, name="deleg_1", session="human", state="running", owner="parent_session_id", delivery="pending", home=None, at=None):
+		at = time.time() if at is None else at
 		with closing(sqlite3.connect((home or self.home) / "state.db")) as connection:
-			connection.execute(f"INSERT INTO async_delegations (delegation_id, origin_session, {owner}, state, dispatched_at, updated_at, delivery_state) VALUES (?, '', ?, ?, ?, ?, ?)", (name, session, state, time.time(), time.time(), delivery))
+			connection.execute(f"INSERT INTO async_delegations (delegation_id, origin_session, {owner}, state, dispatched_at, updated_at, delivery_state) VALUES (?, '', ?, ?, ?, ?, ?)", (name, session, state, at, at, delivery))
 			connection.commit()
+
+	def clear_delegation(self, name):
+		with closing(sqlite3.connect(self.home / "state.db")) as connection, connection:
+			connection.execute("DELETE FROM async_delegations WHERE delegation_id = ?", (name,))
 
 	def owe(self, name="waiting", unit="waiting-unit", state="resumable", home=None, **fields):
 		# An automatic-resume promise outlives its silently delivered unit: the scheduler still owes the parent a result or failure.
@@ -295,16 +309,21 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertEqual(self.markers(), {})
 
 	def test_live_dispatch_and_already_finished_dispatch_are_suppressed(self):
-		for state in ("running", "finalizing", "stalling", "unknown", "completed"):
-			with self.subTest(state=state):
-				turn = "dispatch-" + state
+		epoch = self.pin_epoch()
+		cases = [(state, "delivered", True) for state in ("running", "finalizing", "stalling", "unknown")]
+		cases += [("completed", "delivered", False), ("completed", "pending", True)]
+		for state, delivery, pending in cases:
+			with self.subTest(state=state, delivery=delivery):
+				turn = f"dispatch-{state}-{delivery}"
 				self.begin(turn=turn)
-				self.delegate("deleg-" + state, state=state)
+				epoch.now += 1
+				self.delegate(turn, state=state, delivery=delivery, at=epoch.now)
 				self.end(turn=turn)
 				self.assertEqual(self.markers(), {})
-		with closing(sqlite3.connect(self.home / "state.db")) as connection:
-			connection.execute("UPDATE async_delegations SET state = 'completed'")
-			connection.commit()
+				self.assertEqual(self.runs()["human"]["pending"], pending)
+			epoch.now += 1
+			if delivery == "delivered":
+				self.clear_delegation(turn)
 		self.db.create_session("child", "cli", parent_session_id="human", model_config={"_delegate_from": "human"})
 		self.begin("child", "child-result", platform="subagent")
 		self.end("child", "child-result", platform="subagent")
@@ -324,16 +343,21 @@ class CompletionHookTests(unittest.TestCase):
 		self.db.end_session("human", "compression")
 		self.db.create_session("tip", "cli", parent_session_id="human")
 		self.db.create_session("other", "cli")
-		self.delegate("other-child", session="other")
+		epoch = self.pin_epoch()
+		self.delegate("other-child", session="other", at=epoch.now - 1)
 		self.begin("tip")
 		self.end("tip")
-		self.assertIn("human", self.markers())
+		expected = {"human": {"done_token": "human:task:turn1", "done_at": epoch.now}}
+		self.assertEqual(self.markers(), expected)
 		for owner in ("parent_session_id", "origin_session_id", "origin_ui_session_id"):
-			turn = "alias-" + owner
-			self.begin("tip", turn)
-			self.delegate(turn, session="human", owner=owner)
-			self.end("tip", turn)
-		self.assertEqual(self.markers()["human"]["done_token"], "human:task:turn1")
+			with self.subTest(owner=owner):
+				turn = "alias-" + owner
+				epoch.now += 1
+				self.begin("tip", turn)
+				self.delegate(turn, session="human", owner=owner, at=epoch.now)
+				self.end("tip", turn)
+				self.assertEqual(self.markers(), expected)
+			self.clear_delegation(turn)
 
 	def test_observer_does_not_write_native_database(self):
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
@@ -350,18 +374,27 @@ class CompletionHookTests(unittest.TestCase):
 			def __iter__(self):
 				raise AssertionError("content consumed")
 		trap = ContentTrap()
-		self.begin(user_message=trap, conversation_history=trap, result=trap)
-		self.end(final_response=trap, result=trap, messages=trap)
-		self.assertIn("human", self.markers())
-		self.assertNotIn("ContentTrap", repr(self.observer._receipts))
+		prompt = "private-staged-fixture-prompt"
+		for turn, history in (("staged", self.staged(prompt)), ("poison", trap)):
+			with self.subTest(turn=turn):
+				self.begin(turn=turn, user_message=trap, conversation_history=history, result=trap)
+				self.assertIsNone(self.runs()["human"]["ended_at"])
+				open_receipt = repr(self.observer._receipts[("task", turn)])
+				self.assertNotIn(prompt, open_receipt)
+				self.assertNotIn("ContentTrap", open_receipt)
+				self.end(turn=turn, final_response=trap, result=trap, messages=trap)
+				self.assertEqual(self.markers()["human"]["done_token"], turn)
+				self.assertNotIn("ContentTrap", repr(self.observer._receipts))
 
 	def test_unknown_schema_and_io_errors_fail_open(self):
 		with patch.object(hooks, "native_snapshot", side_effect=RuntimeError("unavailable")):
-			self.assertEqual(self.begin(), [])
-		self.assertEqual(self.end(), [])
+			self.begin()
+		self.end()
+		self.assertEqual(self.markers(), {})
 		self.begin(turn="write-error")
-		with patch.object(self.observer.store, "record", side_effect=OSError("unwritable")):
-			self.assertEqual(self.end(turn="write-error"), [])
+		with patch.object(self.observer.store, "record", side_effect=OSError("unwritable")) as record:
+			self.end(turn="write-error")
+		record.assert_called_once_with("human", "write-error", current_only=True)
 		self.assertEqual(self.markers(), {})
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
 			connection.execute("DROP TABLE async_delegations")
@@ -403,41 +436,53 @@ class CompletionHookTests(unittest.TestCase):
 				self.assertTrue(run["started_at"] <= ended["ended_at"] <= time.time())
 
 	def test_next_turn_replaces_start_and_a_late_end_of_the_previous_turn_keeps_it_open(self):
+		epoch = self.pin_epoch()
 		self.begin(turn="first")
-		first = self.runs()["human"]["started_at"]
+		self.assertEqual(self.runs()["human"]["started_at"], 1800000000.0)
+		epoch.now = 1800000001.0
 		self.begin(turn="second")
-		second = self.runs()["human"]["started_at"]
-		self.assertGreaterEqual(second, first)
+		self.assertEqual(self.runs()["human"]["started_at"], 1800000001.0)
+		epoch.now = 1800000002.0
 		self.end(turn="first")
-		self.assertEqual(self.runs(), {"human": {"started_at": second, "ended_at": None, "pending": False}})
+		self.assertEqual(self.runs(), {"human": {"started_at": 1800000001.0, "ended_at": None, "pending": False}})
+		epoch.now = 1800000003.0
 		self.end(turn="second")
-		self.assertIsNotNone(self.runs()["human"]["ended_at"])
+		self.assertEqual(self.runs()["human"]["ended_at"], 1800000003.0)
 
 	def test_wake_ups_keep_the_user_work_start_until_the_next_user_turn(self):
+		start = 1800000000.0
+		epoch = self.pin_epoch(start)
 		self.begin(turn="user")
-		start = self.runs()["human"]["started_at"]
-		self.delegate()
+		self.assertEqual(self.runs()["human"]["started_at"], start)
+		self.delegate(at=start + 1)
+		epoch.now = start + 2
 		self.end(turn="user")
 		self.assertTrue(self.runs()["human"]["pending"])
+		epoch.now = start + 3
 		self.begin(turn="subagent-result")
 		self.assertEqual(self.runs()["human"]["started_at"], start)
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
-			connection.execute("UPDATE async_delegations SET state = 'completed', delivery_state = 'delivered'")
+			connection.execute("UPDATE async_delegations SET state = 'completed', delivery_state = 'delivered', updated_at = ?", (start + 4,))
 			connection.commit()
+		epoch.now = start + 5
 		with patch.object(hooks, "awaits_processes", return_value=True) as awaits:
 			self.end(turn="subagent-result")
 		awaits.assert_called_once_with({"human", "task"})
+		epoch.now = start + 6
 		self.begin(turn="process-notice")
 		self.assertEqual(self.runs()["human"]["started_at"], start)
+		epoch.now = start + 7
 		self.end(turn="process-notice")
 		self.assertFalse(self.runs()["human"]["pending"])
-		self.db.set_meta("heartbeat:human", json.dumps({"status": "active", "last_fired_at": time.time()}))
+		self.db.set_meta("heartbeat:human", json.dumps({"status": "active", "last_fired_at": start + 8}))
+		epoch.now = start + 9
 		self.begin(turn="heartbeat")
 		self.assertEqual(self.runs()["human"]["started_at"], start)
+		epoch.now = start + 10
 		self.end(turn="heartbeat")
-		time.sleep(0.01)
+		epoch.now = start + 11
 		self.begin(turn="next-user")
-		self.assertGreater(self.runs()["human"]["started_at"], start)
+		self.assertEqual(self.runs()["human"]["started_at"], start + 11)
 
 	def test_a_result_still_undelivered_continues_only_if_it_finished_during_the_turn(self):
 		self.delegate("stale", state="completed")
@@ -464,8 +509,10 @@ class CompletionHookTests(unittest.TestCase):
 			self.addCleanup(patcher.stop)
 		process_registry._running["proc_other"] = ProcessSession(id="proc_other", command="serve", owner_task_id="other-task", session_key="other-route", started_at=1, notify_on_complete=True)
 		watchers.update({"proc_build", "proc_other"})
+		start = 1800000000.0
+		epoch = self.pin_epoch(start)
 		self.begin(turn="user")
-		start = self.runs()["human"]["started_at"]
+		epoch.now = start + 1
 		self.end(turn="user")
 		self.assertTrue(self.runs()["human"]["pending"])
 		self.assertEqual(self.markers(), {})
@@ -473,13 +520,16 @@ class CompletionHookTests(unittest.TestCase):
 		process._completion_event.set()
 		completions.put({"type": "completion", "session_id": "proc_build", "owner_task_id": "task"})
 		watchers.discard("proc_build")
+		epoch.now = start + 2
 		self.begin(turn="process-notice")
+		self.assertEqual(self.runs()["human"]["started_at"], start)
+		epoch.now = start + 3
 		self.end(turn="process-notice")
 		self.assertFalse(self.runs()["human"]["pending"])
 		self.assertEqual(self.markers()["human"]["done_token"], "process-notice")
-		time.sleep(0.01)
+		epoch.now = start + 4
 		self.begin(turn="next-user")
-		self.assertGreater(self.runs()["human"]["started_at"], start)
+		self.assertEqual(self.runs()["human"]["started_at"], start + 4)
 		# Outside the gateway, the queue is the delivery signal.
 		with patch.object(hooks, "gateway_runner", return_value=None):
 			self.assertTrue(hooks.awaits_processes({"task"}))
@@ -630,15 +680,18 @@ class CompletionHookTests(unittest.TestCase):
 		awaits.assert_called_once_with({"human", "tip"})
 
 	def test_stop_does_not_carry_pending_work_into_the_next_turn(self):
+		start = 1800000000.0
+		epoch = self.pin_epoch(start)
 		self.begin(turn="user")
-		start = self.runs()["human"]["started_at"]
-		self.delegate()
+		self.assertEqual(self.runs()["human"]["started_at"], start)
+		self.delegate(at=start + 1)
+		epoch.now = start + 2
 		with patch.object(hooks, "awaits_processes", return_value=True):
 			self.end(turn="user", completed=False, interrupted=True)
 		self.assertFalse(self.runs()["human"]["pending"])
-		time.sleep(0.01)
+		epoch.now = start + 3
 		self.begin(turn="next-user")
-		self.assertGreater(self.runs()["human"]["started_at"], start)
+		self.assertEqual(self.runs()["human"]["started_at"], start + 3)
 
 	def test_non_human_turns_and_timer_write_failures_never_affect_done(self):
 		self.begin(turn="worker", platform="cron")
@@ -651,23 +704,34 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertEqual(self.markers()["human"]["done_token"], "human:task:turn1")
 
 	def test_slow_begin_worker_cannot_absorb_new_finished_dispatch(self):
+		start = 1800000000.0
+		epoch = self.pin_epoch(start)
 		entered, release = threading.Event(), threading.Event()
-		native_snapshot = hooks.native_snapshot
+		native_snapshot, snapshots = hooks.native_snapshot, []
 		def delayed(*args, **kwargs):
 			entered.set()
-			self.assertTrue(release.wait(5))
-			return native_snapshot(*args, **kwargs)
+			release.wait()
+			snapshot = native_snapshot(*args, **kwargs)
+			snapshots.append(snapshot)
+			return snapshot
 		with patch.object(hooks, "native_snapshot", side_effect=delayed):
 			from contextvars import copy_context
 			with ThreadPoolExecutor(max_workers=1) as executor:
 				future = executor.submit(copy_context().run, self.observer.on_pre_llm_call, **self.payload())
-				self.assertTrue(entered.wait(5))
-				# A timed-out hook can outlive native tool admission.
-				self.delegate(state="completed")
-				release.set()
-				self.assertIsNone(future.result(timeout=5))
+				try:
+					self.assertTrue(entered.wait(30), "begin did not reach the native snapshot")
+					# A timed-out hook can outlive native tool admission.
+					epoch.now = start + 1
+					self.delegate(state="completed", at=epoch.now)
+				finally:
+					release.set()
+				future.result(timeout=30)
+		self.assertEqual([getattr(snapshot, "root", None) for snapshot in snapshots], ["human"])
+		self.assertEqual(self.runs(), {"human": {"started_at": start, "ended_at": None, "pending": False}})
+		epoch.now = start + 2
 		self.end()
 		self.assertEqual(self.markers(), {})
+		self.assertEqual(self.runs(), {"human": {"started_at": start, "ended_at": start + 2, "pending": True}})
 
 	def archive(self, session="human"):
 		self.assertTrue(self.db.set_session_archived(session, True, notify=False))
@@ -698,7 +762,6 @@ class CompletionHookTests(unittest.TestCase):
 		self.db.set_session_hidden("human", True)
 		self.archive()
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
-			before = "\n".join(connection.iterdump())
 			connection.execute("UPDATE sessions SET archived = 0 WHERE id = 'human'")
 			expected = "\n".join(connection.iterdump())
 			connection.rollback()
@@ -707,7 +770,6 @@ class CompletionHookTests(unittest.TestCase):
 			with patch("hermes_cli.lifecycle.invoke_hook", self.manager.invoke_hook):
 				context = _collect_pre_llm_call_context(agent, effective_task_id="task", turn_id="resumed-turn", original_user_message="new real activity", messages=[], conversation_history=[])
 		self.assertEqual(context, "")
-		self.assertNotEqual(before, expected)
 		self.assertEqual(self.native_flags(), {"human": 0})
 		with closing(sqlite3.connect(self.home / "state.db")) as connection:
 			self.assertEqual("\n".join(connection.iterdump()), expected)
@@ -962,17 +1024,24 @@ class CompletionHookTests(unittest.TestCase):
 					self.assert_put_aside(how)
 
 	def test_a_steer_typed_during_a_turn_ends_it_at_the_turn_end(self):
-		self.db.append_message("human", "user", "a steer from an earlier turn", display_kind="steer")
-		time.sleep(.01)
-		self.put_aside("park")
-		self.begin(turn="quiet", conversation_history=self.staged("report", "process_complete"))
-		self.end(turn="quiet")
-		self.assert_put_aside("park")
-		self.begin(turn="steered", conversation_history=self.staged("report", "process_complete"))
-		self.db.append_message("human", "user", "a steer", display_kind="steer")
-		self.assert_put_aside("park")
-		self.end(turn="steered")
-		self.assert_resumed()
+		start = 1800000000.0
+		epoch = self.pin_epoch(start)
+		api = sidebar_api()
+		store = api.HermesT3SidebarStore
+		with patch.object(api, "HermesT3SidebarStore", lambda path: store(path, lambda: epoch.now)):
+			self.db.append_message("human", "user", "a steer from an earlier turn", display_kind="steer", timestamp=start - 2)
+			self.put_aside("park")
+			self.begin(turn="quiet", conversation_history=self.staged("report", "process_complete"))
+			epoch.now = start + 1
+			self.end(turn="quiet")
+			self.assert_put_aside("park")
+			epoch.now = start + 2
+			self.begin(turn="steered", conversation_history=self.staged("report", "process_complete"))
+			self.db.append_message("human", "user", "a steer", display_kind="steer", timestamp=start + 3)
+			self.assert_put_aside("park")
+			epoch.now = start + 4
+			self.end(turn="steered")
+			self.assert_resumed()
 
 	def test_no_user_row_nonhuman_platform_or_another_session_leave_it_put_aside(self):
 		self.stored_session("other", "cli")

@@ -124,19 +124,19 @@ class NativeArchives(unittest.TestCase):
 		with patch.object(backend, "open_session_db", side_effect=self.open_db):
 			client = self.client()
 			rows = []
-			for offset in range(4):
-				response = client.get(f"/archives?offset={offset}&limit=1")
-				self.assertEqual(response.status_code, 200, response.text)
-				page = response.json()
-				self.assertEqual(page["has_more"], offset < 3)
-				rows.extend(page["sessions"])
+			with patch.object(backend.HermesT3SidebarStore, "organized_ids", return_value=()) as ids:
+				for offset in range(4):
+					response = client.get(f"/archives?offset={offset}&limit=1")
+					ids.assert_not_called()
+					self.assertEqual(response.status_code, 200, response.text)
+					page = response.json()
+					self.assertEqual(page["has_more"], offset < 3)
+					rows.extend(page["sessions"])
 			self.assertEqual({row["id"] for row in rows}, {"older", "hidden", "newer"})
 			self.assertEqual(len(rows), 3)
 			self.assertTrue(all(row["archived"] is True for row in rows))
 			self.assertEqual(client.get("/sessions").json()["sessions"], [])
 		self.assertEqual(self.db_path.read_bytes(), before)
-		with patch.object(backend, "native_archives", return_value={"sessions": [], "offset": 0, "limit": 500, "has_more": False}), patch.object(backend.HermesT3SidebarStore, "state", side_effect=AssertionError("no archive backfill")):
-			self.assertEqual(self.client().get("/archives").status_code, 200)
 
 	def test_exact_id_missing_alias_and_storage_failure(self):
 		with closing(native_fixture(self.db_path)) as db:

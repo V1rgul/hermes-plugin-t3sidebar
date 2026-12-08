@@ -20,6 +20,8 @@ plugin = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = plugin
 SPEC.loader.exec_module(plugin)
 
+WATCHDOG_S = 30
+
 
 class SamplerLifecycleTests(unittest.TestCase):
 	def setUp(self):
@@ -31,10 +33,17 @@ class SamplerLifecycleTests(unittest.TestCase):
 		factory = patch.object(backend.usage_limits, "LimitsSampler", side_effect=self.make_sampler)
 		factory.start()
 		self.addCleanup(factory.stop)
+		self.samplers = []
+		self.addCleanup(self.stop_samplers)
+
+	def stop_samplers(self):
+		for sampler in self.samplers:
+			sampler.stop(WATCHDOG_S)
+		self.assertFalse(any(sampler._thread is not None and sampler._thread.is_alive() for sampler in self.samplers))
 
 	def make_sampler(self, store, **kwargs):
 		sampler = self.sampler_type(store, first_delay_s=60, collector=lambda: [], **kwargs)
-		self.addCleanup(sampler.stop)
+		self.samplers.append(sampler)
 		return sampler
 
 	@contextmanager
@@ -93,27 +102,46 @@ class SamplerLifecycleTests(unittest.TestCase):
 
 	def test_unload_waits_for_admitted_start_and_then_stops_it(self):
 		unload = self.register()
-		entered, release, closing = threading.Event(), threading.Event(), threading.Event()
+		entered, release, attempting = threading.Event(), threading.Event(), threading.Event()
+		closing, blocked = [], []
+		limits = backend.usage_limits
+		lock = limits._OWNERS_LOCK
 		native_start = self.sampler_type.start
+
+		class ObservedLock:
+			def __enter__(self):
+				if closing and threading.current_thread() is closing[0]:
+					acquired = lock.acquire(blocking=False)
+					blocked.append(not acquired)
+					attempting.set()
+					if acquired:
+						return
+				lock.acquire()
+
+			def __exit__(self, *exc):
+				lock.release()
+
 		def gated_start(sampler):
 			entered.set()
-			if not release.wait(5):
-				raise TimeoutError("test start gate")
+			release.wait()
 			return native_start(sampler)
+
 		def close():
-			closing.set()
+			closing.append(threading.current_thread())
 			unload()
-		with ThreadPoolExecutor(max_workers=2) as pool, patch.object(self.sampler_type, "start", gated_start):
-			with self.scope():
-				starting = pool.submit(contextvars.copy_context().run, backend.ensure_limits_sampler)
-			try:
-				self.assertTrue(entered.wait(5))
-				stopping = pool.submit(close)
-				self.assertTrue(closing.wait(5))
-			finally:
-				release.set()
-			sampler = starting.result(timeout=5)
-			stopping.result(timeout=5)
+		self.enterContext(patch.object(limits, "_OWNERS_LOCK", ObservedLock()))
+		self.enterContext(patch.object(self.sampler_type, "start", gated_start))
+		pool = self.enterContext(ThreadPoolExecutor(max_workers=2))
+		self.addCleanup(release.set)
+		with self.scope():
+			starting = pool.submit(contextvars.copy_context().run, backend.ensure_limits_sampler)
+		self.assertTrue(entered.wait(WATCHDOG_S))
+		stopping = pool.submit(close)
+		self.assertTrue(attempting.wait(WATCHDOG_S), "unload attempted to enter the ownership lock")
+		self.assertEqual(blocked, [True], "unload could not pass the admitted start")
+		release.set()
+		sampler = starting.result(timeout=WATCHDOG_S)
+		stopping.result(timeout=WATCHDOG_S)
 		self.assertFalse(sampler._thread.is_alive())
 		with self.scope():
 			self.assertIsNone(backend.ensure_limits_sampler())

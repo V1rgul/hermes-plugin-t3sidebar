@@ -4,10 +4,12 @@ import ast
 import importlib.util
 import json
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -36,9 +38,9 @@ class CompletionTests(unittest.TestCase):
 		self.now = 1800000000.25
 		self.producer = CompletionStore(self.path, lambda: self.now)
 
-	def client(self, **kwargs):
+	def client(self, *, clock=None, **kwargs):
 		app = FastAPI()
-		app.include_router(backend.create_router(self.path, lambda: self.now, **kwargs))
+		app.include_router(backend.create_router(self.path, clock or (lambda: self.now), **kwargs))
 		client = TestClient(app)
 		self.addCleanup(client.close)
 		return client
@@ -61,8 +63,9 @@ class CompletionTests(unittest.TestCase):
 	def test_offline_producer_creates_only_ledger_then_reopen(self):
 		self.assertTrue(self.producer.record("same", "turn-1"))
 		with closing(sqlite3.connect(self.path)) as connection:
-			self.assertEqual({row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")},
-							 {"session_completions", "completion_receipts", "session_runs"})
+			tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+			self.assertNotIn("session_metadata", tables)
+		self.assertFalse((Path(self.temp.name) / "profile" / "state.db").exists())
 		self.assertEqual(self.state(self.client()), {
 			"version": 1, "sessions": {}, "completions": {"same": self.marker()}, "runs": {}, "build": backend.UI_BUILD,
 		})
@@ -204,38 +207,29 @@ class CompletionTests(unittest.TestCase):
 	def test_reserved_writer_does_not_block_combined_readonly_snapshot(self):
 		client = self.client()
 		self.act(client, "pin")
+		self.producer.begin_run("same", "turn-1", self.now - 1)
 		self.producer.record("same", "turn-1")
 		expected = self.state(client)
-		with closing(sqlite3.connect(self.path, isolation_level=None)) as writer, ThreadPoolExecutor(max_workers=1) as pool:
+		entered = Event()
+		connect = sqlite3.connect
+		def without_busy_wait(*args, **kwargs):
+			kwargs["timeout"] = 0
+			return connect(*args, **kwargs)
+		def read():
+			entered.set()
+			return self.state(client)
+		with closing(connect(self.path, isolation_level=None)) as writer, ThreadPoolExecutor(max_workers=1) as pool:
 			writer.execute("BEGIN IMMEDIATE")
-			writer.execute("UPDATE session_metadata SET pinned = 0")
-			writer.execute("UPDATE session_completions SET done_token = 'uncommitted'")
-			future = pool.submit(self.state, client)
 			try:
-				self.assertEqual(future.result(timeout=.5), expected)
+				writer.execute("UPDATE session_metadata SET pinned = 0")
+				writer.execute("UPDATE session_completions SET done_token = 'uncommitted'")
+				writer.execute("UPDATE session_runs SET pending = 1")
+				with patch.object(backend.sqlite3, "connect", without_busy_wait):
+					future = pool.submit(read)
+					self.assertTrue(entered.wait(30), "state reader did not start")
+					self.assertEqual(future.result(timeout=30), expected)
 			finally:
 				writer.execute("ROLLBACK")
-				future.result(timeout=2)
-
-	def test_current_get_reads_all_three_tables_in_one_snapshot_without_receipts(self):
-		client = self.client()
-		self.state(client)
-		statements = []
-		connect = sqlite3.connect
-		def traced(*args, **kwargs):
-			self.assertIn("mode=ro", str(args[0]))
-			conn = connect(*args, **kwargs)
-			conn.set_trace_callback(statements.append)
-			return conn
-		before = self.path.read_bytes()
-		with patch.object(backend.sqlite3, "connect", traced):
-			self.state(client)
-		self.assertEqual([s.split()[0] for s in statements], ["BEGIN", "SELECT", "SELECT", "SELECT", "COMMIT"])
-		self.assertIn("session_metadata", statements[1])
-		self.assertIn("session_completions", statements[2])
-		self.assertIn("session_runs", statements[3])
-		self.assertNotIn("completion_receipts", " ".join(statements))
-		self.assertEqual(self.path.read_bytes(), before)
 
 	def test_strict_ack_payload_validation_never_changes_state(self):
 		self.producer.record("same", "turn-1")
@@ -246,8 +240,10 @@ class CompletionTests(unittest.TestCase):
 			*({"action": "ack_done", "done_token": token} for token in (None, "", 1, True, [], {}, "x" * 257)),
 			*({"action": "ack_done", "done_token": "turn-1", key: value} for key, value in
 			  (("done_at", self.now), ("wake_at", None), ("woke_at", None), ("profile", "other"), ("path", "other"))),
-			*({"action": action, "done_token": token} for action in
-			  ("pin", "unpin", "settle", "restore", "snooze", "ack_wake") for token in (None, "turn-1")),
+			*({**body, "done_token": token} for body in (
+				*({"action": action} for action in ("pin", "unpin", "settle", "restore")),
+				{"action": "snooze", "wake_at": self.now + 1}, {"action": "ack_wake", "woke_at": self.now},
+			) for token in (None, "turn-1")),
 			{"action": "complete", "done_token": "turn-1"},
 		]
 		for body in bodies:
@@ -331,7 +327,6 @@ class CompletionTests(unittest.TestCase):
 			with self.subTest(now=now), self.assertRaises(ValueError):
 				CompletionStore(self.path, lambda: now).record("same", "turn-1")
 		self.assertTrue(self.producer.record("same", "turn-1"))
-		self.assertEqual(ledger.SESSION_ID_PATTERN, backend.SESSION_ID_PATTERN)
 
 	def test_static_helpers_respect_caller_transaction(self):
 		self.path.parent.mkdir(parents=True)
@@ -348,33 +343,61 @@ class CompletionTests(unittest.TestCase):
 			self.assertEqual(connection.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [])
 
 	def test_offline_stdlib_subprocess_and_concurrent_sqlite_producers(self):
-		source = '''import importlib.util, json, sys
+		source = '''import importlib.util, json, socket, sqlite3, sys
 spec = importlib.util.spec_from_file_location("offline_ledger", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 assert not any(name.startswith(("fastapi", "pydantic", "hermes_state")) for name in sys.modules)
 store = module.CompletionStore(sys.argv[2], lambda: 1234.5)
-print(json.dumps([store.record("process-shared", "same-turn"), *[store.record("process-" + sys.argv[3], "turn-" + str(i)) for i in range(10)]]))
+sid = "process-" + sys.argv[3]
+with socket.socket(fileno=int(sys.argv[4])) as gate:
+    gate.sendall(b"r")
+    assert gate.recv(1) == b""
+    connect = sqlite3.connect
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(lambda sql: gate.sendall(b"w") if sql == "BEGIN IMMEDIATE" else None)
+        return conn
+    sqlite3.connect = traced
+    try:
+        shared = store.record("process-shared", "same-turn")
+    finally:
+        sqlite3.connect = connect
+print(json.dumps([shared, store.record(sid, "turn-0"), store.record(sid, "turn-1")]))
 '''
-		def run(index):
-			result = subprocess.run([sys.executable, "-c", source, str(ROOT / "completion_state.py"), str(self.path), str(index)],
-									capture_output=True, text=True, timeout=30, check=True)
+		def run(index, fd):
+			result = subprocess.run([sys.executable, "-c", source, str(ROOT / "completion_state.py"), str(self.path), str(index), str(fd)],
+									capture_output=True, text=True, timeout=60, check=True, pass_fds=(fd,))
 			return json.loads(result.stdout)
-		client = self.client()
-		with ThreadPoolExecutor(max_workers=6) as pool:
-			futures = [pool.submit(run, i) for i in range(6)]
-			for i in range(6):
-				self.act(client, "pin", f"process-{i}")
+		gate, peer = socket.socketpair()
+		with gate, peer, ThreadPoolExecutor(max_workers=2) as pool:
+			gate.settimeout(30)
+			def writer_clock():
+				# The API owns the writer reservation until both producers attempt their first transaction.
+				self.assertEqual([gate.recv(1) for _ in range(2)], [b"r", b"r"])
+				gate.shutdown(socket.SHUT_WR)
+				self.assertEqual([gate.recv(1) for _ in range(2)], [b"w", b"w"])
+				return self.now
+			futures = [pool.submit(run, i, peer.fileno()) for i in range(2)]
+			try:
+				self.act(self.client(clock=writer_clock), "pin", "process-0")
+			finally:
+				gate.shutdown(socket.SHUT_WR)
 			results = [future.result() for future in futures]
 		self.assertEqual(sum(row[0] for row in results), 1)
-		self.assertTrue(all(all(row[1:]) for row in results))
-		state = self.state(client)
-		self.assertEqual(len(state["sessions"]), 6)
-		self.assertEqual(len(state["completions"]), 7)
-		for i in range(6):
-			self.assertEqual(state["completions"][f"process-{i}"], {"done_at": 1234.5, "done_token": "turn-9"})
+		self.assertEqual([row[1:] for row in results], [[True, True], [True, True]])
+		state = self.state(self.client())
+		self.assertEqual(set(state["sessions"]), {"process-0"})
+		self.assertTrue(state["sessions"]["process-0"]["pinned"])
+		self.assertEqual(state["completions"], {
+			"process-shared": self.marker("same-turn", 1234.5),
+			**{f"process-{i}": self.marker("turn-1", 1234.5) for i in range(2)},
+		})
 		with closing(sqlite3.connect(self.path)) as connection:
-			self.assertEqual(connection.execute("SELECT count(*) FROM completion_receipts").fetchone()[0], 61)
+			self.assertCountEqual(connection.execute("SELECT session_id, turn_id FROM completion_receipts").fetchall(), [
+				("process-shared", "same-turn"),
+				*((f"process-{i}", turn) for i in range(2) for turn in ("turn-0", "turn-1")),
+			])
 			self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
 	def test_ledger_is_stdlib_and_persists_only_identifiers_and_timestamp(self):

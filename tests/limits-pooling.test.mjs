@@ -57,31 +57,52 @@ const randomAccounts = random => ACCOUNTS.filter(() => random() < 0.8).map(id =>
 
 test('the pooled history summed once per distinct time equals the one re-summed per reading exactly, ties and missing units included', () => {
   assert.deepEqual(pooledHistory([]), []);
-  const tie = [{ t: 5, account: 'a', value: 10 }, { t: 5, account: 'b', value: 0.1 }, { t: 5, account: 'a', value: 0.2 }, { t: 7, account: 'c', value: 0.7, units: 0.3 }];
-  assert.deepEqual(pooledHistory(tie), referencePooledHistory(tie));
+  const samples = Object.freeze([
+    { t: 7, account: 'c', value: 0.7, units: 0.3 }, { t: 3, account: 'a', value: 10 },
+    { t: 5, account: 'a', value: 9 }, { t: 5, account: 'b', value: 0.1, units: NaN }, { t: 5, account: 'a', value: 0.2 },
+    { t: 8, account: 'b', value: 0.1, units: 0 }
+  ].map(sample => Object.freeze(sample)));
+  assert.deepEqual(pooledHistory(samples), [
+    { t: 3, value: 10, count: 1 }, { t: 5, value: 0.2 + 0.1, count: 2 },
+    { t: 7, value: 0.2 + 0.1 + 0.3, count: 3 }, { t: 8, value: 0.2 + 0.3, count: 3 }
+  ]);
   const random = mulberry32(20261111);
-  for (let round = 0; round < 600; round++) {
-    const samples = randomSamples(random, Math.floor(random() * 80));
-    const copy = structuredClone(samples);
-    assert.deepEqual(pooledHistory(samples), referencePooledHistory(samples), `round ${round}`);
-    assert.deepEqual(samples, copy, 'the input is left untouched');
+  for (const size of [1, 2, 5, 8, 13, 21, 34, 55, 79]) {
+    const seeded = randomSamples(random, size);
+    assert.deepEqual(pooledHistory(seeded), referencePooledHistory(seeded), `size ${size}`);
   }
 });
 
 test('past reset markers from the caller\'s pooled series equal the ones that rebuilt it, for every range', () => {
-  const random = mulberry32(4242);
-  let groups = 0;
-  for (let round = 0; round < 600; round++) {
-    const samples = randomSamples(random, Math.floor(random() * 80)), accounts = randomAccounts(random), provider = random() < 0.5 ? 'openai-codex' : null;
-    const times = samples.map(sample => sample.t);
-    const from = times.length && random() < 0.8 ? times[Math.floor(random() * times.length)] - (random() < 0.5 ? 0 : 150) : -Infinity;
-    const to = times.length && random() < 0.8 ? times[Math.floor(random() * times.length)] : Infinity;
+  const accounts = [{ id: 'b', label: 'Business', priority: 2 }, { id: 'c', plan: 'prolite', priority: 1 }, { id: 'a', priority: 1 }];
+  const sample = (t, account, value, resets_at = null, units) => ({ t, account, value, resets_at, units });
+  const samples = [
+    sample(30, 'a', 60, 100, 6), sample(30, 'b', 7), sample(30, 'c', 2, 120), sample(30, 'unlisted', 3),
+    sample(10, 'a', 20, 15, 2), sample(10, 'b', 3), sample(10, 'c', 1, 100), sample(10, 'unlisted', 1),
+    sample(20, 'a', 40, 100, 4), sample(40, 'a', 58, 161, 7), sample(40, 'b', 6, null, 8), sample(40, 'c', 3, 120, 2)
+  ];
+  const provider = 'openai-codex', pooled = pooledHistory(samples);
+  for (const [from, to, times] of [[-Infinity, Infinity, [20, 30, 40]], [20, 30, [30]], [30, 39, []], [30, 40, [40]], [15, 19, []]]) {
     const expected = referencePastResetMarkers(accounts, samples, from, to, provider);
-    groups += expected.length;
-    assert.deepEqual(pastResetMarkers(accounts, samples, from, to, provider, pooledHistory(samples)), expected, `round ${round} with the caller's series`);
-    assert.deepEqual(pastResetMarkers(accounts, samples, from, to, provider), expected, `round ${round} without it`);
+    const actual = pastResetMarkers(accounts, samples, from, to, provider, pooled);
+    assert.deepEqual(actual.map(group => group.t), times);
+    assert.deepEqual(actual, expected, `range (${from}, ${to}] with the caller's series`);
+    assert.deepEqual(pastResetMarkers(accounts, samples, from, to, provider), expected, `range (${from}, ${to}] without it`);
   }
-  assert.ok(groups > 300, `the inputs produce many reset groups (${groups})`);
+  const [before, tied, after] = pastResetMarkers(accounts, samples, 10, 40, provider, pooled);
+  assert.equal(before.accounts[0].reset_at, 15, 'a reported reset before the new reading supplies the marker time');
+  assert.deepEqual(tied.accounts.map(item => [item.id, item.label, item.plan_label, item.reset_at]), [
+    ['c', 'c', 'Pro 100', 30], ['a', 'a', null, 30], ['b', 'Business', null, 30], ['unlisted', 'unlisted', null, 30]
+  ]);
+  assert.deepEqual(after.accounts.map(item => [item.id, item.gain]), [['a', 1]], 'the reset-time jump counts despite a drop in percent, but a gain without a reset or a reset without a gain does not');
   assert.deepEqual(pastResetMarkers([], [], 0, 10), []);
   assert.deepEqual(pastResetMarkers(undefined, undefined, 0, 10, null, []), []);
+
+  const random = mulberry32(4242);
+  for (const size of [5, 8, 13, 21, 34, 55, 79]) {
+    const seeded = randomSamples(random, size), metadata = randomAccounts(random), family = size % 2 ? 'openai-codex' : null;
+    const times = [...new Set(seeded.map(item => item.t))].sort((a, b) => a - b);
+    const from = times[Math.floor(times.length / 4)] - (size % 2 ? 0 : 150), to = times[Math.floor(times.length * 3 / 4)];
+    assert.deepEqual(pastResetMarkers(metadata, seeded, from, to, family, pooledHistory(seeded)), referencePastResetMarkers(metadata, seeded, from, to, family), `size ${size}`);
+  }
 });

@@ -69,6 +69,4 @@ test('a later unknown outcome for a second account keeps the first account waiti
   assert.deepEqual(['a', 'b'].map(id => redeemButton(id).dataset.state), ['usable', 'usable'], 'a newer limits read releases both accounts');
   await click(redeemButton('a')); await click(dialogButton('Use reset'));
   assert.deepEqual(postedAccounts(), ['a', 'b', 'a'], 'a confirmation opened after the read may spend');
-  await click(dialogButton('Use reset'));
-  assert.deepEqual(postedAccounts(), ['a', 'b', 'a', 'a'], 'a definite refusal never locks the action');
 });

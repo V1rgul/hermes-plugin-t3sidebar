@@ -79,11 +79,12 @@ test('memoized cards refresh title/provider/project/tokens and retain exact open
 });
 
 test('successful structurally-shared poll advances age and due snooze without a new timer', async () => {
-  const realNow = Date.now, start = realNow();
+  const realNow = Date.now, start = Math.floor(realNow() / 1000) * 1000;
   let now = start;
   Date.now = () => now;
   try {
     mock.control.rows.find(item => item.id === 'design').last_active = (start - 59_000) / 1000;
+    mock.control.metadata.sessions.snoozed.wake_at = start / 1000 + 3600;
     await mount();
     const key = [...flow.scopeKey(flow.captureScope()), 'sessions'];
     const previousData = mock.queryClient.getQueryData(key);
@@ -105,30 +106,8 @@ test('successful structurally-shared poll advances age and due snooze without a 
   } finally { Date.now = realNow; }
 });
 
-test('open snooze menu precise minutes update even when rounded card duration stays unchanged', async () => {
-  const realNow = Date.now, start = realNow();
-  let now = start;
-  Date.now = () => now;
-  try {
-    const deadline = start / 1000 + 2 * 86400 + 16 * 3600 + 12 * 60;
-    mock.control.metadata.sessions.snoozed.wake_at = deadline;
-    await mount();
-    await click(row('snoozed').querySelector('[aria-label="Snooze session"]'));
-    const key = [...flow.scopeKey(flow.captureScope()), 'sessions'], previousData = mock.queryClient.getQueryData(key);
-    const info = () => document.querySelector('.sf-snooze-remaining');
-    assert.equal(row('snoozed').querySelector('.sf-time').textContent, '3d');
-    assert.equal(info().textContent, '2d 16h 12min left');
-    now += 61_000;
-    await act(async () => mock.queryClient.refetchQueries({ queryKey: key, exact: true })); await tick();
-    assert.equal(mock.queryClient.getQueryData(key), previousData);
-    assert.equal(row('snoozed').querySelector('.sf-time').textContent, '3d');
-    assert.equal(info().textContent, '2d 16h 11min left');
-    assert.equal(mock.control.metadata.sessions.snoozed.wake_at, deadline);
-  } finally { Date.now = realNow; }
-});
-
-function denseHistory(archives = 500) {
-	mock.control.rows = Array.from({ length: 500 + archives }, (_, index) => ({ id: `dense-${index}`, title: `Dense conversation ${index}`, archived: index >= 500, last_active: Date.now() / 1000 - index, total_tokens: 12345 }));
+function denseHistory(active = 500, archives = 500) {
+	mock.control.rows = Array.from({ length: active + archives }, (_, index) => ({ id: `dense-${index}`, title: `Dense conversation ${index}`, archived: index >= active, last_active: Date.now() / 1000 - index, total_tokens: 12345 }));
 	mock.control.extra = []; mock.control.live = []; mock.control.metadata = { version: 1, sessions: {} };
 	mock.host.state.focusedStoredSessionId.set('dense-0');
 }
@@ -145,7 +124,7 @@ test('observed viewport height avoids geometry reads on scroll and keyboard navi
 	};
 	Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get() { reads++; return 108; } });
 	try {
-		denseHistory(); await mount();
+		denseHistory(81, 0); await mount();
 		const section = document.querySelector('[data-section=active]'), body = section.querySelector('.sf-section-body');
 		const observer = observers.find(observer => observer.targets?.includes(body));
 		assert.ok(observer, 'observe the actual viewport, not the full-height spacer');
@@ -186,7 +165,7 @@ test('clients without ResizeObserver retain measured scrolling and resize fallba
 	delete globalThis.ResizeObserver;
 	Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get() { reads++; return height; } });
 	try {
-		denseHistory(); await mount();
+		denseHistory(81, 0); await mount();
 		const section = document.querySelector('[data-section=active]'), body = section.querySelector('.sf-section-body');
 		assert.equal(section.querySelectorAll('.sf-row').length, 5);
 		height = 324; reads = 0;
@@ -233,10 +212,6 @@ test('windowed keyboard navigation reaches unmounted rows; search retains menus 
 	await act(async () => row('dense-0').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true }))); await tick();
 	await input(document.querySelector('input[type=search]'), 'Dense conversation 0');
 	assert.ok(document.querySelector('[role=dialog][aria-label="Session actions"]'), 'matching card menu survives changing from a window to a small result');
-	await input(document.querySelector('input[type=search]'), '');
-	await click(button('Archived (500)'));
-	await input(document.querySelector('input[type=search]'), 'Dense conversation 999');
-	assert.equal(document.querySelector('[data-section=archived]').dataset.closed, 'true');
 });
 
 function observeResources(scope = flow.captureScope()) {
@@ -305,8 +280,9 @@ test('storage/title/archive/delete/completion events refresh rich history/pages 
   } finally { resources.stop(); }
 });
 
-test('scope change, ABA activation epoch and disposal cancel pending event invalidation', async () => {
+test('scope change, ABA activation epoch and disposal cancel pending event invalidation', async t => {
   plugin.register(mock.ctx);
+  const invalidate = t.mock.method(mock.queryClient, 'invalidateQueries');
   const first = flow.captureScope(), resources = observeResources(first);
   try {
     mock.control.listener({ type: 'session.title' });
@@ -320,13 +296,15 @@ test('scope change, ABA activation epoch and disposal cancel pending event inval
       await tick();
       assert.equal(current.reads.runtime, 1);
       assert.equal(resources.reads.runtime, 0, 'same source/profile at an old epoch is untouched');
+      assert.equal(invalidate.mock.callCount(), 1);
+      invalidate.mock.resetCalls();
       const listener = mock.control.listener;
       listener({ type: 'session.title' });
       mock.control.disposers.forEach(dispose => dispose());
       await tick();
-      assert.equal(current.reads.sessions, 0, 'queued work cannot re-fetch after disposal');
+      assert.equal(invalidate.mock.callCount(), 0, 'queued work cannot invalidate after disposal');
       listener({ type: 'session.title' }); await tick();
-      assert.equal(current.reads.sessions, 0, 'a retained obsolete event callback is inert');
+      assert.equal(invalidate.mock.callCount(), 0, 'a retained obsolete event callback cannot invalidate');
     } finally { current.stop(); }
   } finally { resources.stop(); }
 });

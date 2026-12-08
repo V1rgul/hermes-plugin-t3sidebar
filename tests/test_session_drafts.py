@@ -9,10 +9,9 @@ import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from fastapi import FastAPI
@@ -118,21 +117,15 @@ class DraftSync(unittest.TestCase):
 		self.assertEqual(self.client.post(f"{PREFIX}/drafts/sync?profile=another", json={"since": 0, "sent_at": 1}).status_code, 422)
 		self.assertFalse(self.path.exists())
 
-	def test_projects_come_from_hermes_catalog_when_readable(self):
-		catalog = [SimpleNamespace(id="p1", name="Robot", icon="tools", color="#f60", folders=[SimpleNamespace(path="/work/robot")])]
-		with patch.object(backend, "card_projects", return_value=catalog) as projects:
-			project = self.sync(changes=[{"session_id": "a", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
-		self.assertEqual((project["id"], project["name"], project["cwd"]), ("p1", "Robot", "/work/robot"))
-		projects.assert_called_once_with(self.hermes_home / "state.db")
-		self.opener.assert_not_called()
-
 	def test_projects_come_from_the_catalog_beside_the_session_store_without_opening_it(self):
 		from hermes_cli import projects_db
 
 		self.hermes_home.mkdir()
 		with closing(projects_db.connect(self.hermes_home / "projects.db")) as conn:
 			pid = projects_db.create_project(conn, name="Robot", folders=["/work/robot"])
-		project = self.sync(changes=[{"session_id": "a", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
+		with patch.object(backend, "card_projects", wraps=backend.card_projects) as projects:
+			project = self.sync(changes=[{"session_id": "a", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
+		projects.assert_called_once_with(self.hermes_home / "state.db")
 		self.assertEqual((project["id"], project["name"], project["cwd"]), (pid, "Robot", "/work/robot"))
 		self.opener.assert_not_called()
 		(self.hermes_home / "projects.db").write_bytes(b"not a database")
@@ -146,14 +139,9 @@ class DraftSync(unittest.TestCase):
 		self.hermes_home.mkdir()
 		with closing(projects_db.connect(self.hermes_home / "projects.db")) as conn:
 			pid = projects_db.create_project(conn, name="Robot", folders=["/work/robot"])
-		found = {}
-		for case, sid in (("missing", "a"), ("empty", "b")):
-			if case == "empty":
-				(self.hermes_home / "state.db").write_bytes(b"")
-			drafts = self.sync(changes=[{"session_id": sid, "text": "x", "cwd": "/work/robot/firmware"}])["drafts"]
-			project = next(draft for draft in drafts if draft["session_id"] == sid)["project"]
-			found[case] = (project["id"], project["name"])
-		self.assertEqual(found, {"missing": (pid, "Robot"), "empty": (pid, "Robot")})
+		(self.hermes_home / "state.db").touch()
+		project = self.sync(changes=[{"session_id": "b", "text": "x", "cwd": "/work/robot/firmware"}])["drafts"][0]["project"]
+		self.assertEqual((project["id"], project["name"]), (pid, "Robot"))
 
 	def test_deleting_a_session_marks_its_drafts_deleted(self):
 		cursor = self.sync(changes=[{"session_id": sid, "text": sid} for sid in ("root", "tip", "other")])["cursor"]
@@ -198,18 +186,12 @@ class IntegrationFixture(unittest.TestCase):
 			def call(path, body=None):
 				request = Request(base + path, method="GET" if body is None else "POST", headers={"Content-Type": "application/json"},
 					data=None if body is None else json.dumps(body).encode())
-				deadline = time.monotonic() + 30
-				while True:
-					try:
-						with urlopen(request, timeout=15) as response:
-							return response.status, json.load(response)
-					except HTTPError as error:
-						with error:
-							return error.code, json.load(error)
-					except URLError:
-						if time.monotonic() > deadline:
-							raise
-						time.sleep(0.05)
+				try:
+					with urlopen(request, timeout=60) as response:
+						return response.status, json.load(response)
+				except HTTPError as error:
+					with error:
+						return error.code, json.load(error)
 			yield call
 		finally:
 			process.terminate()
@@ -222,33 +204,30 @@ class IntegrationFixture(unittest.TestCase):
 
 	def test_the_fixture_lists_its_own_store_and_never_reads_the_inherited_project_catalog(self):
 		from hermes_cli import projects_db
+		from test_usage_limits import account, codex, limits, window
 
 		with tempfile.TemporaryDirectory(prefix="t3-ambient-") as temp:
 			ambient = Path(temp) / "ambient"
 			ambient.mkdir()
 			with closing(projects_db.connect(ambient / "projects.db")) as connection:
 				projects_db.create_project(connection, name="AMBIENT-NOT-FIXTURE", folders=["/recent"])
-			with self.fixture(temp, ambient) as call:
-				now = time.time()
-				status, value = call("/drafts/sync?profile=default", {"since": 0, "sent_at": now,
-					"changes": [{"session_id": "recent-1", "text": "scratch", "cwd": "/recent", "edited_at": now}]})
-				draft = (status, value["drafts"][0]["project"]["name"] if status == 200 else value)
-				status, value = call("/sessions?profile=default")
-				listing = (status, "durable" in [row["id"] for row in value["sessions"]] if status == 200 else value)
-				self.assertEqual((draft, listing), ((200, "recent"), (200, True)))
-
-	def test_the_fixture_never_reads_the_inherited_limits_store(self):
-		from test_usage_limits import account, codex, limits, window
-
-		with tempfile.TemporaryDirectory(prefix="t3-ambient-") as temp:
-			ambient = Path(temp) / "ambient"
 			now = time.time()
 			limits.LimitsStore(ambient / "plugin-data/hermes-t3sidebar/usage-limits.sqlite3").record(
 				codex(account("0ff1ce", now, [window("weekly", 35)], label="AMBIENT-LIMIT-SENTINEL")), checked_at=now)
 			with self.fixture(temp, ambient) as call:
-				status, value = call("/usage/limits")
-			self.assertEqual(status, 200, value)
-			self.assertNotIn("AMBIENT-LIMIT-SENTINEL", json.dumps(value))
+				with self.subTest("drafts ignore the inherited project catalog"):
+					status, value = call("/drafts/sync?profile=default", {"since": 0, "sent_at": now,
+						"changes": [{"session_id": "recent-1", "text": "scratch", "cwd": "/recent", "edited_at": now}]})
+					self.assertEqual(status, 200, value)
+					self.assertEqual(value["drafts"][0]["project"]["name"], "recent")
+				with self.subTest("sessions list the fixture's own store"):
+					status, value = call("/sessions?profile=default")
+					self.assertEqual(status, 200, value)
+					self.assertIn("durable", [row["id"] for row in value["sessions"]])
+				with self.subTest("Limits ignores the inherited store"):
+					status, value = call("/usage/limits")
+					self.assertEqual(status, 200, value)
+					self.assertNotIn("AMBIENT-LIMIT-SENTINEL", json.dumps(value))
 
 
 if __name__ == "__main__":

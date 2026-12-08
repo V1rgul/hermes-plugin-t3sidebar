@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import * as mock from './sdk.mock.mjs';
-import plugin, { snoozePresets } from '../desktop/plugin.js';
+import plugin from '../desktop/plugin.js';
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true });
@@ -36,7 +36,10 @@ afterEach(async () => {
 	mock.ctx.storage = storage; mock.reset();
 });
 
-test('preset time defaults to 09:00 and a verified settings save updates both options in an already-open menu', async () => {
+test('preset time defaults to 09:00 and a verified settings save updates both options in an already-open menu', async t => {
+	const now = new Date('2026-10-23T23:59:59').getTime();
+	t.mock.method(Date, 'now', () => now);
+	mock.reset();
 	plugin.register(mock.ctx); await render();
 	assert.equal($('[aria-label="Snooze preset time"]').value, '09:00');
 	const originalDeadline = mock.control.metadata.sessions.snoozed.wake_at;
@@ -48,12 +51,10 @@ test('preset time defaults to 09:00 and a verified settings save updates both op
 	assert.ok(tomorrowAt('14:35')); assert.ok(weekAt('14:35'));
 	assert.equal(tomorrowAt('9:00') === undefined, true);
 	assert.equal(mock.control.metadata.sessions.snoozed.wake_at, originalDeadline, 'a preference change cannot reschedule existing snoozes');
-	const expected = snoozePresets(Date.now(), '14:35').days[0].wake_at;
 	await click(tomorrowAt('14:35'));
-	assert.equal(mock.control.metadata.sessions.design.wake_at, expected);
-	const week = snoozePresets(Date.now(), '14:35').days.at(-1).wake_at;
+	assert.equal(mock.control.metadata.sessions.design.wake_at, new Date('2026-10-24T14:35:00').getTime() / 1000);
 	await click(weekAt('14:35'));
-	assert.equal(mock.control.metadata.sessions.design.wake_at, week);
+	assert.equal(mock.control.metadata.sessions.design.wake_at, new Date('2026-10-30T14:35:00').getTime() / 1000);
 });
 
 test('preset time persists through a fresh query cache/remount and is a Desktop preference across sources', async () => {

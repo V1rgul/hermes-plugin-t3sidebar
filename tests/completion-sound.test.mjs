@@ -46,7 +46,11 @@ async function mountSidebar(sound) {
 	await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, mock.control.contributions[0].render())));
 	await tick(); await tick();
 }
-async function poll() { await act(async () => mock.queryClient.invalidateQueries({ queryKey: flow.scopeKey(flow.captureScope()) })); await tick(); await tick(); }
+async function poll(feed) {
+	const scope = flow.scopeKey(flow.captureScope());
+	await act(async () => mock.queryClient.invalidateQueries(feed ? { queryKey: [...scope, feed], exact: true } : { queryKey: scope }));
+	await tick(); await tick();
+}
 const marker = token => ({ done_token: token, done_at: Date.now() / 1000 });
 
 test('the T3 sound plays when a card shows Done or Input, not for badges already there or a Done hidden behind Working', async () => {
@@ -76,10 +80,16 @@ test('no sound with the setting on None, nor while a poll fails', async () => {
 	assert.equal(audio.starts, 0);
 	storage.set('completion-sound', 't3');
 	mock.control.runtimeError = true;
-	await poll();
+	await poll('runtime');
+	assert.match(document.querySelector('.sf-strip').textContent, /Runtime status unavailable/);
+	mock.control.metadata.completions = { pinned: marker('turn-2') };
+	await poll('metadata');
+	assert.equal(audio.starts, 0, 'a new marker is silent while runtime status is stale');
 	mock.control.runtimeError = false;
+	await poll('runtime');
+	assert.equal(audio.starts, 1, 'recovery plays the marker exactly once');
 	await poll();
-	assert.equal(audio.starts, 0);
+	assert.equal(audio.starts, 1);
 });
 
 const card = (key, fields = {}) => ({ key, status: 'idle', completion: null, ...fields });
@@ -127,19 +137,25 @@ async function nativeChanges(key, value) { localStorage.setItem(key, value); awa
 
 test("the Desktop sound button reads Desktop's own setting: highlighted while it plays, green once None or muted, and opens that setting", async () => {
 	await mountSettings('none');
-	assert.deepEqual(nativeState(), ['neutral', 'Only Desktop’s own Completion Sound plays (Two-note comfort).'], 'nothing conflicts while this sound is off');
+	assert.equal(nativeState()[0], 'neutral', 'nothing conflicts while this sound is off');
+	assert.match(nativeState()[1], /Two-note comfort/);
 	const picker = document.querySelector('select[aria-label="Done/Input sound"]');
-	assert.deepEqual([...picker.options].slice(0, 3).map(option => option.textContent), ['None', '★ T3 Code', 'Two-note comfort']);
-	assert.equal(picker.options.length, 16, "None, T3 Code and Desktop's 14 presets");
+	const options = [...picker.options];
+	assert.equal(new Set(options.map(option => option.value)).size, options.length, 'each choice has a unique ID');
+	assert.equal(picker.value, 'none');
+	assert.equal(options.find(option => option.value === 't3')?.textContent, '★ T3 Code');
+	assert.equal(options.find(option => option.value === 'hermes-1')?.textContent, 'Two-note comfort');
 	await act(async () => { picker.value = 'hermes-3'; picker.dispatchEvent(new window.Event('change', { bubbles: true })); });
 	await tick();
 	assert.equal(storage.get('completion-sound'), 'hermes-3');
 	assert.ok(audio.tones > 0); assert.equal(audio.starts, 0, 'no T3 recording for a Desktop preset');
-	assert.deepEqual(nativeState(), ['warn', 'Desktop sound is not None (Two-note comfort): both will play at the same time. Set it to None.']);
+	assert.equal(nativeState()[0], 'warn');
+	assert.match(nativeState()[1], /Two-note comfort/);
 	await nativeChanges('hermes.desktop.completionSoundVariantId', '0');
-	assert.deepEqual(nativeState(), ['ok', 'Desktop sound is None: only this one plays.']);
+	assert.equal(nativeState()[0], 'ok');
 	await nativeChanges('hermes.desktop.completionSoundVariantId', '13');
-	assert.deepEqual(nativeState(), ['warn', 'Desktop sound is not None (Sonar ping): both will play at the same time. Set it to None.']);
+	assert.equal(nativeState()[0], 'warn');
+	assert.match(nativeState()[1], /Sonar ping/);
 	await nativeChanges('hermes.desktop.hapticsMuted', 'true');
 	assert.equal(nativeState()[0], 'ok');
 	await nativeChanges('hermes.desktop.completionSoundVariantId', 'renamed');
@@ -180,14 +196,18 @@ test('the player reports a sound as playing until its last voice stops, and refu
 	assert.deepEqual(seen, [true, false, true, false], 'disposing ends the playing state');
 });
 
-test('the Preview button is disabled while a sound plays', async () => {
+test('the Preview button is disabled while a sound plays', async t => {
 	await mountSettings('hermes-8');
+	let clock = 0, end;
+	t.mock.getter(dom.window.AudioContext.prototype, 'currentTime', () => clock);
+	t.mock.method(dom.window, 'setTimeout', (run, ms) => { end = { run, ms }; return 1; });
+	t.mock.method(dom.window, 'clearTimeout', () => {});
 	const preview = [...document.querySelectorAll('button')].find(node => node.textContent.includes('Preview'));
 	assert.equal(preview.disabled, false);
 	await act(async () => preview.click());
-	await tick();
 	assert.equal(preview.disabled, true);
-	await act(async () => { await new Promise(resolve => setTimeout(resolve, 300)); });
+	assert.ok(end, 'playback schedules an end');
+	await act(async () => { clock += end.ms / 1000; end.run(); });
 	assert.equal(preview.disabled, false);
 });
 

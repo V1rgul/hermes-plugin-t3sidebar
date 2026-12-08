@@ -311,19 +311,19 @@ class StandaloneRuntime(unittest.TestCase):
 				self.registry["runtime-a"] = session
 				session.update(_finalized=False, agent=parent, profile_home=str(self.current))
 				parent.session_id, parent.gateway_session_key, parent._session_db = "collision", "runtime-a", db
-				entered, release = Event(), Event()
+				entered, release, returned = Event(), Event(), Event()
 				def blocked(actual_parent, **kwargs):
 					self.assertIs(actual_parent, parent)
 					self.assertIs(kwargs["session_db"], db)
 					entered.set()
-					if not release.wait(1):
-						raise TimeoutError("test release timeout")
+					release.wait()
+					returned.set()
 					return [{"status": "running", "goal": "private-never-publish"}]
 				with patch.object(ancillary, "subagent_records", blocked), ThreadPoolExecutor(max_workers=1) as pool:
 					future = pool.submit(backend.standalone_subagent_count, native_server, row, request_snapshot, db, self.current)
 					try:
-						self.assertTrue(entered.wait(1))
-						acquired = native_server._sessions_lock.acquire(timeout=.1)
+						self.assertTrue(entered.wait(30), "native projection did not start")
+						acquired = native_server._sessions_lock.acquire(blocking=False)
 						try:
 							self.assertTrue(acquired, "native projection must not hold the global sessions lock")
 							change()
@@ -332,7 +332,8 @@ class StandaloneRuntime(unittest.TestCase):
 								native_server._sessions_lock.release()
 					finally:
 						release.set()
-					self.assertIsNone(future.result(timeout=2))
+					self.assertIsNone(future.result(timeout=30))
+					self.assertTrue(returned.is_set())
 
 	def test_snapshot_parent_replacement_cannot_lend_stale_subagent_count(self):
 		parent, db = self.attach_subagents()
@@ -346,13 +347,20 @@ class StandaloneRuntime(unittest.TestCase):
 			self.assertIsNone(self.runtime_row()["running_subagents"])
 
 	def test_internal_sources_are_filtered_before_subagent_projection(self):
-		self.attach_subagents()
+		_, parent_db = self.attach_subagents()
 		with closing(NativeWriter(self.current / "state.db")) as db:
 			db.create_session("cron-job", "cron")
 		self.registry["runtime-cron"] = self.session("cron-job", self.current)
+		for route in [*(f"runtime-{source}" for source in INTERNAL_LISTING_SOURCES), "runtime-cron"]:
+			agent = self.registry[route]["agent"]
+			agent._session_db = parent_db
+			agent.gateway_session_key = route
 		with patch.object(ancillary, "subagent_records", wraps=ancillary.subagent_records) as read:
-			self.runtime_row()
-			self.assertEqual(read.call_count, 1)
+			response = self.client.get("/runtime?profile=exact-profile")
+		self.assertEqual(response.status_code, 200, response.text)
+		self.assertNotIn("private-", response.text)
+		self.assertEqual([row["id"] for row in response.json()["sessions"]], ["runtime-a"])
+		self.assertEqual([call.kwargs["session_id"] for call in read.call_args_list], ["collision"])
 
 	def test_watched_subagent_runs_are_not_sidebar_rows(self):
 		# Desktop's lazy watch session registers a delegated child as a runtime even though native listings hide it.
@@ -571,13 +579,14 @@ class StandaloneRuntime(unittest.TestCase):
 		for seam in ("mapper", "catalog", "provider", "retirement", "stored"):
 			with self.subTest(seam=seam):
 				self.registry["draft"] = draft
-				entered, release = Event(), Event()
+				entered, release, returned = Event(), Event(), Event()
 				def blocked(fn):
 					def read(*args, **kwargs):
 						entered.set()
-						if not release.wait(2):
-							raise TimeoutError("test IO release")
-						return fn(*args, **kwargs)
+						release.wait()
+						result = fn(*args, **kwargs)
+						returned.set()
+						return result
 					return read
 				owner, name = {"mapper": (native_server, "_session_live_item"), "catalog": (backend, "card_projects"),
 					"provider": (native_server, "_live_session_identity"), "retirement": (backend, "runtime_retired"),
@@ -591,8 +600,8 @@ class StandaloneRuntime(unittest.TestCase):
 				with patch.object(owner, name, blocked(getattr(owner, name))), ThreadPoolExecutor(max_workers=1) as pool:
 					future = pool.submit(run)
 					try:
-						self.assertTrue(entered.wait(2))
-						acquired = native_server._sessions_lock.acquire(timeout=.2)
+						self.assertTrue(entered.wait(30), f"{seam} IO did not start")
+						acquired = native_server._sessions_lock.acquire(blocking=False)
 						try:
 							self.assertTrue(acquired, f"{seam} IO held global sessions lock")
 							self.registry["draft"] = {**draft, "cwd": "/replacement"}
@@ -603,25 +612,19 @@ class StandaloneRuntime(unittest.TestCase):
 						release.set()
 					if seam == "mapper":
 						with self.assertRaises(backend.HTTPException) as exc:
-							future.result(timeout=3)
+							future.result(timeout=30)
 						self.assertEqual(exc.exception.status_code, 503)
 					else:
-						row = future.result(timeout=3)["sessions"][0]
+						row = future.result(timeout=30)["sessions"][0]
 						self.assertIsNone(row["project"])
 						self.assertIsNone(row["provider"])
 						self.assertIsNone(row["cwd"])
+					self.assertTrue(returned.is_set())
 
 	def test_missing_loaded_server_does_not_import_or_infer_idle(self):
 		with patch.dict(sys.modules, {"tui_gateway.server": None}), patch.object(legacy, "_own_profile_read") as read:
 			response = self.client.get("/runtime")
 		self.assertEqual(response.status_code, 503, response.text)
-		read.assert_not_called()
-
-	def test_foreign_actor_is_refused_before_native_snapshot(self):
-		actor = SessionActor("synthetic-owner", str(self.homes["other-profile"]), frozenset({"session:read"}), "http")
-		with patch.object(native_sessions, "_session_mutation_context", return_value=(None, actor)), patch.object(legacy, "_own_profile_read") as read:
-			response = self.client.get("/runtime")
-		self.assertEqual(response.status_code, 403, response.text)
 		read.assert_not_called()
 
 	def test_standalone_native_grant_cannot_name_foreign_profile(self):

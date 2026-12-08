@@ -91,18 +91,41 @@ function withGeometry(width, run) {
 }
 
 test('measuring both sides in batches places every label, flag row and tight arrow as one label at a time did', () => {
-  let hidden = 0, left = 0;
-  for (let seed = 1; seed <= 250; seed++) {
-    const rng = random(seed), width = [120, 240, 400, 900][seed % 4];
-    const reference = layer(rng, 1 + Math.floor(rng() * 24)), candidate = reference.cloneNode(true);
+  const compare = (reference, width, name) => {
+    const candidate = reference.cloneNode(true);
     document.body.append(reference, candidate);
-    withGeometry(width, () => { referencePlace(reference); flow.placeMarkLabels(candidate); });
-    assert.equal(outcome(candidate), outcome(reference), `seed ${seed}`);
-    hidden += candidate.querySelectorAll('[data-hidden="true"]').length;
-    left += candidate.querySelectorAll('[data-side="left"]').length;
-    reference.remove(); candidate.remove();
+    try {
+      withGeometry(width, () => { referencePlace(reference); flow.placeMarkLabels(candidate); });
+      assert.equal(outcome(candidate), outcome(reference), name);
+      return candidate;
+    } finally { reference.remove(); candidate.remove(); }
+  };
+  const labels = layer(null, 0);
+  labels.innerHTML = `
+    <div class="su-reset" style="left:20%" data-y="100"><span class="su-reset-text" data-w="30"></span><span class="su-reset-text" data-w="55"></span></div>
+    <div class="su-waste" style="left:20%" data-y="100" data-h="15"><span class="su-waste-text" data-w="30"></span></div>
+    <div class="su-reset" style="left:45%" data-y="50"><span class="su-reset-dot"></span></div>
+    <div class="su-reset" style="left:37.5%" data-y="50"><span class="su-reset-text" data-w="30"></span></div>
+    <div class="su-reset" style="left:90%" data-y="130"><span class="su-reset-text" data-w="30"></span></div>`;
+  const placed = compare(labels, 200, 'a label collision, a reset dot and the right edge');
+  const side = label => [label.dataset.side, label.dataset.hidden];
+  assert.deepEqual(side(placed.querySelector('.su-waste-text')), ['right', 'false'], 'the waste label gets first choice');
+  assert.deepEqual([...placed.querySelectorAll('.su-reset-text')].map(side), [['left', 'false'], ['right', 'true'], ['left', 'false'], ['left', 'false']]);
+
+  const flagsAndArrows = layer(null, 0);
+  flagsAndArrows.innerHTML = `
+    <span class="su-flag" style="left:55%" data-t="2" data-w="16"></span>
+    <span class="su-flag" style="left:50%" data-t="1" data-w="16"></span>
+    <span class="su-flag" style="left:80%" data-t="3" data-w="16"></span>
+    <div class="su-waste" style="left:20%" data-h="15"></div>
+    <div class="su-waste" style="left:30%" data-h="16"></div>`;
+  const ranked = compare(flagsAndArrows, 200, 'overlapping flags and the tight-arrow threshold');
+  assert.deepEqual([...ranked.querySelectorAll('.su-flag')].map(flag => flag.dataset.row), ['1', '0', '0'], 'the earlier flag takes the first row and later flags may reuse it');
+  assert.deepEqual([...ranked.querySelectorAll('.su-waste')].map(arrow => arrow.dataset.tight), ['true', 'false']);
+
+  for (const width of [120, 240, 400, 900]) {
+    for (const seed of [1, 5, 23]) compare(layer(random(seed), seed), width, `seed ${seed} width ${width}`);
   }
-  assert.ok(hidden > 50 && left > 50, 'the generated layers exercise hidden and left-placed labels');
 });
 
 test('placing the mark labels uses a bounded number of write-to-measurement phases, however many labels it holds', () => {

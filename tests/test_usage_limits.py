@@ -1,4 +1,5 @@
 
+from concurrent.futures import Future
 from contextlib import closing
 import ast
 import asyncio
@@ -25,6 +26,7 @@ limits = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(limits)
 
 NOW = 1800000000.0
+WATCHDOG_S = 30
 
 
 def window(key, used, resets_at=None, label=None, seconds=None, scope="account", model=None):
@@ -194,11 +196,14 @@ class StoreTests(unittest.TestCase):
 		self.assertEqual(sorted({row[0] for row in live}), [NOW - 3600])
 
 	def test_one_long_stopped_account_does_not_widen_the_read_of_active_accounts(self):
-		for step in range(12 * 96, 0, -1):
-			at = NOW - step * 900
-			self.store.record(codex(
-				account("live01", at, [window("weekly", step % 100, NOW + 1000), window("five_hour", step % 7, at + 3600)], label=f"Seat {step % 3}"),
-				account("live02", at, [window("weekly", 50.0, NOW + 2000)], priority=1)), checked_at=at)
+		with self.store._writer() as connection:
+			for step in range(12 * 96, 1, -1):
+				at = NOW - step * 900
+				self.store._record_account(connection, "openai-codex", account("live01", at, [window("weekly", step % 100, NOW + 1000), window("five_hour", step % 7, at + 3600)], label=f"Seat {step % 3}"), at)
+				self.store._record_account(connection, "openai-codex", account("live02", at, [window("weekly", 50.0, NOW + 2000)], priority=1), at)
+		at = NOW - 900
+		self.store.record(codex(account("live01", at, [window("weekly", 1, NOW + 1000), window("five_hour", 1, at + 3600)], label="Seat 1"),
+			account("live02", at, [window("weekly", 50.0, NOW + 2000)], priority=1)), checked_at=at)
 		self.store.record(codex(account("gone01", NOW - 11 * 86400, [window("weekly", 30.0, NOW - 3600), window("five_hour", 3.0, NOW - 9 * 86400)], label="Old seat")), checked_at=NOW - 11 * 86400)
 		self.store.record(codex(account("gone01", NOW - 11 * 86400, [window("weekly", 30.0, NOW - 3600)], label="Renamed seat", error="refresh_failed")), checked_at=NOW - 10 * 86400)
 		self.store.record(codex(account("dead01", None, [], error="refresh_failed")), checked_at=NOW - 11.5 * 86400)
@@ -338,14 +343,13 @@ class CollectorTests(unittest.TestCase):
 		def fetch(provider, **kwargs):
 			if fetched is not None:
 				fetched.append((provider, kwargs))
-			token = kwargs.get("api_key")
-			time.sleep(2 if token == "slow" else 0.02)
+			token = kwargs.get("api_key", "")
 			if token == "fails":
 				return None
 			windows = () if token == "nowin" else (SimpleNamespace(label="Weekly", used_percent=50.0, reset_at=None, scope="account"),)
 			# Distinct Codex credentials can resolve to one provider account.
 			identity = {"tok-a": "codex:acct-a", "tok-a2": "codex:acct-a", "tok-b": "codex:acct-b"}.get(token)
-			return SimpleNamespace(fetched_at=dt(time.time()), plan="Pro", raw=None, windows=windows, identity=identity)
+			return SimpleNamespace(fetched_at=dt(NOW), plan="Pro", raw=None, windows=windows, identity=identity)
 
 		return {
 			"fetch_account_usage": fetch,
@@ -373,7 +377,7 @@ class CollectorTests(unittest.TestCase):
 		}
 		fetched = []
 		with patch.object(limits, "native_symbols", return_value=self.symbols(pool, fetched)):
-			readings = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
+			readings = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
 		self.assertEqual([(r["provider"], r["error"], r["accounts"]) for r in readings[:1]], [("anthropic", "logged_out", [])])
 		reading = readings[1]
 		self.assertEqual([r["provider"] for r in readings], ["anthropic", "openai-codex"])
@@ -396,8 +400,8 @@ class CollectorTests(unittest.TestCase):
 		with tempfile.TemporaryDirectory() as temp:
 			path = Path(temp) / "limits.sqlite3"
 			store = limits.LimitsStore(path)
-			store.record(readings, checked_at=time.time())
-			payload = limits.limits_payload(store, hours=24, now=time.time())
+			store.record(readings, checked_at=NOW)
+			payload = limits.limits_payload(store, hours=24, now=NOW)
 			self.assertEqual({p["provider"]: (p["auth"], p["error"], len(p["accounts"])) for p in payload["providers"]}, {"anthropic": ("logged_out", None, 0), "openai-codex": ("ok", None, 6)})
 			self.assertNotIn(b"tok-", path.read_bytes())
 			self.assertNotIn(b"example", path.read_bytes())
@@ -414,14 +418,46 @@ class CollectorTests(unittest.TestCase):
 		symbols["_pool_entry_route_base_url"] = lambda provider, entry: entry.runtime_base_url
 		symbols["_pool_entry_host"] = lambda provider, entry: entry.runtime_base_url.rstrip("/")
 		with patch.object(limits, "native_symbols", return_value=symbols):
-			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
+			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
 		self.assertEqual([a["id"] for a in reading["accounts"]], ["proxy0", "proxy1"])
 		self.assertEqual(sorted(kwargs["base_url"] for _provider, kwargs in fetched), ["https://proxy-a.example.invalid/v1", "https://proxy-b.example.invalid/v1"])
 
 	def test_a_fetch_still_running_is_reported_as_a_timeout(self):
 		pool = {"openai-codex": [{"id": "7c202b", "priority": 0, "access_token": "tok-a"}, {"id": "slow01", "priority": 1, "access_token": "slow"}]}
-		with patch.object(limits, "native_symbols", return_value=self.symbols(pool)):
-			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=0.5)
+		entered, release = threading.Event(), threading.Event()
+		workers, timeouts = [], []
+		monotonic, budget = [100.0], 10.0
+		symbols = self.symbols(pool)
+		fetch = symbols["fetch_account_usage"]
+		join = threading.Thread.join
+
+		def gated(provider, **kwargs):
+			if kwargs["api_key"] == "slow":
+				entered.set()
+				release.wait()
+			return fetch(provider, **kwargs)
+
+		def join_at_deadline(thread, timeout=None):
+			if thread not in workers or release.is_set():
+				return join(thread, timeout)
+			timeouts.append(timeout)
+			if thread is workers[0]:
+				join(thread, WATCHDOG_S)
+				self.assertFalse(thread.is_alive(), "the healthy fetch finished")
+				monotonic[0] += budget
+			else:
+				self.assertTrue(entered.wait(WATCHDOG_S), "the slow fetch is still inside the read")
+				self.assertEqual(timeout, 0)
+				join(thread, timeout)
+		symbols["fetch_account_usage"] = gated
+		self.enterContext(patch.object(limits, "native_symbols", return_value=symbols))
+		self.enterContext(patch.object(limits, "time", SimpleNamespace(monotonic=lambda: monotonic[0])))
+		track_workers(self, workers, "t3sidebar-limits-fetch")
+		self.enterContext(patch.object(threading.Thread, "join", join_at_deadline))
+		self.addCleanup(release_workers, self, release, workers)
+		(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=budget, clock=lambda: NOW)
+		self.assertEqual(timeouts, [budget, 0])
+		self.assertTrue(workers[1].is_alive())
 		self.assertEqual([(a["id"], a["error"]) for a in reading["accounts"]], [("7c202b", None), ("slow01", "timeout")])
 
 	def test_fetches_run_in_the_collections_profile_context(self):
@@ -433,7 +469,7 @@ class CollectorTests(unittest.TestCase):
 		token = home.set("profile-a")
 		try:
 			with patch.object(limits, "native_symbols", return_value=symbols):
-				limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5)
+				limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
 		finally:
 			home.reset(token)
 		self.assertEqual(seen, ["profile-a"])
@@ -454,7 +490,7 @@ class CollectorTests(unittest.TestCase):
 			return [{"status": "available", "granted_at": 1.0e9, "expires_at": 2.0e9}]
 		now = [1_800_000_000.0]
 		symbols = dict(self.symbols(pool), _codex_backend_urls=lambda base: (None, None, None), _codex_headers=lambda token, account: {})
-		collect = lambda: limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5, clock=lambda: now[0], credits_fetcher=fetch)
+		collect = lambda: limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S, clock=lambda: now[0], credits_fetcher=fetch)
 		with patch.object(limits, "native_symbols", return_value=symbols):
 			(reading,) = collect()
 			self.assertEqual(calls, ["tok-a", "tok-b"])
@@ -474,8 +510,10 @@ class CollectorTests(unittest.TestCase):
 		self.assertFalse(limits.pool_credits_available({"_codex_backend_urls": len, "_codex_headers": None}))
 		self.assertFalse(limits.pool_credits_available({}))
 		pool = {"openai-codex": [{"id": "7c202b", "label": "a", "priority": 0, "access_token": "tok-a"}]}
+		attempts = []
 		with patch.object(limits, "native_symbols", return_value=self.symbols(pool)):
-			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=5, credits_fetcher=lambda base_url, token: self.fail("no list without the helpers"))
+			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S, credits_fetcher=lambda base_url, token: attempts.append(token))
+		self.assertEqual(attempts, [])
 		self.assertEqual((reading["accounts"][0]["error"], "credits" in reading["accounts"][0]), (None, False))
 		# Exercise migration from a store with the obsolete credit switch.
 		with tempfile.TemporaryDirectory() as temp:
@@ -497,12 +535,12 @@ class CollectorTests(unittest.TestCase):
 		symbols = self.symbols({"openai-codex": [{"id": "7ad3ca", "access_token": "x"}]})
 		symbols["fetch_account_usage"] = None
 		with patch.object(limits, "native_symbols", return_value=symbols):
-			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1)
+			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
 		self.assertEqual((reading["error"], reading["accounts"]), ("unavailable", []))
 		symbols["read_credential_pool"] = None
 		with patch.object(limits, "native_symbols", return_value=symbols):
 			with self.assertRaises(RuntimeError):
-				limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1)
+				limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
 
 	def test_a_missing_route_helper_sends_nothing_rather_than_guessing_a_route(self):
 		# Guessing a route can send a proxy credential to the wrong host.
@@ -512,7 +550,7 @@ class CollectorTests(unittest.TestCase):
 				symbols = self.symbols({"openai-codex": [{"id": "7ad3ca", "access_token": "proxy-key", "base_url": "https://chatgpt.com/backend-api/codex"}]}, fetched)
 				symbols[name] = None
 				with patch.object(limits, "native_symbols", return_value=symbols):
-					(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=1, credits_fetcher=lambda *args: self.fail("credit list fetched"))
+					(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S, credits_fetcher=lambda *args: self.fail("credit list fetched"))
 				self.assertEqual((reading["error"], reading["accounts"], fetched), ("unavailable", [], []))
 
 	def test_every_native_symbol_resolves_in_the_hermes_under_test(self):
@@ -577,6 +615,52 @@ class CollectorTests(unittest.TestCase):
 		self.assertEqual(limits.VETTED_PROVIDERS, ("openai-codex", "anthropic", "xai-oauth"))
 
 
+def track_workers(test, workers, name):
+	start = threading.Thread.start
+
+	def track(thread):
+		start(thread)
+		if thread.name == name:
+			workers.append(thread)
+	test.enterContext(patch.object(threading.Thread, "start", track))
+
+
+def join_workers(test, workers):
+	for worker in workers:
+		worker.join(WATCHDOG_S)
+	test.assertFalse([worker.name for worker in workers if worker.is_alive()], "workers did not finish")
+
+
+def release_workers(test, gate, workers):
+	gate.set()
+	join_workers(test, workers)
+
+
+def start_worker(workers, call):
+	result = Future()
+
+	def run():
+		try:
+			result.set_result(call())
+		except BaseException as error:
+			result.set_exception(error)
+	worker = threading.Thread(target=run, daemon=True)
+	worker.start()
+	workers.append(worker)
+	return result
+
+
+class ObservedWaiters(list):
+	def __init__(self, registrations):
+		super().__init__()
+		self.registrations = registrations
+
+	def append(self, waiter):
+		super().append(waiter)
+		loop, _future = waiter
+		loop.call_soon(self.registrations.put_nowait, asyncio.current_task())
+
+
 class SamplerTests(unittest.TestCase):
 	def setUp(self):
 		self.temp = tempfile.TemporaryDirectory(prefix="t3sidebar-sampler-")
@@ -586,17 +670,10 @@ class SamplerTests(unittest.TestCase):
 		self.store = limits.LimitsStore(Path(self.temp.name) / "limits.sqlite3")
 
 	def sampler(self, collector, **kwargs):
+		kwargs = {"clock": lambda: NOW, "monotonic": lambda: 0.0, **kwargs}
 		sampler = limits.LimitsSampler(self.store, home_resolver=lambda: self.home, collector=collector, **kwargs)
-		self.addCleanup(sampler.stop)
+		self.addCleanup(sampler.stop, WATCHDOG_S)
 		return sampler
-
-	def wait_for(self, predicate, timeout=5.0):
-		deadline = time.monotonic() + timeout
-		while time.monotonic() < deadline:
-			if predicate():
-				return True
-			time.sleep(0.01)
-		return False
 
 	def test_start_is_idempotent_per_process_and_home(self):
 		first = self.sampler(lambda: [], interval_s=60, first_delay_s=60)
@@ -622,19 +699,37 @@ class SamplerTests(unittest.TestCase):
 				raise RuntimeError("Bearer secret-token")
 			return codex(account("7ad3ca", NOW + len(calls), [window("weekly", 1.0)]))
 
+		finished, monotonic = threading.Event(), [0.0]
+		sampler = self.sampler(collector, interval_s=60, first_delay_s=0, monotonic=lambda: monotonic[0])
+		native_loop = sampler._loop
+
+		def controlled_loop(stop):
+			wait = stop.wait
+
+			def advance(delay):
+				if len(calls) == 3:
+					finished.set()
+					return wait()
+				monotonic[0] += delay
+				return stop.is_set()
+			stop.wait = advance
+			native_loop(stop)
+		self.enterContext(patch.object(sampler, "_loop", controlled_loop))
+		self.enterContext(patch.object(limits, "time", SimpleNamespace(monotonic=lambda: monotonic[0])))
+		self.addCleanup(sampler.stop, WATCHDOG_S)
 		token = marker.set("caller-scope")
 		try:
-			sampler = self.sampler(collector, interval_s=0.02, first_delay_s=0).start()
+			sampler.start()
 		finally:
 			marker.reset(token)
-		self.assertTrue(self.wait_for(lambda: len(calls) >= 3))
-		sampler.stop()
-		self.assertTrue(all(call == (str(self.home), "caller-scope") for call in calls))
+		self.assertTrue(finished.wait(WATCHDOG_S), "three ticks finished")
+		sampler.stop(WATCHDOG_S)
+		self.assertFalse(sampler._thread.is_alive())
+		self.assertEqual(calls, [(str(self.home), "caller-scope")] * 3)
 		self.assertIsNone(sampler.last_error)
-		self.assertGreaterEqual(len(self.store.read_rows()[0]), 2)
+		self.assertEqual([row[0] for row in self.store.read_rows()[0]], [NOW + 2, NOW + 3])
 		status = self.store.read_status()
-		self.assertEqual(status["interval_s"], 0.02)
-		self.assertIsNotNone(status["started_at"])
+		self.assertEqual((status["interval_s"], status["started_at"]), (60, NOW))
 
 	def test_run_once_reports_safe_error_classes(self):
 		def broken():
@@ -651,22 +746,43 @@ class SamplerTests(unittest.TestCase):
 		payload = limits.limits_payload(self.store, hours=1, now=NOW, sampler_status=sampler.status())
 		self.assertEqual(payload["sampler"]["interval_s"], 300.0)
 
-	def held_collector(self, calls):
+	def held_collector(self, calls, error=None):
 		entered, release = threading.Event(), threading.Event()
-		self.addCleanup(release.set)
 
 		def collector():
 			calls.append(1)
 			entered.set()
-			release.wait(5)
+			release.wait()
+			if error is not None:
+				raise error
 			return []
 		return collector, entered, release
 
-	def in_thread(self, results, name, call):
-		thread = threading.Thread(target=lambda: results.__setitem__(name, call()))
-		thread.start()
-		self.addCleanup(thread.join, 5)
-		return thread
+	def observe_flight_wait(self):
+		waiting = threading.Event()
+		native_wait = limits._Flight.wait
+
+		def wait(flight, *args, **kwargs):
+			waiting.set()
+			return native_wait(flight, *args, **kwargs)
+		self.enterContext(patch.object(limits._Flight, "wait", wait))
+		return waiting
+
+	def observe_registrations(self):
+		registrations = asyncio.Queue()
+		initialize = limits._Flight.__init__
+
+		def observed(flight):
+			initialize(flight)
+			flight._waiters = ObservedWaiters(registrations)
+		self.enterContext(patch.object(limits._Flight, "__init__", observed))
+		return registrations
+
+	def run_async(self, workers, scenario):
+		async def watched():
+			async with asyncio.timeout(WATCHDOG_S):
+				return await scenario()
+		return start_worker(workers, lambda: asyncio.run(watched())).result(timeout=WATCHDOG_S)
 
 	def test_collect_now_reads_the_providers_at_most_once_per_cooldown_counting_every_collection(self):
 		calls, clock = [], [100.0]
@@ -697,198 +813,225 @@ class SamplerTests(unittest.TestCase):
 		self.assertEqual((answer["status"], answer["error"]), ("collected", "collector_failed:ValueError"))
 
 	def test_requests_during_a_collection_join_it_even_past_the_cooldown_and_start_none(self):
-		calls, clock, results = [], [100.0], {}
+		calls, clock, workers = [], [100.0], []
 		collector, entered, release = self.held_collector(calls)
 		sampler = self.sampler(collector, cooldown_s=30, monotonic=lambda: clock[0])
-		first = self.in_thread(results, "first", sampler.collect_now)
-		self.assertTrue(entered.wait(5))
+		waiting = self.observe_flight_wait()
+		self.addCleanup(release_workers, self, release, workers)
+		first = start_worker(workers, sampler.collect_now)
+		self.assertTrue(entered.wait(WATCHDOG_S))
 		clock[0] += 45
-		second = self.in_thread(results, "second", sampler.collect_now)
-		second.join(0.2)
-		self.assertTrue(second.is_alive(), "the joining request waits for the collection under way")
-		self.assertIsNone(sampler.tick(), "a scheduled tick never overlaps a collection")
+		second = start_worker(workers, sampler.collect_now)
+		self.assertTrue(waiting.wait(WATCHDOG_S), "the second request entered the flight wait")
+		self.assertFalse(second.done())
+		tick = start_worker(workers, sampler.tick)
+		self.assertIsNone(tick.result(timeout=WATCHDOG_S), "a scheduled tick never overlaps a collection")
 		release.set()
-		first.join(5)
-		second.join(5)
-		self.assertEqual((results["first"]["status"], results["second"]["status"], len(calls)), ("collected", "joined", 1))
+		self.assertEqual((first.result(timeout=WATCHDOG_S)["status"], second.result(timeout=WATCHDOG_S)["status"], len(calls)), ("collected", "joined", 1))
 
 	def test_a_request_admitted_just_before_its_collection_starts_reading_is_still_joined(self):
-		# Hold the first caller after admission to expose races before its worker starts reading.
-		calls, results = [], {}
+		calls, workers = [], []
 		collector, entered, release = self.held_collector(calls)
 		sampler = self.sampler(collector, cooldown_s=30)
 		decision, flight = sampler.admit("manual")
 		self.assertEqual(decision, "run")
-		second = self.in_thread(results, "second", sampler.collect_now)
-		second.join(0.2)
-		self.assertTrue(second.is_alive())
-		first = self.in_thread(results, "first", lambda: sampler._run_admitted(flight))
-		self.assertTrue(entered.wait(5))
+		waiting = self.observe_flight_wait()
+		self.addCleanup(release_workers, self, release, workers)
+		second = start_worker(workers, sampler.collect_now)
+		try:
+			self.assertTrue(waiting.wait(WATCHDOG_S), "the second request saw the admission before the worker started")
+			self.assertFalse(second.done())
+		finally:
+			first = start_worker(workers, lambda: sampler._run_admitted(flight))
+		self.assertTrue(entered.wait(WATCHDOG_S))
 		release.set()
-		first.join(5)
-		second.join(5)
-		self.assertEqual((results["second"]["status"], len(calls)), ("joined", 1))
+		self.assertIsNone(first.result(timeout=WATCHDOG_S)["error"])
+		self.assertEqual((second.result(timeout=WATCHDOG_S)["status"], len(calls)), ("joined", 1))
 
 	def test_the_reading_after_a_reset_waits_for_the_collection_under_way_then_runs_its_own(self):
-		calls, results = [], {}
-		collector, entered, release = self.held_collector(calls)
+		calls, workers = [], []
+		entered, release, waiting = threading.Event(), threading.Event(), threading.Event()
+
+		def collector():
+			if not calls:
+				calls.append("first entered")
+				entered.set()
+				release.wait()
+				calls.append("first finished")
+			else:
+				calls.append("forced entered")
+			return []
 		sampler = self.sampler(collector, cooldown_s=30)
-		first = self.in_thread(results, "first", sampler.collect_now)
-		self.assertTrue(entered.wait(5))
-		forced = self.in_thread(results, "forced", sampler.run_once)
-		forced.join(0.2)
-		self.assertEqual(len(calls), 1, "never two collections at once")
+		condition = sampler._admission().cond
+		native_wait = condition.wait
+
+		def wait(*args, **kwargs):
+			waiting.set()
+			return native_wait(*args, **kwargs)
+		self.enterContext(patch.object(condition, "wait", wait))
+		self.addCleanup(release_workers, self, release, workers)
+		first = start_worker(workers, sampler.collect_now)
+		self.assertTrue(entered.wait(WATCHDOG_S))
+		forced = start_worker(workers, sampler.run_once)
+		self.assertTrue(waiting.wait(WATCHDOG_S), "the forced read entered the admission wait")
+		self.assertEqual(calls, ["first entered"], "never two collections at once")
 		release.set()
-		first.join(5)
-		forced.join(5)
-		self.assertEqual(len(calls), 2, "a reading that postdates the reset")
+		self.assertEqual(first.result(timeout=WATCHDOG_S)["status"], "collected")
+		self.assertIsNone(forced.result(timeout=WATCHDOG_S)["error"])
+		self.assertEqual(calls, ["first entered", "first finished", "forced entered"])
 
 	def test_a_replacement_sampler_of_the_same_home_keeps_the_cooldown_and_the_collection_under_way(self):
-		calls, results = [], {}
+		calls, workers = [], []
 		collector, entered, release = self.held_collector(calls)
 		old = self.sampler(collector, cooldown_s=30)
-		first = self.in_thread(results, "first", old.collect_now)
-		self.assertTrue(entered.wait(5))
 		new = self.sampler(collector, cooldown_s=30)
+		self.addCleanup(release_workers, self, release, workers)
+		first = start_worker(workers, old.collect_now)
+		self.assertTrue(entered.wait(WATCHDOG_S))
 		self.assertEqual(new.admit("manual")[0], "joined")
 		release.set()
-		first.join(5)
+		self.assertEqual(first.result(timeout=WATCHDOG_S)["status"], "collected")
 		self.assertEqual(new.collect_now()["status"], "cooldown")
 		self.assertEqual(len(calls), 1)
 
 	def test_the_async_request_waits_on_the_event_loop_and_collects_in_a_thread_of_its_own(self):
-		calls, results = [], {}
+		calls, workers, executor_calls, names = [], [], [], []
 		collector, entered, release = self.held_collector(calls)
 		sampler = self.sampler(collector, cooldown_s=30)
-		first = self.in_thread(results, "first", sampler.collect_now)
-		self.assertTrue(entered.wait(5))
-		threading.Timer(0.3, release.set).start()
-		workers = []
+		unthrottled = self.sampler(lambda: names.append(threading.current_thread().name) or [], cooldown_s=0)
+		registrations = self.observe_registrations()
 		original = asyncio.to_thread
 
-		async def counted(*args):
-			workers.append(args)
-			return await original(*args)
-		with patch.object(asyncio, "to_thread", new=counted):
-			answer = asyncio.run(sampler.collect_now_async())
-			first.join(5)
-			self.assertEqual((answer["status"], len(calls)), ("joined", 1))
-			names = []
-			unthrottled = self.sampler(lambda: names.append(threading.current_thread().name) or [], cooldown_s=0)
-			self.assertEqual(asyncio.run(unthrottled.collect_now_async())["status"], "collected")
-		self.assertEqual((workers, names), ([], ["t3sidebar-limits-collect"]))
+		async def counted(*args, **kwargs):
+			executor_calls.append(args)
+			return await original(*args, **kwargs)
+		self.enterContext(patch.object(asyncio, "to_thread", new=counted))
+		track_workers(self, workers, "t3sidebar-limits-collect")
+		self.addCleanup(release_workers, self, release, workers)
+		first = start_worker(workers, sampler.collect_now)
+		self.assertTrue(entered.wait(WATCHDOG_S))
 
-	def test_a_cancelled_request_neither_stops_its_collection_nor_strands_the_admission(self):
-		calls = []
-		collector, entered, release = self.held_collector(calls)
-		sampler = self.sampler(collector, cooldown_s=30)
-
-		async def leave_early():
-			task = asyncio.create_task(sampler.collect_now_async())
-			await asyncio.sleep(0.05)
-			task.cancel()
-			with self.assertRaises(asyncio.CancelledError):
-				await task
-		asyncio.run(leave_early())
-		self.assertTrue(entered.wait(5), "the collection still runs")
-		release.set()
-		forced = threading.Thread(target=sampler.run_once)
-		forced.start()
-		forced.join(5)
-		self.assertFalse(forced.is_alive())
-		self.assertEqual(len(calls), 2)
-
-	def paused_after_release(self, sampler):
-		gate = threading.Event()
-		self.addCleanup(gate.set)
-		original = sampler._release
-
-		def release(flight, *args, **kwargs):
-			original(flight, *args, **kwargs)
-			if threading.current_thread().name == "t3sidebar-limits-collect":
-				gate.wait(5)
-		sampler._release = release
-		return gate
+		async def scenario():
+			joiner = asyncio.create_task(sampler.collect_now_async())
+			self.assertIs(await registrations.get(), joiner)
+			self.assertFalse(joiner.done())
+			asyncio.get_running_loop().call_soon(release.set)
+			return await joiner, await unthrottled.collect_now_async()
+		joined, fresh = self.run_async(workers, scenario)
+		self.assertEqual(first.result(timeout=WATCHDOG_S)["status"], "collected")
+		self.assertEqual((joined["status"], fresh["status"], len(calls)), ("joined", "collected", 1))
+		self.assertEqual((executor_calls, names), ([], ["t3sidebar-limits-collect"]))
 
 	def test_the_async_request_that_ran_a_failed_collection_reports_its_failure_even_before_its_worker_returns(self):
 		def broken():
 			raise ValueError("token=abc")
 		sampler = self.sampler(broken, cooldown_s=30)
-		gate = self.paused_after_release(sampler)
+		paused, gate, workers = threading.Event(), threading.Event(), []
+		original = sampler._release
 
-		async def refresh():
-			return await asyncio.wait_for(sampler.collect_now_async(), 5)
-		try:
-			answer = asyncio.run(refresh())
-		finally:
-			gate.set()
+		def release(flight, *args, **kwargs):
+			original(flight, *args, **kwargs)
+			paused.set()
+			gate.wait()
+		sampler._release = release
+		track_workers(self, workers, "t3sidebar-limits-collect")
+		self.addCleanup(release_workers, self, gate, workers)
+		answer = self.run_async(workers, sampler.collect_now_async)
+		self.assertTrue(paused.wait(WATCHDOG_S), "the worker published the failure")
+		(collector,) = [worker for worker in workers if worker.name == "t3sidebar-limits-collect"]
+		self.assertTrue(collector.is_alive(), "the answer arrived before worker return")
 		self.assertEqual((answer["status"], answer["error"]), ("collected", "collector_failed:ValueError"))
 
 	def test_a_joiner_of_a_failed_async_collection_starts_none_and_only_reports_that_it_joined(self):
-		calls = []
-		entered, release = threading.Event(), threading.Event()
-		self.addCleanup(release.set)
-
-		def collector():
-			calls.append(1)
-			entered.set()
-			release.wait(5)
-			raise ValueError("token=abc")
+		calls, workers = [], []
+		collector, _entered, release = self.held_collector(calls, ValueError("token=abc"))
 		sampler = self.sampler(collector, cooldown_s=30)
+		registrations = self.observe_registrations()
+		track_workers(self, workers, "t3sidebar-limits-collect")
+		self.addCleanup(release_workers, self, release, workers)
 
 		async def both():
 			first = asyncio.create_task(sampler.collect_now_async())
-			while not entered.is_set():
-				await asyncio.sleep(0.01)
+			self.assertIs(await registrations.get(), first)
 			second = asyncio.create_task(sampler.collect_now_async())
-			await asyncio.sleep(0.05)
+			self.assertIs(await registrations.get(), second)
 			self.assertFalse(second.done(), "the joiner waits for the collection under way")
 			release.set()
-			return await asyncio.wait_for(asyncio.gather(first, second), 5)
-		first, second = asyncio.run(both())
+			return await asyncio.gather(first, second)
+		first, second = self.run_async(workers, both)
 		self.assertEqual((first["status"], first["error"]), ("collected", "collector_failed:ValueError"))
 		self.assertEqual((second["status"], second["error"], len(calls)), ("joined", None, 1))
 
 	def test_cancelling_the_request_that_started_a_collection_strands_neither_it_nor_a_joiner(self):
-		calls = []
-		collector, entered, release = self.held_collector(calls)
+		calls, workers = [], []
+		collector, _entered, release = self.held_collector(calls)
 		sampler = self.sampler(collector, cooldown_s=30)
+		registrations = self.observe_registrations()
+		track_workers(self, workers, "t3sidebar-limits-collect")
+		self.addCleanup(release_workers, self, release, workers)
 
 		async def scenario():
 			first = asyncio.create_task(sampler.collect_now_async())
-			while not entered.is_set():
-				await asyncio.sleep(0.01)
+			self.assertIs(await registrations.get(), first)
 			second = asyncio.create_task(sampler.collect_now_async())
-			await asyncio.sleep(0.05)
+			self.assertIs(await registrations.get(), second)
 			first.cancel()
 			with self.assertRaises(asyncio.CancelledError):
 				await first
 			self.assertFalse(second.done())
 			release.set()
-			return await asyncio.wait_for(second, 5)
-		joined = asyncio.run(scenario())
+			return await second
+		joined = self.run_async(workers, scenario)
 		self.assertEqual((joined["status"], len(calls)), ("joined", 1))
-		forced = threading.Thread(target=sampler.run_once)
-		forced.start()
-		forced.join(5)
-		self.assertFalse(forced.is_alive())
+		forced = start_worker(workers, sampler.run_once)
+		self.assertIsNone(forced.result(timeout=WATCHDOG_S)["error"])
 		self.assertEqual(len(calls), 2)
 
 	def test_an_async_waiter_registered_as_the_collection_ends_is_still_woken(self):
-		# Race registration against completion to catch a lost wake-up.
-		for _ in range(50):
-			sampler = self.sampler(lambda: [], cooldown_s=0)
-			decision, flight = sampler.admit("manual")
-			self.assertEqual(decision, "run")
-			ender = threading.Thread(target=sampler._run_admitted, args=(flight,))
+		outcome = {"error": None}
+		flight = limits._Flight()
+		flight.set(outcome)
 
-			async def join():
-				self.assertEqual(sampler.admit("manual")[0], "joined")
-				ender.start()
-				return await asyncio.wait_for(flight.wait_async(), 5)
-			asyncio.run(join())
-			ender.join(5)
-			self.assertTrue(flight.is_set())
+		async def after_completion():
+			await asyncio.wait_for(flight.wait_async(), WATCHDOG_S)
+			self.assertIs(flight.outcome, outcome)
+		asyncio.run(after_completion())
+
+		flight = limits._Flight()
+		registering, attempting = threading.Event(), threading.Event()
+		lock, blocked, workers = flight._lock, [], []
+		loop_thread = threading.current_thread()
+
+		class ObservedLock:
+			def __enter__(self):
+				if threading.current_thread() is not loop_thread:
+					acquired = lock.acquire(blocking=False)
+					blocked.append(not acquired)
+					attempting.set()
+					if acquired:
+						return
+				lock.acquire()
+
+			def __exit__(self, *exc):
+				lock.release()
+
+		class HeldWaiters(list):
+			def append(self, waiter):
+				registering.set()
+				if not attempting.wait(WATCHDOG_S):
+					raise AssertionError("the setter did not attempt completion during registration")
+				super().append(waiter)
+		flight._lock = ObservedLock()
+		flight._waiters = HeldWaiters()
+
+		def complete():
+			registering.wait()
+			flight.set(outcome)
+		self.addCleanup(release_workers, self, registering, workers)
+		setter = start_worker(workers, complete)
+		asyncio.run(after_completion())
+		setter.result(timeout=WATCHDOG_S)
+		self.assertEqual(blocked, [True], "completion could not pass the in-progress registration")
 
 	def test_the_cooldown_counts_from_when_the_collection_really_begins(self):
 		clock = [100.0]
@@ -1063,6 +1206,8 @@ class CreditTests(unittest.TestCase):
 
 
 NO_CLAUDE = lambda clock: None
+# Stubbed fetches finish at once and join returns when they do; the bound only catches a hang, so a stalled shared machine cannot turn a finished read into a timeout.
+HANG_GUARD_S = 60
 
 
 REAL_FETCH_ANTHROPIC_USAGE = limits._fetch_anthropic_usage
@@ -1097,7 +1242,7 @@ def collect_claude(pool, login, body=lambda token: USAGE_BODY, profile=None, ref
 	symbols = CollectorTests.symbols(CollectorTests(), pool, hermes_calls)
 	profile = profile or (lambda token: "default_claude_max_5x")
 	with patch.object(limits, "native_symbols", return_value=symbols):
-		return limits.collect_native(join_timeout=1, clock=clock, claude_login=login, claude_profile=profile, claude_refresher=refresher, anthropic_fetcher=body)
+		return limits.collect_native(join_timeout=HANG_GUARD_S, clock=clock, claude_login=login, claude_profile=profile, claude_refresher=refresher, anthropic_fetcher=body)
 
 
 # Live Anthropic OAuth usage limits-list shape; values are synthetic.
@@ -1305,7 +1450,7 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 		calls = []
 		symbols = CollectorTests.symbols(CollectorTests(), {}, calls)
 		with patch.object(limits, "native_symbols", return_value=symbols):
-			(reading,) = limits.collect_native(join_timeout=1, claude_login=lambda clock: files.pop(0), claude_profile=lambda token: "default_claude_max_5x")
+			(reading,) = limits.collect_native(join_timeout=HANG_GUARD_S, claude_login=lambda clock: files.pop(0), claude_profile=lambda token: "default_claude_max_5x")
 		self.assertEqual((calls, self.network), ([("anthropic", {})], ["sk-ant-oat01-new"]))
 		self.assertEqual(reading["accounts"][0]["error"], "refresh_failed")
 
@@ -1331,14 +1476,14 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 		with tempfile.TemporaryDirectory() as temp:
 			path = Path(temp) / ".credentials.json"
 			body = '{"claudeAiOauth": {"accessToken": "tok", "refreshToken": "r", "expiresAt": 2000000, "subscriptionType": "team", "rateLimitTier": "default_claude_max_5x"}}'
-			path.write_text(body, encoding="utf-8")
 			with patch.dict(limits.os.environ, {"CLAUDE_CONFIG_DIR": temp}):
-				self.assertEqual(limits.claude_code_login(clock=lambda: 1000.0), {"token": "tok", "expired": False})
-				self.assertTrue(limits.claude_code_login(clock=lambda: 3000.0)["expired"])
-				path.write_text("{broken", encoding="utf-8")
-				self.assertIsNone(limits.claude_code_login())
-			path.write_text(body, encoding="utf-8")
-			self.assertEqual(path.read_text(encoding="utf-8"), body)
+				for text, now, expected in ((body, 1000.0, {"token": "tok", "expired": False}), (body, 3000.0, {"token": "tok", "expired": True}), ("{broken", 1000.0, None)):
+					with self.subTest(now=now, malformed=text != body):
+						path.write_text(text, encoding="utf-8")
+						limits.os.utime(path, (100, 100))
+						before = path.read_bytes(), path.stat().st_mtime_ns
+						self.assertEqual(limits.claude_code_login(clock=lambda: now), expected)
+						self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
 
 	def test_login_reader_accepts_a_byte_order_mark(self):
 		# Windows tools can prepend a BOM that plain UTF-8 JSON decoding rejects.
@@ -1372,7 +1517,7 @@ def collect_xai(pool, body=lambda token: XAI_BODY, plan=lambda token: "X Premium
 		"STATUS_EXHAUSTED": "exhausted", "list_profile_names": lambda: ["default"], **overrides})
 	with patch.object(limits, "native_symbols", return_value=symbols), patch.object(limits, "_default_home", return_value=Path("/hermes-root" if root else "/hermes-root/profiles/work")), \
 			patch("hermes_constants.get_default_hermes_root", return_value=Path("/hermes-root")):
-		return limits.collect_native(join_timeout=1, clock=clock, claude_login=NO_CLAUDE, xai_fetcher=body, xai_profile=plan)
+		return limits.collect_native(join_timeout=HANG_GUARD_S, clock=clock, claude_login=NO_CLAUDE, xai_fetcher=body, xai_profile=plan)
 
 
 class FakeXaiPool:
@@ -1570,25 +1715,47 @@ class XaiLimitsTests(NoNetworkTestCase):
 		self.assertEqual(limits._XAI_REFRESH_ASKED, {})
 
 	def test_a_plan_read_that_hangs_cannot_hold_the_collection_and_is_never_doubled(self):
-		token, now, release, reads = xai_jwt("ok"), [NOW], threading.Event(), []
-		# unittest runs cleanups LIFO; join the cache-writing worker before restoring the cache.
-		self.addCleanup(lambda: release.set() or [thread.join(5) for thread in threading.enumerate() if thread.name == "t3sidebar-limits-plan"])
+		token, now = xai_jwt("ok"), [NOW]
+		entered, release = threading.Event(), threading.Event()
+		reads, workers, timeouts = [], [], []
 		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": token, "base_url": XAI_ROUTE}]}
+		join = threading.Thread.join
+
+		def hanging(token):
+			reads.append(token)
+			entered.set()
+			release.wait()
+			return "SuperGrok"
+
+		def join_at_deadline(thread, timeout=None):
+			if thread.name == "t3sidebar-limits-fetch" or thread in workers and (now[0] == NOW or release.is_set()):
+				join(thread, WATCHDOG_S)
+				self.assertFalse(thread.is_alive())
+				return
+			if thread not in workers:
+				return join(thread, timeout)
+			timeouts.append(timeout)
+			self.assertEqual(timeout, limits.PLAN_DEADLINE_S)
+			if len(timeouts) == 1:
+				self.assertTrue(entered.wait(WATCHDOG_S), "the first plan read entered")
+				join(thread, 0)
+			else:
+				join(thread, WATCHDOG_S)
+				self.assertFalse(thread.is_alive(), "a duplicate lookup did not start a second plan read")
+		track_workers(self, workers, "t3sidebar-limits-plan")
+		self.enterContext(patch.object(threading.Thread, "join", join_at_deadline))
+		self.addCleanup(release_workers, self, release, workers)
 		collect_xai(pool, clock=lambda: now[0])
 		now[0] += limits.PLAN_INTERVAL_S
-		hanging = lambda token: reads.append(token) or (release.wait(30) and "SuperGrok")
-		with patch.object(limits, "PLAN_DEADLINE_S", 0.2):
-			began = time.monotonic()
-			(reading,) = collect_xai(pool, plan=hanging, clock=lambda: now[0])
-			self.assertLess(time.monotonic() - began, 5)
-			self.assertEqual((reading["accounts"][0]["error"], reading["accounts"][0]["snapshot"]["plan"]), (None, "X Premium"))
-			(reading,) = collect_xai(pool, plan=hanging, clock=lambda: now[0])
-			self.assertEqual((len(reads), reading["accounts"][0]["snapshot"]["plan"]), (1, "X Premium"))
-		release.set()
-		for thread in [thread for thread in threading.enumerate() if thread.name == "t3sidebar-limits-plan"]:
-			thread.join(5)
 		(reading,) = collect_xai(pool, plan=hanging, clock=lambda: now[0])
-		self.assertEqual((len(reads), reading["accounts"][0]["snapshot"]["plan"]), (1, "SuperGrok"))
+		self.assertTrue(workers[1].is_alive())
+		self.assertEqual((reading["accounts"][0]["error"], reading["accounts"][0]["snapshot"]["plan"]), (None, "X Premium"))
+		(reading,) = collect_xai(pool, plan=hanging, clock=lambda: now[0])
+		self.assertEqual((reads, reading["accounts"][0]["snapshot"]["plan"]), ([token], "X Premium"))
+		self.assertEqual(timeouts, [limits.PLAN_DEADLINE_S] * 2)
+		release_workers(self, release, workers)
+		(reading,) = collect_xai(pool, plan=hanging, clock=lambda: now[0])
+		self.assertEqual((reads, reading["accounts"][0]["snapshot"]["plan"]), ([token], "SuperGrok"))
 
 	def test_the_user_agent_is_hermes_own_at_every_collection(self):
 		# Hermes's xAI identity embeds its version and can change between collections.

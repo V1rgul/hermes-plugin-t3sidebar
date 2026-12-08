@@ -143,13 +143,14 @@ test('the custom snooze time is validated only in the snooze menu, for a value, 
 		await act(async () => row('design').querySelector('[aria-label="Snooze session"]').click()); await tick();
 	});
 	assert.equal(validations, 0, 'an empty custom field needs no validation');
-	const field = document.querySelector('[aria-label="Custom snooze date and time"]'), apply = () => button('Apply custom snooze');
-	await type(field, '2001-01-01T09:00');
-	assert.equal(apply().getAttribute('data-valid'), 'false');
-	const future = new Date(Date.now() + 86400000 * 3), pad = value => String(value).padStart(2, '0');
-	await type(field, `${future.getFullYear()}-${pad(future.getMonth() + 1)}-${pad(future.getDate())}T10:00`);
-	assert.equal(apply().getAttribute('data-valid'), 'true');
-	await type(field, '2001-01-01T09:00');
-	await act(async () => apply().click()); await tick();
-	assert.match(document.querySelector('[role=dialog][aria-label="Snooze session"] [role=alert]').textContent, /future time/);
+	const field = document.querySelector('[aria-label="Custom snooze date and time"]');
+	await counting(RegExp.prototype, 'test', regex => { if (isWakePattern(regex)) validations++; }, () => type(field, '2001-01-01T09:00'));
+	assert.ok(validations > 0, 'a nonempty field exercises the validation probe');
+	validations = 0;
+	await counting(RegExp.prototype, 'test', regex => { if (isWakePattern(regex)) validations++; }, async () => {
+		await act(async () => {
+			field.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+			assert.ok(validations > 0, 'the submit uses validation before any rerender');
+		});
+	});
 });

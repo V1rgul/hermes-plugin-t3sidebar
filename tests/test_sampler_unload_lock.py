@@ -12,6 +12,7 @@ from test_backend import backend
 
 limits = backend.usage_limits
 NATIVE_SAMPLER = limits.LimitsSampler
+WATCHDOG_S = 30
 
 
 class Context:
@@ -32,57 +33,85 @@ class SamplerUnloadLock(unittest.TestCase):
 			patcher.start()
 			self.addCleanup(patcher.stop)
 		self.entered, self.release = threading.Event(), threading.Event()
-		self.addCleanup(self.release.set)
+		self.samplers, self.contexts = [], []
+		self.addCleanup(self.stop_samplers)
 		self.store = SimpleNamespace(record=lambda readings, checked_at: 0, write_status=lambda status: None)
 		self.key = (limits.os.getpid(), limits._home_key(home))
+
+	def stop_samplers(self):
+		self.release.set()
+		try:
+			for context in self.contexts:
+				for unload in context.unloads:
+					unload()
+		finally:
+			for sampler in self.samplers:
+				sampler.stop(WATCHDOG_S)
+		self.assertFalse(any(sampler._thread is not None and sampler._thread.is_alive() for sampler in self.samplers))
 
 	def make_sampler(self, store, **kwargs):
 		def collector():
 			self.entered.set()
-			self.release.wait(10)
+			self.release.wait()
 			return []
 		sampler = NATIVE_SAMPLER(store, first_delay_s=0, collector=collector, **kwargs)
-		self.addCleanup(sampler.stop)
+		self.samplers.append(sampler)
 		return sampler
 
-	def register(self):
+	def context(self):
 		context = Context()
-		limits.register_limits_sampler(context)
-		self.addCleanup(lambda: [callback() for callback in context.unloads])
+		self.contexts.append(context)
 		return context
 
+	def hold_join(self, sampler):
+		joining = threading.Event()
+		def join(_timeout=None):
+			joining.set()
+			self.release.wait()
+			native_join(WATCHDOG_S)
+		native_join = sampler._thread.join
+		self.enterContext(patch.object(sampler._thread, "join", join))
+		return joining
+
 	def test_unload_joins_a_busy_sampler_outside_the_owners_lock(self):
-		context = self.register()
+		context = self.context()
+		limits.register_limits_sampler(context)
 		sampler = limits.start_limits_sampler(self.store)
-		self.assertTrue(self.entered.wait(5))
-		with ThreadPoolExecutor(max_workers=1) as pool:
-			closing = pool.submit(context.unloads[0])
-			try:
-				self.assertTrue(sampler._stop.wait(5))
-				acquired = limits._OWNERS_LOCK.acquire(timeout=2)
-				if acquired:
-					limits._OWNERS_LOCK.release()
-				self.assertTrue(acquired, "the owners lock is held while the sampler thread is joined")
-				self.assertIsNone(limits.start_limits_sampler(self.store))
-			finally:
-				self.release.set()
-				closing.result(timeout=10)
+		joining = self.hold_join(sampler)
+		pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+		self.addCleanup(self.release.set)
+		self.assertTrue(self.entered.wait(WATCHDOG_S))
+		closing = pool.submit(context.unloads[0])
+		self.assertTrue(joining.wait(WATCHDOG_S), "unload entered the old sampler join")
+		self.assertTrue(sampler._stop.is_set())
+		acquired = limits._OWNERS_LOCK.acquire(blocking=False)
+		if acquired:
+			limits._OWNERS_LOCK.release()
+		self.assertTrue(acquired, "the owners lock is held while the sampler thread is joined")
+		self.assertFalse(closing.done())
+		self.assertIsNone(limits.start_limits_sampler(self.store))
+		self.release.set()
+		closing.result(timeout=WATCHDOG_S)
 		self.assertFalse(sampler._thread.is_alive())
 
 	def test_a_re_registration_starts_a_fresh_sampler_while_the_old_one_finishes_its_tick(self):
-		self.register()
+		context = self.context()
+		limits.register_limits_sampler(context)
 		old = limits.start_limits_sampler(self.store)
-		self.assertTrue(self.entered.wait(5))
-		with ThreadPoolExecutor(max_workers=2) as pool:
-			registering = pool.submit(self.register)
-			try:
-				self.assertTrue(old._stop.wait(5))
-				new = pool.submit(limits.start_limits_sampler, self.store).result(timeout=2)
-			finally:
-				self.release.set()
-				registering.result(timeout=10)
+		replacement = self.context()
+		joining = self.hold_join(old)
+		pool = self.enterContext(ThreadPoolExecutor(max_workers=2))
+		self.addCleanup(self.release.set)
+		self.assertTrue(self.entered.wait(WATCHDOG_S))
+		registering = pool.submit(limits.register_limits_sampler, replacement)
+		self.assertTrue(joining.wait(WATCHDOG_S), "re-registration entered the old sampler join")
+		self.assertTrue(old._stop.is_set())
+		new = pool.submit(limits.start_limits_sampler, self.store).result(timeout=WATCHDOG_S)
+		self.assertFalse(registering.done(), "replacement started before the old join completed")
 		self.assertIsNot(new, old)
 		self.assertTrue(new.is_running())
+		self.release.set()
+		registering.result(timeout=WATCHDOG_S)
 		self.assertFalse(old._thread.is_alive())
 		self.assertIs(limits._REGISTRY.get(self.key), new)
 

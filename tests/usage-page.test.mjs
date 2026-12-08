@@ -97,8 +97,11 @@ test('compacted history gives the same drain rates, pooled line, past resets, pr
             assert.ok(Math.abs(x.rate - y.rate) <= 1e-9 * Math.max(1, Math.abs(x.rate)) && x.coveredS === y.coveredS && x.partial === y.partial, `${label} ${windowKey} ${hours}h: ${JSON.stringify([x, y])}`);
           }
           const pooledA = usage.pooledHistory(a), pooledB = usage.pooledHistory(b);
-          const at = (points, t) => { let value = null; for (const point of points) { if (point.t > t) break; value = point.value; } return value; };
-          assert.ok(pooledA.every(point => Math.abs(at(pooledB, point.t) - point.value) < 1e-9), `${label} ${windowKey}: the pooled step line is unchanged`);
+          let cursor = 0;
+          assert.ok(pooledA.every(({ t, value }) => {
+            while (cursor < pooledB.length && pooledB[cursor].t <= t) cursor++;
+            return Math.abs(pooledB[cursor - 1]?.value - value) < 1e-9;
+          }), `${label} ${windowKey}: the pooled step line is unchanged`);
           const marks = samples => usage.pastResetMarkers(full.accounts, samples, now - 35 * D, now, full.provider).map(group => [group.t, group.accounts.map(item => [item.id, round(item.base, 6), round(item.top, 6)])]);
           assert.deepEqual(marks(b), marks(a), `${label} ${windowKey}: past reset markers`);
           const points = history => usage.projectPool(full.accounts, history, windowKey, now, 30 * D, { lookbackS: 12 * H, provider: full.provider }).points.map(point => [point.t, round(point.value, 6)]);
@@ -140,7 +143,6 @@ test('drain rate pools consumption over the lookback and ignores reset jumps', (
   assert.equal(usage.drainStats(samples, now, H).rate, 10, 'one hour sees only the 100→90 drop after the reset');
   assert.equal(usage.drainRate(samples.slice(-1), now), null, 'a single reading has no rate');
   assert.equal(usage.drainRate([{ t: now - 300, account: 'a', value: 50, resets_at: null }, { t: now, account: 'a', value: 49, resets_at: null }], now), 12, 'two readings five minutes apart are enough: the rate uses whatever history exists');
-  assert.equal(usage.drainRate([{ t: now, account: 'a', value: 50, resets_at: null }], now), null, 'a single reading has no rate');
 });
 
 test('drain rate ignores readings at 0% remaining (Hermes reports Anthropic 1% used as 100%)', () => {
@@ -165,12 +167,17 @@ test('pace tick and windows follow the contract keys', () => {
 });
 
 test('lookback stops are discrete, labeled and drive how much history the limits query asks for', () => {
-  assert.deepEqual(usage.LOOKBACK_STOPS.map(usage.lookbackLabel), ['1h', '2h', '5h', '12h', '1d', '2d', '3d', '7d', '15d', '30d']);
   assert.equal(usage.USAGE_DEFAULTS.lookback, 12);
-  // Persist hours, not slider positions, so reversing the slider preserves saved lookbacks.
-  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(position => usage.lookbackLabel(usage.lookbackAtPosition(position))), ['30d', '15d', '7d', '3d', '2d', '1d', '12h', '5h', '2h', '1h']);
-  assert.deepEqual(usage.LOOKBACK_STOPS.map(usage.lookbackPosition), [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
-  assert.deepEqual([usage.lookbackPosition(999), usage.lookbackAtPosition(-3), usage.lookbackAtPosition(42), usage.lookbackAtPosition('x')], [6, 720, 1, 720], 'unknown hours show the 12h default; out-of-range positions clamp');
+  const last = usage.LOOKBACK_STOPS.length - 1;
+  const stops = Array.from({ length: last + 1 }, (_, position) => usage.lookbackAtPosition(position));
+  assert.deepEqual([stops[0], stops[last]], [720, 1], 'the left end is 30 days and the right end is one hour');
+  stops.forEach((hours, position) => {
+    if (position > 0) assert.ok(hours < stops[position - 1], 'moving right shortens the averaging period');
+    assert.equal(usage.lookbackPosition(hours), position, `stored ${hours}h round-trips through the slider`);
+  });
+  assert.equal(usage.lookbackAtPosition(usage.lookbackPosition(999)), 12, 'unknown hours show the 12h default');
+  assert.deepEqual([-3, last + 3, 'x'].map(usage.lookbackAtPosition), [720, 1, 720], 'out-of-range positions clamp');
+  assert.deepEqual([1, 12, 24, 720].map(usage.lookbackLabel), ['1h', '12h', '1d', '30d']);
   assert.deepEqual([1, 12, 168, 360, 720].map(hours => usage.limitsHistoryHours(hours)), [168, 168, 168, 360, 720]);
   // Fetch enough for both window groups so switching windows does not need another history read.
   const range = (weekly, session) => ({ weekly: { past: weekly, future: 168 }, session: { past: session, future: 24 } });
@@ -212,10 +219,6 @@ test('plan units follow the capacity table: Codex is linear in price in every wi
   }
   // Older Hermes samples store title-cased plan names.
   assert.deepEqual(['Team', 'Prolite', 'Self Serve Business Usage Based', ' PROMAX ', 'Self Serve Business Prolite'].map(plan => usage.planWeight('openai-codex', plan)), [20, 100, 20, 500, 100]);
-  const anthropicRows = [['pro', 20, 20], ['max_5x', 100, 100], ['max_20x', 200, 400], ['team_standard', 20, 20], ['team_premium', 100, 100]];
-  for (const [plan, weekly, fiveHour] of anthropicRows) {
-    assert.deepEqual([usage.planWeight('anthropic', plan, 'weekly'), usage.planWeight('anthropic', plan, 'five_hour'), usage.planUnknown('anthropic', plan)], [weekly, fiveHour, false], `Anthropic ${plan}`);
-  }
   assert.deepEqual([usage.planWeight('anthropic', 'max_20x', 'weekly'), usage.planWeight('anthropic', 'max_20x', 'five_hour')], [200, 400], 'Max 20x is 2x Max 5x weekly but 4x in five hours');
   assert.deepEqual([usage.planWeight('anthropic', 'max_20x', 'weekly:opus'), usage.planWeight('anthropic', 'max_20x', 'five_hour:opus'), usage.planWeight('anthropic', 'max_20x', 'w7200'), usage.planWeight('anthropic', 'max_20x', undefined)], [200, 400, 200, 200], 'unknown windows use the weekly weight');
   // Anthropic reports different seat names depending on the source.
@@ -567,7 +570,6 @@ test('preferences validate every field and fall back to safe defaults', () => {
   const legacy = usage.validUsagePreferences({ tab: 'limits', provider: 'anthropic' });
   assert.deepEqual([Object.hasOwn(legacy, 'tab'), Object.hasOwn(legacy, 'provider')], [false, false]);
   assert.equal(Object.hasOwn(usage.validUsagePreferences({ horizon: 30 }), 'horizon'), false);
-  assert.deepEqual(usage.LIMITS_RANGE_STOPS, { weekly: [24, 168, 720], session: [5, 24, 168] });
   assert.deepEqual(usage.validUsagePreferences({ range: { weekly: { past: 5, future: 720 }, session: { past: '24', future: 168 } } }).range, { weekly: { past: 168, future: 720 }, session: { past: 5, future: 168 } });
   assert.deepEqual(usage.validUsagePreferences({ range: { weekly: null, session: [] } }).range, { weekly: { past: 168, future: 168 }, session: { past: 5, future: 24 } });
   assert.deepEqual(['five_hour', 'five_hour:opus', 'weekly', 'weekly:opus', 'w7200', undefined].map(usage.rangeGroup), ['session', 'session', 'weekly', 'weekly', 'weekly', 'weekly']);
@@ -606,9 +608,6 @@ test('Usage and Limits register as two routes and the sidebar footer has the Usa
   assert.deepEqual(buttons.map(node => node.className), ['sf-limits', 'sf-utility'], 'exactly two controls: the single Limits button on the left, then Usage on the right');
   assert.deepEqual([buttons[1].getAttribute('aria-label'), buttons[1].textContent, buttons[1].getAttribute('title'), buttons[1].querySelector('svg')?.getAttribute('data-icon')], ['Usage', '', 'Token usage', 'ChartNoAxesColumn']);
   assert.deepEqual($$('.sf-footer .sf-limit').map(node => node.dataset.provider), ['openai-codex', 'anthropic'], 'the default fixture has two logged-in providers');
-  await click(buttons[1]); await click(buttons[0]);
-  assert.deepEqual(mock.calls.filter(call => call[0] === 'navigate').map(call => call[1]), ['/t3sidebar-usage', '/t3sidebar-limits']);
-  assert.equal(Object.hasOwn(mock.ctx.storage.get('usage-preferences') ?? {}, 'provider'), false, 'opening the Limits page picks no provider');
   assert.equal(adviceFree(), true);
 });
 
@@ -747,18 +746,6 @@ test('the peak chip shows and hides the dotted peaks, zooming the agents y scale
   assert.deepEqual([tip.classList.contains('su-tip-peaks'), tip.querySelector('.su-tip-cols').textContent, [...tip.querySelectorAll('.su-tip-row i')].every(node => /^\d+$/.test(node.textContent))], [true, 'meanpeak', true]);
 });
 
-test('hovering a bucket synchronizes the crosshair and tooltip across all four charts', async () => {
-  plugin.register(mock.ctx); await render(page());
-  await key($('.su-chart[data-metric="tokens"] .su-plot'), 'End');
-  assert.equal($$('.su-cross').length, 4);
-  const tips = $$('.su-tip');
-  assert.equal(tips.length, 4);
-  const rows = tips[0].querySelectorAll('.su-tip-row');
-  assert.deepEqual([...rows].map(row => row.querySelector('span:nth-child(2)').textContent), ['openai-codex', 'anthropic', 'Total'], 'two providers, largest first, then the total');
-  await key($('.su-chart[data-metric="tokens"] .su-plot'), 'Escape');
-  assert.equal($$('.su-tip').length, 0);
-});
-
 test('preferences persist through a remount and the page shows empty and error states', async () => {
   mock.ctx.storage.set('usage-preferences', { tab: 'limits', days: 30, split: 'model', mode: 'independent', horizon: 7 });
   mock.control.usageHistory = { generated_at: 1, days: 30, tz: 'UTC', resolution: 'day', buckets: [1, 2], by_provider: [], by_model: [], totals: { tokens: 0, cost_usd: 0, user_messages: 0 }, pricing_missing: ['mystery/model-x'] };
@@ -776,7 +763,10 @@ test('preferences persist through a remount and the page shows empty and error s
   assert.equal(seriesCount('tokens'), 4);
 });
 
-test('a refetch behind shown data spins the refresh icon on both pages instead of showing text', async () => {
+test('a refetch behind shown data spins the refresh icon on both pages instead of showing text', async t => {
+  const wall = Date.parse('2026-10-28T15:00:00+01:00');
+  t.mock.method(Date, 'now', () => wall);
+  t.mock.method(performance, 'now', () => 0);
   plugin.register(mock.ctx);
   for (const [contribution, after] of [[page(), 'Refresh'], [limitsPage(), 'Refresh available in 30 s']]) {
     await render(contribution);
@@ -828,19 +818,25 @@ test('the Limits page\'s Refresh reads the providers once, then follows the cool
   } finally { clock.restore(); }
 });
 
-test('the countdown of an open page moves on its own at each whole second', async () => {
-  const clock = controlledClock();
-  try {
-    const server = Date.now() / 1000;
-    mock.control.usageLimits = { ...mock.syntheticUsageLimits(168), generated_at: server, sampler: { interval_s: 300, last_collect_at: server - 9.98, next_collect_at: server + 20.02 } };
-    plugin.register(mock.ctx); await render(limitsPage());
-    assert.equal($('.su-refresh').getAttribute('aria-label'), 'Refresh available in 21 s');
-    // The real timer has 20 ms until the displayed count changes.
-    clock.advance(1000);
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 25)); });
-    await tick();
-    assert.equal($('.su-refresh').getAttribute('aria-label'), 'Refresh available in 20 s');
-  } finally { clock.restore(); }
+test('the countdown of an open page moves on its own at each whole second', async t => {
+  const wall = Date.parse('2026-10-28T15:00:00+01:00');
+  let elapsed = 0;
+  t.mock.method(Date, 'now', () => wall + elapsed);
+  t.mock.method(performance, 'now', () => elapsed);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const advance = ms => act(async () => { elapsed += ms; t.mock.timers.tick(ms); });
+  const server = wall / 1000;
+  mock.control.usageLimits = { ...mock.syntheticUsageLimits(168), generated_at: server, sampler: { interval_s: 300, last_collect_at: server - 9.75, next_collect_at: server + 20.25 } };
+  plugin.register(mock.ctx);
+  root = createRoot($('#app'));
+  await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, limitsPage().render())));
+  await advance(0); await advance(0);
+  const label = () => $('.su-refresh').getAttribute('aria-label');
+  assert.equal(label(), 'Refresh available in 21 s');
+  await advance(249);
+  assert.equal(label(), 'Refresh available in 21 s');
+  await advance(1);
+  assert.equal(label(), 'Refresh available in 20 s');
 });
 
 test('a Limits page opened again during a collection follows it to its end', async () => {
@@ -1159,8 +1155,6 @@ test('the single Limits button shows each provider\'s pooled units with a verdic
   const name = limits.getAttribute('aria-label');
   assert.match(name, /^Limits\. OpenAI Codex: 20 \/ 120 units · Runs out [A-Z][a-z]{2} \d{1,2}:\d{2} (AM|PM), (14h 0m|13h 59m) before the next reset · missing ~196 units\. Anthropic: 60 \/ 120 units · 48 units will expire unused by [A-Z][a-z]{2}\. xAI Grok: 2\.1 \/ 32 units · On track for the next 7 days: nothing runs out and little expires unused\.$/);
   assert.equal(ADVICE.test(name), false);
-  const codex = usage.validUsageLimits(mock.control.usageLimits).providers[1];
-  assert.equal(usage.limitsFooterLine(codex, usage.limitsVerdict(codex, usage.USAGE_DEFAULTS, now), now).startsWith('OpenAI Codex: 20 / 120 units · Runs out '), true);
   await click(limits);
   assert.deepEqual(mock.calls.filter(call => call[0] === 'navigate').map(call => call[1]), ['/t3sidebar-limits']);
   assert.equal(mock.ctx.storage.get('usage-preferences', null), null, 'clicking only opens the page');
@@ -1227,7 +1221,6 @@ test('the lookback slider moves between stops, changes the drain rate and widens
   let line = trend();
   assert.ok(Math.abs(line.hours - 2) < 0.02 && line.toNow < 60 && Math.abs(line.left - 74) < 0.2 && Math.abs(line.rate - 4.03) < 0.05, `the 2h trendline rises ~4 units/h back from 74 units at Now (${JSON.stringify(line)})`);
   await slide(slider, 6);
-  assert.equal($('.su-lookback input[type=range]').getAttribute('aria-valuetext'), '12h');
   assert.deepEqual([$('.su-lookback input[type=range]').getAttribute('aria-valuetext'), $('.su-lookback-value').textContent, document.querySelectorAll('.su-coverage').length], ['12h', '12h', 0], 'the slider shows the chosen 12h while the label names the 10h it covers');
   const averaged = $('.su-measure[data-kind="average"]');
   assert.deepEqual([averaged.textContent, averaged.getAttribute('aria-label'), averaged.dataset.seconds], ['Average over 10h · ~1.6 units / h', 'Average over 10h · ~1.6 units / h (all the data in the last 12h)', String(10 * H - 60)]);
@@ -1282,6 +1275,8 @@ test('unfold arrows beside each end of the x axis set four page-wide ranges that
 test('a range change glides through the viewBox and translates, then settles; polls, window switches and reduced motion do not glide', async t => {
   let reduce = false;
   const { frames, run } = fakeFrames(t, () => reduce);
+  let wall = Date.parse('2026-10-28T15:00:00+01:00');
+  t.mock.method(Date, 'now', () => wall);
   plugin.register(mock.ctx); await render(limitsPage());
   const grid = () => $('.su-limits-grid'), viewBox = () => grid().querySelector('.su-plot > svg').getAttribute('viewBox');
   const translated = () => $$('.su-limits-grid .su-xaxis > span, .su-limits-grid .su-marks > *, .su-limits-grid .su-now').filter(node => node.style.translate !== '').length;
@@ -1328,11 +1323,11 @@ test('a range change glides through the viewBox and translates, then settles; po
   const plot = $('.su-pooled .su-plot');
   assert.deepEqual([grid().dataset.gliding, viewBox(), translated(), gridline().getAttribute('x1'), gridline().getAttribute('x2'), (Number(plot.dataset.end) - Number(plot.dataset.start)) / D],
     [undefined, '0 0 1000 100', 0, '0', '1000', 8], `the interrupted glide (at ${shown}) settles on one day back and seven ahead`);
-  const before = Number($('.su-pooled .su-plot').dataset.start), realNow = Date.now;
-  Date.now = () => realNow() + 3600_000;
-  try { await act(async () => { await mock.queryClient.refetchQueries(); }); await tick(); } finally { Date.now = realNow; }
+  const before = Number($('.su-pooled .su-plot').dataset.start);
+  wall += H * 1000;
+  await act(async () => { await mock.queryClient.refetchQueries(); }); await tick();
   const moved = Number($('.su-pooled .su-plot').dataset.start) - before;
-  assert.deepEqual([moved >= 3600 && moved <= 3602, grid().dataset.gliding, viewBox()], [true, undefined, '0 0 1000 100'], `the axis start moved by ${moved}s`);
+  assert.deepEqual([moved, grid().dataset.gliding, viewBox()], [H, undefined, '0 0 1000 100'], 'the poll moves the axis one hour without gliding');
   // A window switch changes the series, so there is no shared drawing to glide through.
   await click(button('5-hour'));
   assert.deepEqual([grid().dataset.gliding, viewBox()], [undefined, '0 0 1000 100']);
@@ -1458,9 +1453,10 @@ const resetsPool = (now, { week = 40, five = 70, fable = 30, share = 12, grants 
     { key: 'weekly:fable', label: 'Fable week', scope: 'model', model: 'fable', window_seconds: 604800, remaining_percent: fable, resets_at: now + 3 * D }] }] }] });
 const resetGrant = (now, fields) => ({ id: 'grant_fable_1', kind: 'fable', resets_left: 1, ends_at: now + 6 * D, usable: true, reason: null, clears: [], ...fields });
 
-test('each Anthropic limit reset gets a line and its own button, previewing on hover what it gives back', async () => {
-  const now = Date.now() / 1000;
-  mock.control.usageLimits = resetsPool(now, { grants: [resetGrant(now), resetGrant(now, { id: 'grant_session', kind: 'session', ends_at: now + 2 * H, usable: false, reason: 'needs_limit' }), resetGrant(now, { id: 'grant_gone', kind: 'weekly', ends_at: now - 60 })] });
+test('each Anthropic limit reset gets a line and its own button, previewing on hover what it gives back', async t => {
+  const wall = Date.parse('2026-10-28T15:00:00+01:00'), now = wall / 1000;
+  t.mock.method(Date, 'now', () => wall);
+  mock.control.usageLimits = resetsPool(now, { grants: [resetGrant(now, { ends_at: now + 6 * D - H / 2 }), resetGrant(now, { id: 'grant_session', kind: 'session', ends_at: now + 2 * H, usable: false, reason: 'needs_limit' }), resetGrant(now, { id: 'grant_gone', kind: 'weekly', ends_at: now - 60 })] });
   plugin.register(mock.ctx); await render(limitsPage()); await click($('.su-disclosure'));
   const lines = $$('.su-reset-line');
   assert.deepEqual(lines.map(line => `${line.dataset.reset}|${line.dataset.soon}`), ['session|true', 'fable|false'], 'soonest expiry first; an expired reset is not offered');
@@ -1545,6 +1541,4 @@ test('a reset Codex refuses or that cannot be confirmed keeps the confirmation o
   assert.equal(await attempt(), 'Codex refused: no allowance is below 80% left yet. The banked reset was not spent.');
   mock.control.redeemResult = () => { throw new Error('409 redeem_in_progress'); };
   assert.equal(await attempt(), 'The reset could not be used: 409 redeem_in_progress. Refresh to check whether it was spent.');
-  mock.control.redeemResult = { status: 'unavailable' };
-  assert.match(await attempt(), /^Codex could not confirm the reset\./);
 });

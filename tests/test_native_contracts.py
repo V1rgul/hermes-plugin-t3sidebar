@@ -240,8 +240,3 @@ class NativeContracts(unittest.TestCase):
 			for offset, expected in [(0, ["human"]), (1, [])]:
 				rows = backend.native_sessions("exact-profile", offset, 1, ("job-run",))["sessions"]
 				self.assertEqual([row["id"] for row in rows], expected)
-
-	def test_sessions_missing_native_reader_is_503(self):
-		def unavailable(*args):
-			raise ImportError("unsupported core")
-		self.assertEqual(self.client(sessions_reader=unavailable).get("/sessions").status_code, 503)

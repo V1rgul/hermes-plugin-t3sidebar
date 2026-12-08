@@ -53,7 +53,10 @@ test('inspecting a usage bucket redraws only the four overlays, and a fetch with
   const countTips = () => { tipRows += $$('.su-tip-row').length; };
   formatted = 0;
   const plot = $('.su-chart[data-metric="tokens"] .su-plot');
-  for (const name of ['End', 'ArrowLeft', 'ArrowLeft', 'ArrowRight']) { await key(plot, name); countTips(); }
+  await key(plot, 'End'); countTips();
+  assert.deepEqual([$$('.su-cross').length, $$('.su-tip').length], [4, 4]);
+  assert.deepEqual([...plot.querySelectorAll('.su-tip-row span:nth-child(2)')].map(node => node.textContent), ['openai-codex', 'anthropic', 'Total'], 'two providers, largest first, then the total');
+  for (const name of ['ArrowLeft', 'ArrowLeft', 'ArrowRight']) { await key(plot, name); countTips(); }
   const keyed = crosses();
   assert.equal(new Set(keyed.split(',')).size, 1, 'the four crosshairs share one bucket');
   assert.equal($$('.su-tip').length, 4);
@@ -72,6 +75,7 @@ test('inspecting a usage bucket redraws only the four overlays, and a fetch with
   assert.equal(count('UsageChart'), 4 * 8, 'each step re-ran the four charts for their overlays only');
   await key(other, 'Escape');
   assert.equal($$('.su-cross').length, 0);
+  assert.equal($$('.su-tip').length, 0);
   reset();
   let release;
   mock.control.usageGate = new Promise(resolve => { release = resolve; });

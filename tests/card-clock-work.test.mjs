@@ -73,11 +73,15 @@ test('a poll that only moves the clock re-renders no card whose visible time is 
   assert.equal(info(), flow.snoozePreciseRemaining(start + 2 * 86400 + 16 * 3600 + 12 * 60, now / 1000));
   assert.equal(info(), '2d 16h 11min left');
   resetRenders();
+  const deadline = mock.control.metadata.sessions.snoozed.wake_at, callsBeforePoll = mock.calls.length;
   now += 60_000;
   await poll();
+  assert.equal(mock.queryClient.getQueryData(sessionsKey()), previous, 'the menu updates on a structurally shared poll');
   assert.equal(info(), '2d 16h 10min left', 'the open menu follows the poll');
   assert.equal(row('snoozed').querySelector('.sf-snooze-time').textContent, '3d');
   assert.equal(cardRenders(), 1, 'only the menu owner re-rendered');
+  assert.equal(mock.control.metadata.sessions.snoozed.wake_at, deadline);
+  assert.equal(mock.calls.slice(callsBeforePoll).filter(call => call[0] === 'rest' && call[1] === '/sessions/snoozed' && call[2]?.method === 'POST').length, 0);
   resetRenders();
   await act(async () => mock.queryClient.setQueryData(sessionsKey(), data => ({ ...data, sessions: data.sessions.map(item => item.id === 'done' ? { ...item, unread: false } : item) })));
   await tick();

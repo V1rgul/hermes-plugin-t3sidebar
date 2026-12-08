@@ -54,16 +54,22 @@ test('a draft edited here takes the time of its local edit, not the time it was 
 	assert.deepEqual(make().localDrafts(captureScope()).map(draft => [draft.session_id, draft.edited_at]), [['design', 2000]]);
 });
 
-test('restored draft records are validated one by one: invalid ones are dropped, valid ones of the same store survive', () => {
+test('restored draft records are validated one by one: invalid ones are dropped, valid ones of the same store survive', async () => {
 	store({ cursor: 2,
 		known: { bare: { text: 'no time' }, badcwd: { text: 'y', cwd: 5, project: null, edited_at: 1, seen: null },
 			badseen: { text: 'z', cwd: null, project: null, edited_at: 1, seen: 7 }, badproject: { text: 'p', cwd: null, project: 'robot', edited_at: 1, seen: null },
 			legacy: { text: 'kept', cwd: '/p', project: null, edited_at: 5, seen: null }, marker: { text: null, cwd: null, project: null, edited_at: 6, seen: 'abc:1' } },
 		pending: { textless: { edited_at: 1 }, badtime: { text: 't', edited_at: 'now' }, baddiscard: { text: '', cwd: null, edited_at: 1, discarded: 4 },
 			badpcwd: { text: 'u', cwd: [], edited_at: 1 }, good: { text: 'pending', cwd: null, edited_at: 7 } } });
-	const view = make().localDrafts(captureScope());
+	const scope = captureScope(), controller = make();
+	const view = controller.localDrafts(scope);
 	assert.deepEqual(view.map(draft => draft.session_id).sort(), ['good', 'legacy']);
 	assert.ok(view.every(draft => !Object.hasOwn(draft, 'text')), 'the view stays text-free');
+	mock.control.mountedDrafts.design = 'another edit';
+	await controller.noteDraft(scope, target('design'));
+	const { known, pending } = stored();
+	assert.deepEqual(Object.keys(pending).sort(), ['design', 'good'], 'invalid pending records are not persisted');
+	assert.deepEqual(known.marker, { text: null, cwd: null, project: null, edited_at: 6, seen: 'abc:1' }, 'the valid deletion marker survives');
 });
 
 test('beyond the retention limit, the oldest deletion markers are forgotten first, and never a live draft', async () => {

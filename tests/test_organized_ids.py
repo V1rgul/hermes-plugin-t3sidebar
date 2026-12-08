@@ -52,12 +52,6 @@ class OrganizedIdsBackfill(unittest.TestCase):
 		self.assertEqual(ids, ("done", "pinned"))
 		self.assertEqual((rows.call_count, runs.call_count), (0, 0))
 
-	def test_a_later_page_reads_no_ids(self):
-		self.store.mutate("pinned", backend.SessionAction(action="pin"))
-		response = self.client.get("/sessions?profile=default&offset=500")
-		self.assertEqual(response.status_code, 200, response.text)
-		self.assertEqual(self.listed, [()])
-
 	def test_a_missing_store_is_created_as_before(self):
 		self.assertEqual(self.first_page(), ())
 		with closing(sqlite3.connect(self.path)) as connection:

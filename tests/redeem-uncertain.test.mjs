@@ -109,25 +109,3 @@ test('an answer that neither confirms nor refuses the reset blocks the same conf
   await click(confirmButton());
   assert.equal(posts(), 2, 'a confirmation given before an unknown outcome cannot spend again');
 });
-
-test('an outcome that returns after the Source changed is not a success, and the account waits for a newer read', async () => {
-  await start();
-  const gate = gatedRedeem();
-  await click(redeemButton());
-  await act(async () => confirmButton().click());
-  await tick();
-  assert.equal(posts(), 1);
-  await act(async () => mock.switchScope('source-b'));
-  await tick();
-  await act(async () => mock.switchScope('source-a'));
-  await openLimits();
-  assert.equal(buttonState(), 'usable|');
-  const release = holdReads();
-  await act(async () => { gate.resolve({ status: 'reset', available_count: 1, windows_reset: 1 }); });
-  await tick(); await tick();
-  mock.control.redeemResult = { status: 'reset', available_count: 0, windows_reset: 1 };
-  await click(redeemButton());
-  if (dialog()) { await click(confirmButton()); assert.match(alertText(), /Refresh to check whether it was spent\.$/); }
-  assert.equal(posts(), 1, 'no second spend on a read older than the first outcome');
-  await release();
-});

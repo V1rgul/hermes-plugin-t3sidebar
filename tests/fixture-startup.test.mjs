@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import { startFixture } from './child-fixture.mjs';
 
 const node = (source, options) => startFixture(process.execPath, ['-e', source], options);
@@ -16,11 +18,26 @@ test('a fixture that exits before printing its port fails at once with its stder
   } finally { await fixture.stop(); }
 });
 
-test('a silent fixture fails at its deadline and is terminated', { timeout: 10000 }, async () => {
-  const fixture = node('process.stderr.write("still importing\\n"); setInterval(() => {}, 1000)', { readyMs: 300 });
+test('a silent fixture fails at its deadline and is terminated', { timeout: 60000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const fixture = node('process.stderr.write("still importing\\n"); setInterval(() => {}, 1000)', { readyMs: 300, stopMs: 30000 });
+  const diagnostics = createInterface({ input: fixture.child.stderr });
   try {
-    await assert.rejects(fixture.ready, /printed no port within 300 ms\nstill importing/);
-  } finally { await fixture.stop(); }
+    await once(diagnostics, 'line', { signal: AbortSignal.timeout(30000) });
+    let result;
+    fixture.ready.then(port => { result = port; }, error => { result = error; });
+    t.mock.timers.tick(299);
+    await Promise.resolve();
+    assert.equal(result, undefined, 'readiness stays pending before the deadline');
+    t.mock.timers.tick(1);
+    await Promise.resolve();
+    assert.ok(result instanceof Error, 'readiness rejects at the deadline');
+    assert.match(result.message, /printed no port within 300 ms\nstill importing/);
+  } finally {
+    diagnostics.close();
+    t.mock.timers.reset();
+    await fixture.stop();
+  }
   assert.equal(fixture.child.signalCode, 'SIGTERM');
 });
 

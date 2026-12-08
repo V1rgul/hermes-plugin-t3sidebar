@@ -99,19 +99,25 @@ test('a large multi-folder picker mounts no closed popover and typing a broad ma
 });
 
 test('a project heading keeps its editor and rename draft while the search matches any of its folders', async () => {
-  largeCatalog();
+  mock.control.home = '/home/fixture';
+  const folders = ['/home/fixture/p6', '/home/fixture/p6-b', '/home/fixture/p6-c'].map(path => ({ path }));
+  mock.control.projects = [
+    { id: 'p6', label: 'Project 006', path: folders[0].path, icon: 'tools', repos: folders },
+    { id: 'p10', label: 'Project 010', path: '/home/fixture/p10', icon: 'repo' }
+  ];
+  mock.control.projectCatalog = [{ id: 'p6', name: 'Project 006', folders, icon: 'tools', color: null, archived: false }];
   await mount();
   const heading = button('Project Project 006');
   await act(async () => heading.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }))); await tick();
   await act(async () => button('Rename project').click()); await tick();
   await typeInto(document.querySelector('[aria-label="Project name"]'), 'Renamed draft');
-  const folders = () => [...document.querySelectorAll('[aria-label="Project actions"] .sf-menu-path')].map(node => node.textContent);
+  const shownFolders = () => [...document.querySelectorAll('[aria-label="Project actions"] .sf-menu-path')].map(node => node.textContent);
   // Each search changes the first matching folder without changing the native project identity.
   for (const query of ['p6-b', 'p6-c', 'project 006']) {
     await input(query);
     assert.equal(editorOpen(), true, `the heading keeps its editor on "${query}"`);
     assert.equal(document.querySelector('[aria-label="Project name"]')?.value, 'Renamed draft', `the rename draft survives "${query}"`);
-    assert.deepEqual(folders().sort(), ['/home/fixture/p6', '/home/fixture/p6-b', '/home/fixture/p6-c'], 'the heading still lists every folder of the project');
+    assert.deepEqual(shownFolders().sort(), ['/home/fixture/p6', '/home/fixture/p6-b', '/home/fixture/p6-c'], 'the heading still lists every folder of the project');
     assert.equal(popoverRoots(), 1);
   }
   assert.equal(button('Filter by Project 006: ~/p6-c').getAttribute('data-state'), null, 'the matched folder holds no popover of its own');

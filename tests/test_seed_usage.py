@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -15,12 +14,8 @@ assert SPEC is not None and SPEC.loader is not None
 seed = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(seed)
 
-
-def unsynced(*args, **kwargs):
-	# Without disabling fsync on this throwaway file, the seed's hundreds of commits take about 30 seconds.
-	conn = sqlite3.connect(*args, **kwargs)
-	conn.execute("PRAGMA synchronous = OFF")
-	return conn
+NOW = 1_800_000_000.0
+SEED_TITLE = "Fix checkout rounding"
 
 
 class ScratchSessionDB:
@@ -36,7 +31,7 @@ class ScratchSessionDB:
 		pass
 
 	def _write(self, sql, params):
-		with closing(unsynced(self.path)) as conn, conn:
+		with closing(sqlite3.connect(self.path)) as conn, conn:
 			conn.execute(sql, params)
 
 	def create_session(self, sid, source, model=None, cwd=None, **_):
@@ -70,7 +65,7 @@ class ReseedOwnership(unittest.TestCase):
 			conn.execute("CREATE UNIQUE INDEX idx_sessions_title_unique ON sessions(title) WHERE title IS NOT NULL")
 		ScratchSessionDB.opened, ScratchSessionDB.deleted = [], []
 		for patcher in (patch.object(seed, "DB_PATH", self.db), patch.object(seed, "OWNED", self.owned), patch.object(seed, "SeedStore", ScratchSessionDB),
-				patch.object(seed, "sqlite3", SimpleNamespace(connect=unsynced)), patch("builtins.print")):
+				patch.object(seed, "WORK", {"acme-shop": [SEED_TITLE]}), patch.object(seed.time, "time", return_value=NOW), patch("builtins.print")):
 			patcher.start()
 			self.addCleanup(patcher.stop)
 
@@ -86,13 +81,14 @@ class ReseedOwnership(unittest.TestCase):
 		self.add("manual-on-seed-model", "gpt-5.6-sol", "My own checkout work")
 		seed.main()
 		first = set(json.loads(self.owned.read_text())["ids"])
-		self.assertEqual(len(first), 78)
+		self.assertTrue(first)
 		self.assertEqual(self.ids(), first | {"manual-on-seed-model"})
 		self.assertEqual(ScratchSessionDB.deleted, [])
-		with patch.object(seed.time, "time", return_value=seed.time.time() + 5):
+		with patch.object(seed.time, "time", return_value=NOW + 1):
 			seed.main()
 		second = set(json.loads(self.owned.read_text())["ids"])
-		self.assertEqual(set(ScratchSessionDB.deleted), first)
+		self.assertTrue(second)
+		self.assertCountEqual(ScratchSessionDB.deleted, first)
 		self.assertFalse(first & second)
 		self.assertEqual(self.ids(), second | {"manual-on-seed-model"})
 		self.assertEqual(set(ScratchSessionDB.opened), {self.db})
@@ -102,12 +98,14 @@ class ReseedOwnership(unittest.TestCase):
 		self.add(lookalike, "gpt-5.6-sol", "Speed up checkout by hand")
 		seed.main()
 		self.assertEqual(ScratchSessionDB.deleted, [])
-		self.assertIn(lookalike, self.ids())
-		self.assertEqual(len(self.ids()), 79)
+		recorded = set(json.loads(self.owned.read_text())["ids"])
+		self.assertTrue(recorded)
+		self.assertNotIn(lookalike, recorded)
+		self.assertEqual(self.ids(), recorded | {lookalike})
 
 	def test_without_a_record_a_session_on_a_seed_title_stops_the_seed_before_any_change(self):
 		manual = "local-" + "ab" * 32
-		self.add(manual, "gpt-5.6-sol", "Upgrade Vite to 7")
+		self.add(manual, "gpt-5.6-sol", SEED_TITLE)
 		stopped = None
 		try:
 			seed.main()
@@ -119,10 +117,11 @@ class ReseedOwnership(unittest.TestCase):
 	def test_with_a_record_an_unrecorded_session_on_a_seed_title_stops_the_seed_before_any_change(self):
 		seed.main()
 		recorded = set(json.loads(self.owned.read_text())["ids"])
+		review_title = f"Review: {SEED_TITLE}"
 		with closing(sqlite3.connect(self.db)) as conn, conn:
-			gone = conn.execute("SELECT id FROM sessions WHERE title = 'Review: Upgrade Vite to 7'").fetchone()[0]
+			gone = conn.execute("SELECT id FROM sessions WHERE title = ?", (review_title,)).fetchone()[0]
 			conn.execute("DELETE FROM sessions WHERE id = ?", (gone,))
-		self.add("manual-on-seed-title", "free-model", "Review: Upgrade Vite to 7")
+		self.add("manual-on-seed-title", "free-model", review_title)
 		with self.assertRaises(SystemExit) as stopped:
 			seed.main()
 		self.assertIn("manual-on-seed-title", str(stopped.exception.code))

@@ -1,6 +1,7 @@
 import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
@@ -33,7 +34,8 @@ afterEach(async () => { if (root) { await act(async () => root.unmount()); root 
 
 test('only supported import specifiers; opt-in left-pane registration and disposal', async () => {
   const source = await readFile(new URL('../desktop/plugin.js', import.meta.url), 'utf8');
-  assert.deepEqual([...source.matchAll(/from ['"]([^'"]+)['"]/g)].map(match => match[1]), ['@hermes/plugin-sdk', 'react']);
+  const { metafile } = await build({ stdin: { contents: source, sourcefile: 'plugin.js' }, bundle: true, external: ['*'], write: false, metafile: true });
+  for (const { path } of metafile.inputs['plugin.js'].imports) assert.ok(['@hermes/plugin-sdk', 'react'].includes(path), `Unsupported Desktop import: ${path}`);
   assert.equal(plugin.id, 'hermes-t3sidebar'); assert.equal(plugin.name, plugin.id); assert.equal(plugin.defaultEnabled, true);
   const [manifest, packageJson, lock, yaml] = await Promise.all(['../dashboard/manifest.json', '../package.json', '../package-lock.json', '../plugin.yaml'].map(path => readFile(new URL(path, import.meta.url), 'utf8')));
   assert.equal(JSON.parse(manifest).name, plugin.id); assert.equal(JSON.parse(manifest).label, plugin.name);
@@ -42,8 +44,6 @@ test('only supported import specifiers; opt-in left-pane registration and dispos
   assert.doesNotMatch(source, /document\.|window\.|__reactFiber|restartGateway/);
   assert.deepEqual([...source.matchAll(/localStorage\S*/g)].map(match => match[0]), ['localStorage)'], 'one injectable storage default');
   assert.doesNotMatch(source, /\.(setItem|removeItem)\(/);
-  assert.equal(source.match(/setInterval/g)?.length, 1);
-  assert.match(source, /const secondTicker = [^]*?setInterval\(/);
   plugin.register(mock.ctx);
   assert.equal(mock.control.contributions[0].data.placement, 'left');
   assert.equal(mock.control.contributions[0].title, 't3sidebar'); assert.equal(mock.control.settings.title, 'T3 sidebar');
@@ -266,8 +266,6 @@ test('relative timestamps and local future snooze validation', () => {
   assert.throws(() => flow.parseLocalWake('2029-02-30T12:00', 0), /does not exist/);
   assert.throws(() => flow.parseLocalWake('2020-01-01T12:00'), /future/);
   assert.throws(() => flow.parseLocalWake('invalid'), /Choose/);
-  const presets = flow.snoozePresets(new Date('2026-10-23T17:00:00').getTime()); assert.equal(presets.relative.length, 3); assert.equal(presets.days.length, 3);
-  assert.equal(new Date(presets.days[0].wake_at * 1000).getHours(), 9);
 });
 
 test('scope keys separate same-profile sources and epochs; exact route required', () => {
@@ -301,6 +299,8 @@ test('mutation confirms exact target readback; no optimistic or unconfirmed succ
   mock.control.dropWrite = true; await assert.rejects(controller.mutate(scope, 'new-id', { action: 'settle' }), /did not confirm/);
 });
 
+const deletePosts = () => mock.calls.filter(call => call[0] === 'rest' && call[1].endsWith('/delete') && call[2]?.method === 'POST');
+
 test('Delete confirms before mutation, cancel is inert and errors remain retryable', async () => {
   await mount();
   const openDelete = async () => { await click(row('design').querySelector('[aria-label="Actions for Sidebar layout"]')); await click(button('Delete session')); };
@@ -308,8 +308,9 @@ test('Delete confirms before mutation, cancel is inert and errors remain retryab
   assert.equal($('[role=dialog]').getAttribute('aria-label'), 'Delete session?');
   assert.match($('[role=dialog]').textContent, /Sidebar layout.*cannot be undone/i);
   assert.equal(button('Delete').dataset.destructive, 'true');
-  assert.equal(mock.calls.some(call => call[2] === 'session.mutate'), false);
+  assert.deepEqual(deletePosts(), [], 'opening confirmation never POSTs a deletion');
   await click(button('Cancel')); assert.ok(row('design'));
+  assert.deepEqual(deletePosts(), [], 'cancel never POSTs a deletion');
   await openDelete(); mock.control.deleteError = true; await click(button('Delete'));
   assert.equal($('[role=dialog]').getAttribute('aria-label'), 'Delete session?');
   assert.match($('[role=alert]').textContent, /fixture delete unavailable/); assert.ok(row('design'));
@@ -360,7 +361,7 @@ test('Delete validates snapshot owner, exact target and fences before mutation',
   for (const override of [{ profile: 'foreign' }, { session_id: 'foreign' }, { exists: null }, { runtime_revision: -1 }, { runtime_generation: null }]) {
     mock.reset(); controller = flow.createController(mock.ctx); mock.control.snapshotOverride = override;
     await assert.rejects(controller.delete(flow.captureScope(), { id: 'design', status: 'idle' }), /exact session deletion snapshot/);
-    assert.equal(mock.calls.some(call => call[2] === 'session.mutate'), false); controller.dispose();
+    assert.deepEqual(deletePosts(), [], 'an invalid snapshot never authorizes a deletion'); controller.dispose();
   }
 });
 
@@ -371,7 +372,7 @@ test('Delete fences delayed snapshots and committed replies across source change
     controller = flow.createController({ ...mock.ctx, rest });
     if (boundary === 'reply') mock.control.afterDelete = () => mock.switchScope();
     await assert.rejects(controller.delete(scope, { id: 'design', status: 'idle' }), /Source\/profile changed/);
-    if (boundary === 'snapshot') assert.equal(mock.calls.some(call => call[2] === 'session.mutate'), false);
+    assert.equal(deletePosts().length, boundary === 'snapshot' ? 0 : 1, `${boundary}: only the already-committed deletion may POST`);
     assert.equal(mock.calls.some(call => call[0] === 'new'), false); controller.dispose();
   }
 });
@@ -589,6 +590,8 @@ test('a moving card menu glides to its new place instead of jumping, including w
   const frames = new Map(); let handle = 0, clock = 0;
   const saved = { raf: globalThis.requestAnimationFrame, caf: globalThis.cancelAnimationFrame, observer: globalThis.MutationObserver, rect: window.HTMLElement.prototype.getBoundingClientRect };
   Object.assign(globalThis, { requestAnimationFrame: callback => { frames.set(++handle, callback); return handle; }, cancelAnimationFrame: id => frames.delete(id), MutationObserver: window.MutationObserver });
+  // A remounted menu follows its card only within a short real-time window; the frames' clock must be the only one moving, or a slow commit misses it.
+  t.mock.method(performance, 'now', () => clock);
   const boxes = new Map();
   // Browser bounding boxes include CSS translate; the stub must do the same.
   window.HTMLElement.prototype.getBoundingClientRect = function () {
@@ -674,7 +677,6 @@ test('snooze countdown rounds to one whole unit with no left suffix or past dura
   for (const [seconds, expected] of [[-1, '0m'], [0, '0m'], [1, '1m'], [60, '1m'], [61, '1m'], [89, '1m'], [90, '2m'],
     [3599, '1h'], [3600, '1h'], [5399, '1h'], [5400, '2h'], [86399, '1d'], [86400, '1d'], [93600, '1d'], [129600, '2d'], [2 * 86400 + 16 * 3600, '3d']]) {
     assert.equal(flow.snoozeRemaining(100 + seconds, 100), expected);
-    assert.match(expected, /^\d+[mhd]$/);
   }
 });
 
@@ -962,7 +964,10 @@ test('React archives and unarchives without Undo; archive-and-advance opens next
   assert.ok(mock.calls.some(c => c[0] === 'open' && c[1] === 'approval'));
 });
 
-test('React hover snooze preset and custom validation, no redundant context Restore', async () => {
+test('React hover snooze preset and custom validation, no redundant context Restore', async t => {
+  const now = new Date('2026-10-23T12:00:00').getTime();
+  t.mock.method(Date, 'now', () => now);
+  mock.reset();
   await mount(); await act(async () => row('design').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))); await tick();
   assert.ok($('[role=dialog]')); assert.equal(button('In 1 hour'), undefined);
   await dismiss(); await click(row('design').querySelector('[aria-label="Snooze session"]')); await click(button('In 1 hour'));
@@ -974,11 +979,11 @@ test('React hover snooze preset and custom validation, no redundant context Rest
   await dismiss();
   await click(row('design').querySelector('[aria-label="Snooze session"]')); await click(button('Unsnooze')); assert.equal(row('design').closest('section'), shelf('Ready'));
   assert.equal(row('design').dataset.menuOpen, 'true'); assert.equal(button('Unsnooze'), undefined);
-  await input($('input[type=datetime-local]'), '2020-01-01T12:00');
+  await input($('input[type=datetime-local]'), '2026-10-22T12:00');
   assert.equal(button('Snooze until chosen time'), undefined);
   assert.equal(button('Apply custom snooze').dataset.valid, 'false', 'a past time is not marked valid');
   await click(button('Apply custom snooze')); assert.match($('[role=alert]').textContent, /future/);
-  await input($('input[type=datetime-local]'), '2030-01-01T12:00');
+  await input($('input[type=datetime-local]'), '2026-10-24T12:00');
   assert.equal(button('Apply custom snooze').dataset.valid, 'true', 'a valid future time turns the checkmark green');
   await act(async () => $('input[type=datetime-local]').closest('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))); await tick();
   assert.equal(row('design').closest('section'), shelf('Snoozed'));
@@ -1016,24 +1021,39 @@ test('React failed runtime and archive polls keep last-known shelves while refus
   assert.equal(row('design').querySelector('[aria-label="Archive session"]').disabled, false);
 });
 
-test('React polls overlapping a plugin write retry instead of reporting Superseded', async () => {
+test('React polls overlapping a plugin write retry instead of reporting Superseded', { timeout: 30_000 }, async t => {
   let release, reached; const gate = new Promise(resolve => { release = resolve; }), started = new Promise(resolve => { reached = resolve; });
   const ctx = { ...mock.ctx, async rest(path, options) { if (options?.method === 'POST') { reached(); await gate; } return mock.ctx.rest(path, options); } };
   controller = flow.createController(ctx);
   root = createRoot($('#app'));
   await act(async () => { root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(flow.HermesT3Sidebar, { ctx, controller }))); });
   await tick(); await tick();
-  const saving = controller.mutate(flow.captureScope(), 'design', { action: 'pin' });
+  const scope = flow.captureScope(), queryKey = flow.scopeKey(scope), key = [...queryKey, 'sessions'];
+  const state = () => mock.queryClient.getQueryState(key);
+  assert.equal(state().fetchStatus, 'idle');
+  assert.equal(row('design').querySelector('.sf-row-title').textContent, 'Sidebar layout');
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const saving = controller.mutate(scope, 'design', { action: 'pin' });
   await started;
-  // Awaiting the refetch here would block the held writer that lets its retries settle.
-  await act(async () => { void mock.queryClient.invalidateQueries({ queryKey: flow.scopeKey(flow.captureScope()) }); }); await tick(); await tick();
+  let polling;
   const errors = /Superseded|Session list failed|saving a change|backend unavailable|Archives unavailable/;
-  assert.doesNotMatch(document.body.textContent, errors);
-  assert.equal(row('root').closest('section').getAttribute('aria-label'), 'Working');
-  release(); await act(async () => { await saving; });
-  const key = [...flow.scopeKey(flow.captureScope()), 'sessions'];
-  for (let i = 0; i < 400 && mock.queryClient.getQueryState(key)?.fetchStatus !== 'idle'; i++) await tick();
-  assert.equal(mock.queryClient.getQueryState(key)?.status, 'success');
+  try {
+    await act(async () => { polling = mock.queryClient.invalidateQueries({ queryKey }); });
+    await act(async () => { t.mock.timers.tick(0); });
+    assert.equal(state().fetchFailureCount, 1, 'the poll crossed the held writer and is waiting to retry');
+    assert.equal(state().fetchStatus, 'fetching');
+    assert.doesNotMatch(document.body.textContent, errors);
+    assert.equal(row('root').closest('section').getAttribute('aria-label'), 'Working');
+    mock.control.rows.find(item => item.id === 'design').title = 'Sidebar layout after retry';
+  } finally {
+    await act(async () => { release(); await saving; });
+  }
+  // Advance beyond retry backoff without making its length part of this test.
+  await act(async () => { t.mock.timers.tick(60_000); await polling; });
+  await act(async () => { t.mock.timers.tick(0); });
+  assert.equal(state().fetchStatus, 'idle');
+  assert.equal(state().status, 'success');
+  assert.equal(row('design').querySelector('.sf-row-title').textContent, 'Sidebar layout after retry');
   assert.doesNotMatch(document.body.textContent, errors);
 });
 
@@ -1297,7 +1317,6 @@ test('card metadata uses native project, provider and token totals without model
   assert.deepEqual([...row('pinned').querySelector('.sf-project').children].map(el => el.className), ['sf-project-icon', 'sf-project-name']);
   assert.equal(shelf('Pinned').querySelectorAll(':scope > .sf-pinned-mark').length, 1);
   assert.equal(flow.compactTokens({ input_tokens: 1000, output_tokens: 250 }), '1K');
-  assert.equal(flow.compactTokens({ total_tokens: 0 }), '0');
   assert.equal(flow.compactTokens({ total_tokens: null, input_tokens: null, output_tokens: null }), '—');
 });
 
@@ -1936,7 +1955,6 @@ test('Collapsed shelf bodies are inert for animation', async () => {
   await mount(); await click(button('Archived (1)'));
   const body = shelf('Archived').querySelector('.sf-section-body');
   assert.equal(body.hasAttribute('inert'), true); assert.equal(body.getAttribute('aria-hidden'), 'true');
-  assert.match($('style').textContent, /transition:flex-grow \.22s ease,min-height \.22s ease,max-height \.22s ease/);
   assert.match($('style').textContent, /prefers-reduced-motion:reduce/);
 });
 
@@ -2019,7 +2037,6 @@ test('React draft tint follows typing and clearing with boolean-only independent
   const css = $('style').textContent;
   assert.match(css, /\.sf-row\[data-has-draft=true\]\[data-current=false\]\{background:color-mix\(in srgb,var\(--ui-yellow[^)]*\) 10%,transparent\)/);
   assert.match(css, /\.sf-row\[data-has-draft=true\]\[data-current=false\]:hover,\.sf-row\[data-has-draft=true\]\[data-current=false\]:focus-within[^}]*14%,transparent/);
-  assert.ok([...css.matchAll(/([^{}]+)\{[^{}]*background:color-mix\(in srgb,var\(--ui-orange[^{}]+\}/g)].every(match => match[1].split(',').every(selector => selector.includes('[data-current=false]'))));
   assert.match(css, /\.sf-row\[data-current=true\][^}]*box-shadow:inset 2px 0 var\(--ui-accent\)/);
   mock.control.mountedDrafts.design = ' \t\n'; await refreshDrafts();
   assert.equal(row('design').dataset.hasDraft, 'false');

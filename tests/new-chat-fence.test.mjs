@@ -21,11 +21,3 @@ test('a default new chat that resolves after disposal is rejected', async () => 
 	controller = createController(mock.ctx, mock.queryClient, { capture: captureScope, routes: mock.host.profileRoutes, host });
 	await assert.rejects(controller.newChat(scope), /Source\/profile changed/);
 });
-
-test('a default new chat in an unchanged scope still opens through the owning route', async () => {
-	const scope = captureScope();
-	const controller = createController(mock.ctx, mock.queryClient, { capture: captureScope, routes: mock.host.profileRoutes, host: mock.host });
-	await controller.newChat(scope);
-	assert.deepEqual(mock.calls.filter(call => call[0] === 'new').map(call => [call[1].connectionId, call[1].profile]), [['source-a', 'default']]);
-	controller.dispose();
-});

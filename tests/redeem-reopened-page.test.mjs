@@ -53,10 +53,13 @@ test('a page opened again shows the account waiting when an attempt from the pre
   await act(async () => mock.switchScope(source)); await openLimits();
   assert.equal(redeemButton('a').dataset.state, 'usable');
   const release = holdReads();
-  await act(async () => gate.resolve({ status: 'reset', available_count: 1, windows_reset: 2 })); await tick(); await tick();
-  assert.equal(redeemButton('a').dataset.state, 'locked', 'the page opened again shows the account waiting for the newer read');
-  assert.deepEqual(postedAccounts(), ['a']);
-  await release();
+  try {
+    await act(async () => gate.resolve({ status: 'reset', available_count: 1, windows_reset: 2 })); await tick(); await tick();
+    assert.equal(redeemButton('a').dataset.state, 'locked', 'the page opened again shows the account waiting for the newer read');
+    await click(redeemButton('a'));
+    assert.equal($('[role=dialog]') === null, true, 'the locked button opens no confirmation');
+    assert.deepEqual(postedAccounts(), ['a'], 'clicking the locked button sends no second request');
+  } finally { await release(); }
   assert.equal(redeemButton('a').dataset.state, 'usable', 'the newer read releases the account');
   mock.control.redeemResult = { status: 'not_exhausted' };
   await click(redeemButton('a')); await click(dialogButton('Use reset'));

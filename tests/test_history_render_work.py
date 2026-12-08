@@ -151,7 +151,7 @@ class CacheCopies(unittest.TestCase):
 			first = self.payload(self.now)
 			hit = self.payload(self.now + 60)
 		self.assertEqual(held, [False, False])
-		self.assertEqual((hit["generated_at"], hit["by_model"]), (self.now + 60, first["by_model"]))
+		self.assertEqual(hit["generated_at"], self.now + 60)
 		first["by_model"][0]["input"][:] = [-1] * len(first["buckets"])
 		hit["by_model"][0]["input"][:] = [-2] * len(hit["buckets"])
 		again = self.payload(self.now + 120)

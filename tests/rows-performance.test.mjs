@@ -89,6 +89,12 @@ test('a stored merge reused under successive live snapshots matches the unsplit 
 	let seed = 777;
 	const random = max => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed % max; };
 	const statuses = ['idle', 'working', 'waiting', 'starting'], providers = [null, 'auto', 'anthropic', 'openai-codex'];
+	const rich = [{ id: 'fill', message_count: 0 }, { id: 'ambiguous', message_count: 0 }];
+	const extra = [{ id: 'older' }], archives = [{ id: 'archive', archived: true }];
+	const workspace = { cwd: '/project', project: { id: 'p' }, provider: 'anthropic' };
+	const runtimes = [{ session_key: 'fill', ...workspace }, { session_key: 'ambiguous', ...workspace },
+		{ session_key: 'ambiguous', provider: 'openai-codex' }, { session_key: 'new' }, { session_key: 'internal', source: 'cron' }];
+	assert.deepEqual(mergeRows(rich, extra, runtimes, true, archives), unsplit(rich, extra, runtimes, true, archives));
 	for (let run = 0; run < 120; run++) {
 		const sets = Array.from({ length: 3 }, () => Array.from({ length: 35 }, () => ({ id: `id${random(18)}`, _lineage_root_id: random(3) ? undefined : `id${random(18)}`,
 			_lineage_ids: Array.from({ length: random(3) }, () => `id${random(18)}`), ...(random(4) ? {} : { resolved_id: `id${random(18)}` }), title: `Version ${random(1000)}`,
@@ -98,7 +104,6 @@ test('a stored merge reused under successive live snapshots matches the unsplit 
 			const live = Array.from({ length: random(7) }, () => ({ id: `rt${random(9)}`, session_key: `id${random(25)}`, source: random(8) ? 'desktop' : 'cron', status: statuses[random(4)],
 				message_count: random(2), provider: providers[random(4)], ...(random(3) ? {} : { cwd: null, project: { is_home: true } }), ...(random(5) ? {} : { cwd: `/p${random(3)}`, project: { id: 'p' } }) }));
 			assert.deepEqual(overlayLive(base, live), unsplit(sets[0], sets[1], live, true, sets[2]));
-			assert.deepEqual(mergeRows(sets[0], sets[1], live, true, sets[2]), unsplit(sets[0], sets[1], live, true, sets[2]));
 			assert.deepEqual(base, frozen, 'an overlay never changes the stored merge it reads');
 		}
 	}

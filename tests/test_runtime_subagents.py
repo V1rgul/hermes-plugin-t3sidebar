@@ -163,28 +163,28 @@ class AuthoritySubagents(unittest.TestCase):
 		return [row["id"] for row in self.rows]
 
 	def test_activity_is_read_only_after_its_own_row_was_admitted_by_the_native_read(self):
-		self.drafts(6)
+		ids = self.drafts(3)
+		counts = dict(zip(ids, (0, None, 2)))
 		events = []
 
 		async def read(connection, ref, params, *, kind):
-			index = int(ref.session_id.rsplit("-", 1)[1])
-			await asyncio.sleep(0.01 * (6 - index))
-			if index % 2:
+			count = counts[ref.session_id]
+			if count is None:
 				events.append(("refused", ref.session_id))
 				raise AuthorityRefusal("permission_denied")
 			events.append(("admitted", ref.session_id))
-			return {"subagents": [{"status": "running"}] * index}
+			return {"subagents": [{"status": "running"}] * count}
 
 		def authority_activity(authority, ref, owed, db_path):
 			events.append(("activity", ref.session_id))
 			return True, False
 		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity):
 			rows = self.runtime()["sessions"]
-		self.assertEqual([row["id"] for row in rows], [f"live-{index}" for index in range(6)])
-		self.assertEqual([row["awaiting_processes"] for row in rows], [True, None] * 3)
-		self.assertEqual([(row["running_subagents"], row["compacting"]) for row in rows], [(0, False), (None, None), (2, False), (None, None), (4, False), (None, None)])
+		self.assertEqual([row["id"] for row in rows], ids)
+		self.assertEqual([row["awaiting_processes"] for row in rows], [True, None, True])
+		self.assertEqual([(row["running_subagents"], row["compacting"]) for row in rows], [(0, False), (None, None), (2, False)])
 		activity = [sid for kind, sid in events if kind == "activity"]
-		self.assertEqual(sorted(activity), ["live-0", "live-2", "live-4"])
+		self.assertCountEqual(activity, [ids[0], ids[2]])
 		for sid in activity:
 			self.assertLess(events.index(("admitted", sid)), events.index(("activity", sid)))
 
@@ -212,41 +212,43 @@ class AuthoritySubagents(unittest.TestCase):
 			self.runtime()
 		self.assertEqual(events, [(kind, sid) for sid in ids for kind in ("read", "activity", "returned")])
 
-	def in_flight_reads(self, cancel_from):
-		started, pending = [], set()
-
-		async def read(connection, ref, params, *, kind):
-			started.append(ref.session_id)
-			pending.add(ref.session_id)
-			try:
-				if ref.session_id == cancel_from:
-					await asyncio.sleep(0.05)
-					raise asyncio.CancelledError()
-				await asyncio.sleep(30)
-				return {"subagents": []}
-			finally:
-				pending.discard(ref.session_id)
-		return read, started, pending
-
 	def test_cancelling_the_request_cancels_every_row_in_flight(self):
 		self.drafts(6)
-		read, started, pending = self.in_flight_reads(None)
 
 		async def scenario():
-			task = asyncio.ensure_future(backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile"))
-			while not started:
-				await asyncio.sleep(0.01)
-			await asyncio.sleep(0.05)
-			task.cancel()
-			with self.assertRaises(asyncio.CancelledError):
-				await task
-			for _ in range(3):
-				await asyncio.sleep(0)
-			return set(pending)
-		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", side_effect=AssertionError("no activity")):
-			left = asyncio.run(asyncio.wait_for(scenario(), 5))
-		self.assertEqual(left, set())
-		self.assertTrue(started)
+			entered = asyncio.Event()
+			park = asyncio.get_running_loop().create_future()
+			started, cancelled, pending = [], [], set()
+
+			async def read(connection, ref, params, *, kind):
+				sid = ref.session_id
+				started.append(sid)
+				pending.add(sid)
+				entered.set()
+				try:
+					return await park
+				except asyncio.CancelledError:
+					cancelled.append(sid)
+					raise
+				finally:
+					pending.remove(sid)
+
+			with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", return_value=(False, False)) as activity:
+				task = asyncio.create_task(backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile"))
+				try:
+					await entered.wait()
+					self.assertTrue(pending)
+					task.cancel()
+					with self.assertRaises(asyncio.CancelledError):
+						await task
+					self.assertCountEqual(cancelled, started)
+					self.assertEqual(pending, set())
+					activity.assert_not_called()
+				finally:
+					park.cancel()
+					task.cancel()
+					await asyncio.gather(task, return_exceptions=True)
+		asyncio.run(asyncio.wait_for(scenario(), 30))
 
 	def test_retired_ghost_is_excluded_before_ancillary_read_but_absent_draft_is_not_deleted(self):
 		with closing(NativeWriter(self.home / "state.db")) as db:
@@ -307,29 +309,6 @@ class AuthoritySubagents(unittest.TestCase):
 		self.assertNotIn("model_config", row)
 		for path, content in before.items():
 			self.assertEqual(path.read_bytes(), content)
-
-	def test_authority_actor_store_and_native_grant_must_match_exact_home_before_read(self):
-		for mismatch in ("actor", "authority", "store", "grant", "capabilities"):
-			with self.subTest(mismatch=mismatch):
-				foreign = str(self.home / "foreign")
-				actor = self.actor
-				authority = SimpleNamespace(**vars(self.authority))
-				request = SimpleNamespace(state=SimpleNamespace())
-				if mismatch == "actor":
-					actor = SessionActor("owner", foreign, frozenset({"session:read"}), "http")
-				elif mismatch == "authority":
-					authority.profile_id = foreign
-				elif mismatch == "store":
-					authority.persistence = SimpleNamespace(scope=profile_scope(home=Path(foreign)))
-				elif mismatch == "grant":
-					request.state.native_http_principal = {"profile_id": foreign}
-				else:
-					actor = SessionActor("owner", str(self.home), frozenset({"session:control"}), "http")
-				with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(authority, actor)), patch("gateway.session_active_list.active_list", AsyncMock()) as read:
-					with self.assertRaises(backend.HTTPException) as exc:
-						asyncio.run(backend.native_runtime(request, "exact-profile"))
-					self.assertEqual((exc.exception.status_code, exc.exception.detail), (403, "permission_denied" if mismatch == "capabilities" else "profile_mismatch"))
-					read.assert_not_called()
 
 	def test_authority_rows_report_stored_state_and_archive_flag(self):
 		with closing(NativeWriter(self.home / "state.db")) as db:

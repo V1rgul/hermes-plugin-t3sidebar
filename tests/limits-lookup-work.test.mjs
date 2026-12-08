@@ -45,24 +45,18 @@ const probes = (rng, points) => {
 };
 
 test('the hover lookups give what the forward scans gave, including repeated reset times and the ends', () => {
-  let cases = 0;
-  for (let seed = 1; seed <= 300; seed++) {
+  for (const [seed, length] of [[1, 0], [2, 1], [3, 2], [4, 7], [5, 16], [6, 39], [7, 40]]) {
     const rng = random(seed);
-    const length = Math.floor(rng() * 40);
     const past = series(rng, length, false), projected = series(rng, length, true);
-    for (const t of probes(rng, past)) { assert.equal(Object.is(flow.stepValueAt(past, t), referencePastAt(past, t)), true, `past seed ${seed} t ${t}`); cases++; }
-    for (const t of probes(rng, projected)) { assert.equal(Object.is(flow.linearValueAt(projected, t), referenceProjectedAt(projected, t)), true, `projected seed ${seed} t ${t}`); cases++; }
+    for (const t of probes(rng, past)) assert.equal(flow.stepValueAt(past, t), referencePastAt(past, t), `past seed ${seed} t ${t}`);
+    for (const t of probes(rng, projected)) assert.equal(flow.linearValueAt(projected, t), referenceProjectedAt(projected, t), `projected seed ${seed} t ${t}`);
   }
-  assert.ok(cases > 20000, 'the generated cases cover many lookups');
   const reset = [{ t: 0, value: 10 }, { t: 5, value: 5 }, { t: 5, value: 20 }, { t: 10, value: 15 }];
-  assert.equal(flow.linearValueAt(reset, 5), 5);
-  assert.equal(flow.linearValueAt(reset, 7.5), 17.5);
+  assert.deepEqual([-1, 0, 2.5, 5, 7.5, 10, 11, -Infinity, Infinity, NaN].map(t => flow.linearValueAt(reset, t)), [null, 10, 7.5, 5, 17.5, 15, null, null, null, null]);
   assert.equal(flow.linearValueAt([{ t: 3, value: 1 }, { t: 3, value: 9 }, { t: 3, value: 4 }], 3), 9);
-  assert.equal(flow.linearValueAt(reset, -1), null);
-  assert.equal(flow.linearValueAt(reset, 11), null);
   assert.equal(flow.linearValueAt([{ t: 1, value: 2 }], 1), null);
-  assert.equal(flow.stepValueAt([{ t: 1, value: 2 }, { t: 4, value: 3 }], 0.5), null);
-  assert.equal(flow.stepValueAt([{ t: 1, value: 2 }, { t: 4, value: 3 }], 4), 3);
+  assert.equal(flow.linearValueAt([], 4), null);
+  assert.deepEqual([-0.5, 0, 4, 5, 10, 11, -Infinity, Infinity, NaN].map(t => flow.stepValueAt(reset, t)), [null, 10, 10, 20, 15, 15, null, 15, 15]);
   assert.equal(flow.stepValueAt([], 4), null);
 });
 
@@ -106,7 +100,7 @@ test('folding accounts and a fetch in flight do not read the limits history agai
   await renderLimits();
   const counter = countWindowReads(limitsData());
   assert.ok(document.querySelectorAll('.su-pooled').length >= 2, 'the fixture charts several providers');
-  assert.deepEqual(windowButtons(), ['5-hour', 'Weekly']);
+  assert.equal(windowButtons().includes('w7200'), false, 'the historical-only window is absent before the refresh');
   await act(async () => document.querySelector('.su-disclosure').click());
   await tick();
   assert.equal(document.querySelector('.su-disclosure').getAttribute('aria-expanded'), 'true');

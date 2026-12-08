@@ -12,6 +12,7 @@ from hermes_constants import get_hermes_home, reset_hermes_home_override, set_he
 import hermes_cli.web_server_sessions as native_sessions
 from gateway.session_contract import SessionActor
 from hermes_cli.web_server_dashboard import _plugin_route_secret_scope
+import persistence.sqlite._holder as sqlite_holder
 from persistence.workers.executions import WorkerKind
 from test_backend import backend
 from native_fixture import NativeWriter, native_fixture
@@ -173,7 +174,9 @@ class DeleteEndpoint(unittest.TestCase):
 					if kind == "unknown":
 						epoch = db.store.runtime.begin_epoch(instance_id="scratch-replacement")
 						db.store.admissions.recover(epoch=epoch)
-			response = self.post(sid)
+			# Hermes waits out a live compression lock for _COMPRESSION_BUSY_WAIT_S (5 s) before refusing; only the refusal matters here.
+			with patch.object(sqlite_holder.StoreHolder, "_COMPRESSION_BUSY_WAIT_S", 0.05):
+				response = self.post(sid)
 			self.assertEqual(response.status_code, 409, response.text)
 			self.assertIn(response.json()["detail"], {"session_busy", "unknown_execution"})
 			self.assertTrue(self.exists(sid))

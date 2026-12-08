@@ -169,16 +169,17 @@ class RouteResponses(unittest.TestCase):
 				tokens = limiter.total_tokens
 				limiter.total_tokens = 1
 				try:
-					# Hold the only AnyIO worker token to catch a sync dependency.
-					async with limiter:
-						request = asyncio.ensure_future(client.get("/runtime"))
-						await anyio.wait_all_tasks_blocked()
-						answered = request.done()
-					response = await request
+					async with asyncio.TaskGroup() as group:
+						# Hold the only AnyIO worker token to catch a sync dependency.
+						async with limiter:
+							request = group.create_task(client.get("/runtime"))
+							await anyio.wait_all_tasks_blocked()
+							answered = request.done()
+					response = request.result()
 				finally:
 					limiter.total_tokens = tokens
 				return answered, response.status_code, response.headers.get("cache-control")
-		self.assertEqual(asyncio.run(scenario()), (True, 200, "no-store"))
+		self.assertEqual(asyncio.run(asyncio.wait_for(scenario(), timeout=60)), (True, 200, "no-store"))
 
 	def test_the_routes_that_map_failures_their_own_way_keep_doing_so(self):
 		for owner, name in ((backend.usage_history, "history_payload"), (backend.usage_limits, "limits_payload")):

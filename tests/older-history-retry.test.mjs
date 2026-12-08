@@ -21,11 +21,14 @@ afterEach(async () => {
 });
 
 test('the older-sessions button stays usable after its first request fails, and a retry loads the page', async () => {
-	mock.control.rows = Array.from({ length: 500 }, (_, i) => ({ id: `s${i}`, title: `Recent ${i}` }));
-	mock.control.extra = [{ id: 'older', title: 'Older session', cwd: '/older' }];
-	let failing = true;
+	mock.control.rows = [{ id: 'recent', title: 'Recent session', cwd: '/recent', message_count: 2 }];
+	let attempts = 0;
 	mock.ctx.rest = async (path, options) => {
-		if (failing && path === '/sessions?offset=500&limit=500') throw new Error('fixture older page unavailable');
+		if (path === '/sessions?offset=0&limit=500') return { ...await rest.call(mock.ctx, path, options), has_more: true };
+		if (path === '/sessions?offset=500&limit=500') {
+			if (++attempts === 1) throw new Error('fixture older page unavailable');
+			return { profile: mock.host.state.profile.get(), sessions: [{ id: 'older', title: 'Older session', cwd: '/older', message_count: 2 }], offset: 500, limit: 500, has_more: false };
+		}
 		return rest.call(mock.ctx, path, options);
 	};
 	controller = createController(mock.ctx);
@@ -36,8 +39,9 @@ test('the older-sessions button stays usable after its first request fails, and 
 	assert.match(document.body.textContent, /Older sessions could not load.*fixture older page unavailable/);
 	assert.equal(browse() !== undefined, true, 'the button remains after the failed first expansion');
 	assert.equal(browse().disabled, false);
-	failing = false;
+	assert.equal(attempts, 1);
 	await act(async () => browse().click()); await tick(); await tick();
+	assert.equal(attempts, 2);
 	assert.equal(row('older') !== null, true);
 	assert.equal(browse() === undefined, true, 'no older page remains');
 });

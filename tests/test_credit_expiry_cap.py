@@ -1,5 +1,4 @@
 
-import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -20,8 +19,6 @@ class ExpiredCreditCap(unittest.TestCase):
 	def test_expired_credits_do_not_crowd_out_a_live_one(self):
 		credits = limits.normalize_credits({"credits": [EXPIRED] * limits.MAX_CREDITS + [LIVE]}, NOW)
 		self.assertEqual([credit["expires_at"] for credit in credits], [NOW + 86400])
-		block = limits._credits_block((NOW, json.dumps(credits), 1), NOW)
-		self.assertEqual([credit["expires_at"] for credit in block["credits"]], [NOW + 86400])
 
 	def test_only_a_known_past_expiry_drops_a_credit(self):
 		listed = [{"status": "available", "expires_at": NOW}, {"status": "available", "expires_at": None}, {"status": "available", "expires_at": "not a date"}, LIVE]

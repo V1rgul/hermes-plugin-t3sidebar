@@ -2,6 +2,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -66,7 +67,7 @@ async function checkout(files = {}) {
 async function rig(repo, args, env = {}) {
   const log = join(root, `runtime-${checkouts}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
   writeFileSync(log, '');
-  const result = await run('sh', [join(repo, 'tools/test-webapp/t3webapp.sh'), ...args], { cwd: repo, env: {
+  const result = await run('sh', [join(repo, 'tools/test-webapp/t3webapp.sh'), ...args], { cwd: repo, timeout: 30000, env: {
     PATH: process.env.PATH, HOME: join(root, 'home'), TMPDIR: join(root, 'tmp'), T3WEBAPP_RUNTIME: stub, T3WEBAPP_PORT: port, T3WEBAPP_IMAGE: 'stub.invalid/hermes',
     STUB_LOG: log, STUB_TAR: join(root, 'sync.tar'), ...env
   } });
@@ -92,7 +93,7 @@ test('destroy refuses the shared data directory whatever the container name or s
   try {
     // Root can enter the locked directory; the kernel resolves a symlink followed by .. to the target's parent.
     const other = dir => ({ T3WEBAPP_NAME: 't3demo-other', T3WEBAPP_DIR: dir });
-    for (const env of [{ T3WEBAPP_NAME: 't3demo-other' }, other(`${shared}/`), other(join(root, 'home/./t3sidebar-demo')), other(alias), other(`${alias}/../t3sidebar-demo`), ...(process.getuid() === 0 ? [] : [other(locked)]), {}]) {
+    for (const env of [{ T3WEBAPP_NAME: 't3demo-other' }, other(`${shared}/`), other(`${root}/home/./t3sidebar-demo`), other(alias), other(`${alias}/../t3sidebar-demo`), ...(process.getuid() === 0 ? [] : [other(locked)]), {}]) {
       const result = await rig(repo, ['destroy'], { STUB_EXISTING: 't3demo-other t3demo', ...env });
       assert.equal(result.code, 1, JSON.stringify(env));
       assert.match(result.stderr, /Refusing to destroy/);
@@ -201,16 +202,25 @@ test('prune stops only the browser whose profile argument is exactly the gone wo
   write(join(data, 'data/state.db'), 'x');
   const profiles = { target: `${gone}/.t3webapp/browser-profile`, longer: `${gone}/.t3webapp/browser-profile-other`, pattern: `${join(root, 'gone/wtx1')}/.t3webapp/browser-profile` };
   const args = { ...Object.fromEntries(Object.entries(profiles).map(([name, profile]) => [name, `--user-data-dir=${profile}`])), embedded: `not-a-profile\n--user-data-dir=${profiles.target}\nnot-a-profile` };
-  const browsers = Object.fromEntries(Object.entries(args).map(([name, arg]) => [name, spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', arg], { stdio: 'ignore' })]));
-  const ended = Object.fromEntries(Object.entries(browsers).map(([name, child]) => [name, new Promise(resolve => child.once('exit', (code, signal) => resolve(signal)))]));
+  const browsers = Object.fromEntries(Object.entries(args).map(([name, arg]) => [name,
+    spawn(process.execPath, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)', '--', arg], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })]));
+  const ended = Object.fromEntries(Object.entries(browsers).map(([name, child]) => [name, new Promise(resolve => child.once('close', (code, signal) => resolve(signal)))]));
   try {
-    for (const child of Object.values(browsers)) {
-      for (let i = 0; i < 200 && !readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').includes('--user-data-dir='); i++) await new Promise(done => setTimeout(done, 10));
-    }
+    const signal = AbortSignal.timeout(30000);
+    await Promise.all(Object.entries(browsers).map(async ([name, child]) => {
+      const [message] = await Promise.race([once(child, 'message', { signal }), ended[name].then(() => assert.fail(`${name} exited before readiness`))]);
+      assert.equal(message, 'ready');
+      const argv = readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').split('\0').slice(0, -1);
+      assert.equal(argv.at(-1), args[name]);
+    }));
     const result = await rig(repo, ['prune'], { STUB_PS: 't3demo-gone', STUB_EXISTING: 't3demo-gone', STUB_LABEL_WORKTREE: gone, STUB_LABEL_DIR: data });
     assert.equal(result.code, 0, result.stderr);
     assert.match(result.stdout, /Removing t3demo-gone: worktree .* is gone/);
-    assert.equal(await ended.target, 'SIGTERM');
+    let killDeadline;
+    try {
+      const deadline = new Promise((_, reject) => { killDeadline = setTimeout(() => reject(new Error('prune did not stop the target browser')), 30000); });
+      assert.equal(await Promise.race([ended.target, deadline]), 'SIGTERM');
+    } finally { clearTimeout(killDeadline); }
     assert.equal(browsers.longer.exitCode === null && browsers.longer.signalCode === null, true);
     assert.equal(browsers.pattern.exitCode === null && browsers.pattern.signalCode === null, true);
     assert.equal(browsers.embedded.exitCode === null && browsers.embedded.signalCode === null, true);

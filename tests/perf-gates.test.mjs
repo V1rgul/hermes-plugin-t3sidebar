@@ -43,13 +43,13 @@ test('a partial budget recording keeps the budgets of suites it did not measure'
   }, steady: { sidebar: { mountedRows: 83 }, 'sidebar-motion': { mountedRows: 83 }, usage: { mountedRows: 11 }, limits: { mountedRows: 11 } } };
   const measured = { tolerance: { ratio: 1.3 }, ops: { 'usage/usage:open': { ms: 45 }, 'usage/usage:hover': { ms: 20 } }, steady: { usage: { mountedRows: 12 } } };
   const merged = mergeBudgets(existing, measured, suites.map(suite => suite.name), ['usage']);
-  assert.deepEqual(Object.keys(merged.ops), ['sidebar/poll', 'sidebar-motion/fold:archived:open', 'usage/usage:open', 'usage/usage:hover', 'limits/limits:open']);
-  assert.deepEqual(merged.ops['usage/usage:open'], { ms: 45 });
-  assert.deepEqual(merged.ops['sidebar/poll'], { ms: 30, cardRenders: 2 });
-  assert.deepEqual(merged.ops['limits/limits:open'], { ms: 35 });
+  assert.deepEqual(merged.ops, {
+    'sidebar/poll': { ms: 30, cardRenders: 2 }, 'sidebar-motion/fold:archived:open': { ms: 50, maxGap: 60 },
+    'usage/usage:open': { ms: 45 }, 'usage/usage:hover': { ms: 20 }, 'limits/limits:open': { ms: 35 }
+  });
   assert.deepEqual(merged.steady, { sidebar: { mountedRows: 83 }, 'sidebar-motion': { mountedRows: 83 }, usage: { mountedRows: 12 }, limits: { mountedRows: 11 } });
   assert.deepEqual(merged.tolerance, { ratio: 1.3 });
   const full = mergeBudgets({ ops: {}, steady: {} }, measured, suites.map(suite => suite.name), ['usage']);
-  assert.deepEqual(Object.keys(full.ops), ['usage/usage:open', 'usage/usage:hover']);
+  assert.deepEqual(full.ops, { 'usage/usage:open': { ms: 45 }, 'usage/usage:hover': { ms: 20 } });
   assert.deepEqual(full.steady, { usage: { mountedRows: 12 } });
 });

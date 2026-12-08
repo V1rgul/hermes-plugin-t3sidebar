@@ -1,4 +1,4 @@
-import test, { afterEach } from 'node:test';
+import test, { afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
@@ -9,7 +9,11 @@ import plugin, { createController, captureScope, scopeKey, HermesT3Sidebar } fro
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true });
 const { createRoot } = await import('react-dom/client');
-let client, controller, root;
+let client, controller, root, now;
+beforeEach(t => {
+	now = Date.UTC(2026, 0, 1);
+	t.mock.method(Date, 'now', () => now);
+});
 const tick = async () => act(async () => new Promise(resolve => setTimeout(resolve, 0)));
 const requests = () => mock.calls.filter(call => call[0] === 'rest' && call[1].startsWith('/archives?')).map(call => call[1]);
 function fixture(count = 1101) {
@@ -98,18 +102,14 @@ test('a changed head refreshes every loaded offset and an exhausted head drops t
 
 test('older archive changes recover on the bounded stale interval and shifted pages refresh their suffix', async () => {
 	const scope = fixture(); await controller.archives(scope, 2);
-	const realNow = Date.now;
-	const now = realNow();
-	try {
-		Date.now = () => now + 31_000;
-		const laterKey = [...scopeKey(scope), 'archive-page', 600];
-		client.setQueryData(laterKey, client.getQueryData(laterKey), { updatedAt: now + 30_000 });
-		mock.control.extra.splice(200, 1);
-		mock.calls.length = 0;
-		const changed = await controller.archives(scope, 2);
-		assert.deepEqual(requests(), ['/archives?offset=0&limit=100', '/archives?offset=100&limit=500', '/archives?offset=600&limit=500']);
-		assert.deepEqual(changed.sessions.map(row => row.id), mock.control.extra.slice(0, 1100).map(row => row.id));
-	} finally { Date.now = realNow; }
+	now += 31_000;
+	const laterKey = [...scopeKey(scope), 'archive-page', 600];
+	client.setQueryData(laterKey, client.getQueryData(laterKey), { updatedAt: now - 1000 });
+	mock.control.extra.splice(200, 1);
+	mock.calls.length = 0;
+	const changed = await controller.archives(scope, 2);
+	assert.deepEqual(requests(), ['/archives?offset=0&limit=100', '/archives?offset=100&limit=500', '/archives?offset=600&limit=500']);
+	assert.deepEqual(changed.sessions.map(row => row.id), mock.control.extra.slice(0, 1100).map(row => row.id));
 });
 
 test('history events invalidate archive page caches while runtime events leave them fresh', async () => {

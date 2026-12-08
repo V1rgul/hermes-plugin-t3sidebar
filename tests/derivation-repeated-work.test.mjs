@@ -46,9 +46,38 @@ function prng(seed) {
 }
 
 test('project groups keep the former output, order and first-seen choice objects on seeded inputs', () => {
+	const first = { id: 'a:z', projectId: 'a', name: 'Alpha', path: '/home/u/z' };
+	const second = { id: 'a:a', projectId: 'a', name: 'Later name', path: '/home/u/a' };
+	const duplicate = { ...first, id: 'a:duplicate' };
+	const windows = { id: 'b', name: 'Alpha', path: 'C:\\Users\\U\\win' };
+	const last = { id: '0', name: 'Zulu', path: '/srv/z' };
+	const entries = [last, windows, first, second, duplicate,
+		{ id: '__no_project__', name: 'Home', path: '/home/u' }, { id: 'detached', path: '/detached', isNoProject: true },
+		{ id: 'empty', path: '' }, { id: 'missing', path: null }];
+	const alpha = { id: 'a', name: 'Alpha', multiple: true, choices: [second, first] };
+	const otherAlpha = { id: 'b', name: 'Alpha', multiple: false, choices: [windows] };
+	const zulu = { id: '0', name: 'Zulu', multiple: false, choices: [last] };
+	for (const [query, home, expected] of [
+		['', undefined, [alpha, otherAlpha, zulu]],
+		['  ALPHA  ', undefined, [alpha, otherAlpha]],
+		['/srv/z', undefined, [zulu]],
+		['/home/u/a', '/home/u', [{ ...alpha, choices: [second] }]],
+		['~/z', '/home/u', [{ ...alpha, choices: [first] }]],
+		['~\\win', 'c:\\users\\u', [otherAlpha]],
+		['no match', undefined, []]
+	]) {
+		const actual = projectChoiceGroups(entries, query, home);
+		assert.deepEqual(actual, expected, query);
+		for (const [i, group] of actual.entries()) for (const [j, choice] of group.choices.entries()) {
+			assert.strictEqual(choice, expected[i].choices[j], query);
+		}
+	}
+	assert.deepEqual(projectChoiceGroups([]), []);
+	assert.deepEqual(projectChoiceGroups(entries.slice(5)), []);
+
 	const random = prng(20261111), pick = values => values[Math.floor(random() * values.length)];
-	const cases = [[], [{ id: '__no_project__', name: 'Home', path: null, isNoProject: true }]];
-	for (let index = 0; index < 300; index++) {
+	const cases = [];
+	for (let index = 0; index < 12; index++) {
 		cases.push(Array.from({ length: Math.floor(random() * 40) }, (_, n) => {
 			const project = pick(['p1', 'p2', 'p3', 'p4']);
 			return { id: `${project}:${n}`, projectId: random() < 0.9 ? project : undefined, name: pick(['Alpha', 'alpha', 'Beta', 'Gamma', 'Alpha']),

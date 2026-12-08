@@ -21,9 +21,9 @@ def measured(statements=10, median=1.0):
 	return {"statements": statements, "median_ms": median, "p95_ms": median, "min_ms": median, "samples_ms": [median], "statement_kinds": {}}
 
 
-def gate(results, baseline=None, allow_output_change=False, budgets=None):
+def gate(results, baseline=None, allow_output_change=False, budgets=None, timing_gate=True):
 	budgets = budgets if budgets is not None else {name: {"statements": 10, "median_ms": 50.0} for name in results}
-	return bench.apply_gates(results, budgets, "candidate", baseline, 1.25, 2.0, True, allow_output_change)
+	return bench.apply_gates(results, budgets, "candidate", baseline, 1.25, 2.0, timing_gate, allow_output_change)
 
 
 class ScenarioSelection(unittest.TestCase):
@@ -48,11 +48,6 @@ class ScenarioSelection(unittest.TestCase):
 class Gates(unittest.TestCase):
 	def test_an_empty_result_set_fails(self):
 		self.assertEqual(gate({}), ["no scenario was measured"])
-
-	def test_a_skipped_candidate_scenario_fails(self):
-		results = {"usage_limits_168h": {"impls": {"candidate": {"skipped": "module or seam absent in this revision"}}}}
-		self.assertEqual(gate(results), ["usage_limits_168h: the candidate did not run it (module or seam absent in this revision)"])
-		self.assertEqual(results["usage_limits_168h"]["status"], ["SKIPPED"])
 
 	def test_a_skipped_baseline_is_reported_without_failing(self):
 		results = {"usage_limits_168h": {"impls": {"baseline": {"skipped": "AttributeError: no limits"}, "candidate": measured()}}}
@@ -94,6 +89,7 @@ class RunScenarios(unittest.TestCase):
 		results = self.run_with(listed, [baseline, candidate])
 		self.assertEqual(results["seam_read"]["impls"]["candidate"], {"skipped": "module or seam absent in this revision"})
 		self.assertEqual(gate(results, baseline="baseline"), ["seam_read: the candidate did not run it (module or seam absent in this revision)"])
+		self.assertEqual(results["seam_read"]["status"], ["SKIPPED"])
 
 	def test_differing_outputs_are_recorded_with_their_location(self):
 		baseline, candidate = SimpleNamespace(label="baseline", rows=[1, 2]), SimpleNamespace(label="candidate", rows=[1])
@@ -101,7 +97,9 @@ class RunScenarios(unittest.TestCase):
 		results = self.run_with(listed, [baseline, candidate])
 		self.assertIs(results["listing"]["same_output"], False)
 		self.assertEqual(results["listing"]["output_difference"], "$.rows: 2 items in baseline, 1 in candidate")
-		self.assertEqual(len(gate(results, baseline="baseline")), 1)
+		self.assertEqual(gate(results, baseline="baseline", timing_gate=False),
+			["listing: output differs from the baseline at $.rows: 2 items in baseline, 1 in candidate (pass --allow-output-change if the change is intended)"])
+		self.assertEqual(results["listing"]["status"], ["OUTPUT"])
 
 	def test_only_selected_scenarios_run(self):
 		calls = []

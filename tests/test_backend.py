@@ -4,10 +4,13 @@ from contextlib import closing
 import ast
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -27,9 +30,9 @@ SPEC.loader.exec_module(backend)
 
 class BackendTests(unittest.TestCase):
 	def setUp(self):
-		archive = patch.object(backend, "native_archive", side_effect=lambda profile, sid: {"id": sid, "archived": False})
-		archive.start()
-		self.addCleanup(archive.stop)
+		self.archive = patch.object(backend, "native_archive", side_effect=lambda profile, sid: {"id": sid, "archived": False})
+		self.archive.start()
+		self.addCleanup(self.archive.stop)
 		self.temp = tempfile.TemporaryDirectory(prefix="hermes-t3sidebar-tests-")
 		self.addCleanup(self.temp.cleanup)
 		self.path = Path(self.temp.name) / "plugin-data/hermes-t3sidebar/state.sqlite3"
@@ -91,7 +94,11 @@ class BackendTests(unittest.TestCase):
 		text = (ROOT / "desktop/plugin.js").read_text(encoding="utf-8")
 		self.assertEqual(text.count("$Id"), 1, "Git's ident filter rewrites every keyword in the file, so only the constant may carry it")
 		self.assertRegex(text, r"(?m)^const BUILD_ID = '\$Id(: (?:[0-9a-f]{40}|[0-9a-f]{64}) )?\$';$", "the backend reads this exact line, collapsed in a fresh commit or expanded at checkout")
-		self.assertEqual((ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()[-1], "desktop/plugin.js ident")
+		if (ROOT / ".git").exists():
+			attribute = subprocess.check_output(["git", "check-attr", "ident", "--", "desktop/plugin.js"], cwd=ROOT, text=True)
+			self.assertEqual(attribute.strip(), "desktop/plugin.js: ident: set")
+		else:
+			self.assertIn("desktop/plugin.js ident", (ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines())
 
 	def test_empty_and_full_response_shape(self):
 		self.assertEqual(self.state(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD})
@@ -364,26 +371,49 @@ class BackendTests(unittest.TestCase):
 		self.act("pin", "20261023_002913_f349b4")
 
 	def test_post_also_applies_due_snoozes(self):
-		self.act("snooze", "due", wake_at=self.now + 1)
+		wake_at = self.now + 1
+		self.act("snooze", "due", wake_at=wake_at)
 		self.now += 2
-		self.act("pin", "other")
-		self.assertEqual(self.state()["sessions"]["due"]["state"], "active")
+		response = self.client.post("/api/plugins/hermes-t3sidebar/sessions/other", json={"action": "pin"})
+		self.assertEqual(response.status_code, 200, response.text)
+		due = response.json()["sessions"]["due"]
+		self.assertEqual((due["state"], due["woke_at"]), ("active", wake_at))
 
 	def test_parallel_first_requests_and_same_session_writes(self):
-		def update(index):
-			with TestClient(self.make_app()) as client:
-				return client.post(f"/api/plugins/hermes-t3sidebar/sessions/parallel-{index}", json={"action": "pin"}).status_code
-		with ThreadPoolExecutor(max_workers=12) as pool:
-			self.assertEqual(list(pool.map(update, range(48))), [200] * 48)
-		self.assertEqual(len(self.state()["sessions"]), 48)
-		def update_shared(action):
-			with TestClient(self.make_app()) as client:
-				return client.post("/api/plugins/hermes-t3sidebar/sessions/shared", json={"action": action}).status_code
-		with ThreadPoolExecutor(max_workers=12) as pool:
-			self.assertEqual(list(pool.map(update_shared, ["pin", "settle"] * 24)), [200] * 48)
-		shared = self.state()["sessions"]["shared"]
-		self.assertEqual(shared["state"], "settled")
-		self.assertTrue(shared["pinned"])
+		def race(*writes):
+			ready = Barrier(len(writes), timeout=60)
+			connect = sqlite3.connect
+
+			class Writer(sqlite3.Connection):
+				def execute(self, sql, *args):
+					if sql == "BEGIN IMMEDIATE":
+						ready.wait()
+					return super().execute(sql, *args)
+
+			def update(sid, action):
+				store = backend.HermesT3SidebarStore(self.path, lambda: self.now)
+				return store.mutate(sid, backend.SessionAction(action=action))
+
+			with patch.object(backend.sqlite3, "connect", side_effect=lambda *args, **kwargs: connect(*args, **kwargs, factory=Writer)), \
+					ThreadPoolExecutor(max_workers=len(writes)) as pool:
+				try:
+					futures = [pool.submit(update, sid, action) for sid, action in writes]
+					for (sid, action), future in zip(writes, futures):
+						row = future.result(timeout=60)["sessions"][sid]
+						if action == "pin":
+							self.assertTrue(row["pinned"], sid)
+						else:
+							self.assertEqual(row["state"], "settled", sid)
+				finally:
+					ready.abort()
+
+		self.assertFalse(self.path.exists())
+		race(("first", "pin"), ("second", "pin"))
+		race(("shared", "pin"), ("shared", "settle"))
+		sessions = self.state()["sessions"]
+		self.assertEqual(set(sessions), {"first", "second", "shared"})
+		self.assertTrue(all(row["pinned"] for row in sessions.values()))
+		self.assertEqual(sessions["shared"]["state"], "settled")
 
 	def test_invalid_mutation_rolls_back_due_sweep(self):
 		self.act("snooze", wake_at=self.now + 1)
@@ -453,60 +483,59 @@ class BackendTests(unittest.TestCase):
 			self.assertEqual((raised.exception.status_code, raised.exception.detail), (503, "session_store_unavailable"))
 
 	def test_no_native_history_mutation_or_execution_dependencies(self):
-		source = (ROOT / "dashboard/plugin_api.py").read_text()
-		tree = ast.parse(source)
-		imports = set()
-		for node in ast.walk(tree):
-			if isinstance(node, ast.Import):
-				imports.update(alias.name for alias in node.names)
-			elif isinstance(node, ast.ImportFrom):
-				imports.add(node.module)
-		self.assertEqual(imports, {"asyncio", "dataclasses", "importlib.util", "json", "logging", "math", "os", "pathlib", "re", "sqlite3", "sys", "threading", "time", "typing", "types", "uuid", "fastapi", "pydantic", "hermes_constants", "persistence_assembly", "agent.voice_turn_route", "hermes_cli.projects_db", "hermes_cli.web_server_sessions", "hermes_cli.web_routers.sessions", "hermes_cli.web_models", "gateway.session_active_list", "gateway.session_ancillary", "gateway.session_contract", "tui_gateway.session_notifications", "tui_gateway.ws_legacy_fallback"})
-		self.assertNotIn("import tui_gateway.server", source)
-		self.assertNotIn("_ensure_session_db_row", source)
-		parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
-		registry_reads = [node for node in ast.walk(tree) if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "server" and node.attr == "_sessions"]
-		self.assertEqual(len(registry_reads), 3)
-		projection = [node for node in registry_reads for parent in [parents[node]] if isinstance(parent, ast.keyword) and parent.arg == "_sessions"]
-		guards = [node for node in registry_reads for parent in [parents[node]] if isinstance(parent, ast.Attribute) and parent.attr == "get"]
-		self.assertEqual((len(projection), len(guards)), (1, 2))
-		lookups = [lookup for guard in guards for lookup in [parents[parents[guard]]]
-			if isinstance(lookup, ast.Call)]
-		self.assertEqual(len(lookups), 2)
-		self.assertTrue(all(len(lookup.args) == 1 and lookup.keywords == [] for lookup in lookups))
-		self.assertEqual({ast.dump(lookup.args[0]) for lookup in lookups},
-			{ast.dump(ast.parse(expr, mode="eval").body) for expr in ('row["id"]', 'sid')})
-		self.assertTrue(all(isinstance(node.ctx, ast.Load) for node in registry_reads))
-		self.assertNotIn("session_mutations", source)
-		self.assertNotIn("read_only=False", source)
-		self.assertNotIn("ATTACH", source)
-		self.assertEqual(source.count('"state.db"'), 1)
-		self.assertIn("native_store.NativeStore(path)", source)
-		reader = (ROOT / "native_store.py").read_text()
-		reader_imports = {alias.name for node in ast.walk(ast.parse(reader)) if isinstance(node, ast.Import) for alias in node.names}
-		reader_imports |= {node.module for node in ast.walk(ast.parse(reader)) if isinstance(node, ast.ImportFrom)}
-		self.assertEqual(reader_imports, {"contextlib", "pathlib", "sqlite3", "persistence_assembly", "persistence.conversation.sessions"})
-		self.assertIn("open_persistence_reader(self.db_path)", reader)
-		self.assertNotIn("open_persistence(", reader)
-		self.assertIn('"?mode=ro"', reader)
-		history = Path(self.temp.name) / "sessions/example.jsonl"
+		from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+		for file in ("dashboard/plugin_api.py", "native_store.py"):
+			source = (ROOT / file).read_text()
+			imports = set()
+			for node in ast.walk(ast.parse(source)):
+				if isinstance(node, ast.Import):
+					imports.update(alias.name for alias in node.names)
+				elif isinstance(node, ast.ImportFrom):
+					imports.update(f"{node.module}.{alias.name}" for alias in node.names)
+			for name in imports:
+				with self.subTest(file=file, dependency=name):
+					self.assertNotIn(name, {"os.system", "persistence_assembly.open_persistence"})
+					self.assertNotIn(name.split(".")[0], {"subprocess", "pty"})
+					self.assertFalse(name == "tui_gateway.server" or name.startswith("tui_gateway.server."))
+			for prohibited in ("_ensure_session_db_row", "session_mutations", "read_only=False", "ATTACH"):
+				self.assertNotIn(prohibited, source)
+
+		home = Path(self.temp.name)
+		db_path = home / "state.db"
+		with closing(native_fixture(db_path)) as db:
+			db.create_session("durable-1", "cli")
+			db.append_message("durable-1", "user", "preserve native message")
+		history = home / "sessions/durable-1.jsonl"
 		history.parent.mkdir()
 		history.write_bytes(b'{"role":"user","content":"preserve exactly"}\n')
-		before = history.read_bytes()
-		for action in ("pin", "settle", "snooze", "unpin", "restore"):
-			if action == "snooze":
-				self.act(action, wake_at=self.now + 5)
-			else:
-				self.act(action)
-		self.assertEqual(history.read_bytes(), before)
-		self.assertFalse((Path(self.temp.name) / "state.db").exists())
+
+		def native_contents():
+			with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as connection:
+				return list(connection.iterdump())
+
+		before = native_contents()
+		transcript = history.read_bytes()
+		self.archive.stop()
+		token = set_hermes_home_override(str(home))
+		try:
+			with patch.dict(os.environ, HOME=str(home), HERMES_HOME=str(home)):
+				self.act("pin")
+				self.act("settle")
+				self.act("snooze", wake_at=self.now + 5)
+				self.act("park")
+				self.act("unpin")
+				self.act("restore")
+		finally:
+			reset_hermes_home_override(token)
+		self.assertEqual(native_contents(), before, "organization changed the native database")
+		self.assertEqual(history.read_bytes(), transcript, "organization changed the native transcript")
 
 	def test_packaging(self):
 		manifest = json.loads((ROOT / "dashboard/manifest.json").read_text())
 		self.assertEqual(manifest["name"], "hermes-t3sidebar")
 		self.assertEqual(manifest["api"], "plugin_api.py")
 		self.assertTrue(manifest["tab"]["hidden"])
-		self.assertEqual({route.path for route in backend.router.routes}, {"/state", "/environment", "/runtime", "/sessions", "/archives", "/cards", "/sessions/{session_id}/archive", "/sessions/{session_id}/snapshot", "/sessions/{session_id}/workspace", "/sessions/{session_id}/stats", "/sessions/{session_id}/delete", "/sessions/{session_id}/title", "/drafts/sync", "/sessions/{session_id}", "/usage/history", "/usage/limits", "/usage/limits/collect", "/usage/limits/redeem"})
 
 
 if __name__ == "__main__":

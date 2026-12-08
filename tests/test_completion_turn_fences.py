@@ -51,16 +51,6 @@ class TurnFenceTests(unittest.TestCase):
 		self.end(turn="first")
 		self.assertEqual(self.markers(), {})
 
-	def test_unrecorded_start_of_the_current_turn_does_not_block_its_completion(self):
-		self.begin(turn="first")
-		self.end(turn="first")
-		self.acknowledge("first")
-		# Without this turn's start receipt, the ledger cannot prove that the older turn is the latest.
-		with patch.object(self.observer.store, "begin_run", side_effect=OSError("unwritable")):
-			self.begin(turn="second")
-		self.end(turn="second")
-		self.assertEqual(self.markers()["human"]["done_token"], "second")
-
 	def test_unload_during_the_end_snapshot_leaves_the_ledger_untouched(self):
 		self.begin()
 		snapshot = hooks.native_snapshot

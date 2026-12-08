@@ -1,16 +1,20 @@
-import test, { afterEach } from 'node:test';
+import test, { beforeEach, afterEach } from 'node:test';
+import { setImmediate as turn } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import React, { act } from 'react';
-import { QueryClientProvider } from '@tanstack/react-query';
+import { notifyManager, QueryClientProvider } from '@tanstack/react-query';
 import * as mock from './sdk.mock.mjs';
 import { captureScope, scopeKey, createController, HermesT3Sidebar, mergeRows } from '../desktop/plugin.js';
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, MouseEvent: dom.window.MouseEvent, IS_REACT_ACT_ENVIRONMENT: true });
 const { createRoot } = await import('react-dom/client');
-let root, controller;
-const tick = async () => act(async () => new Promise(resolve => setTimeout(resolve, 30)));
+let root, controller, now;
+notifyManager.setScheduler(queueMicrotask);
+beforeEach(t => { now = 1_800_000_000_000; t.mock.method(Date, 'now', () => now); });
+// Inactive draft observers detect refreshes by TanStack Query's dataUpdatedAt timestamp.
+const tick = async () => { now++; await act(turn); };
 const row = id => document.querySelector(`[data-session-id="${id}"]`);
 async function mount() {
 	controller = createController(mock.ctx);
@@ -125,11 +129,12 @@ test('discarding a draft from its card unmarks it at once, though Desktop keeps 
 	assert.equal(row('history').dataset.hasDraft, 'true');
 });
 
-test('a composer that mounts late on entering is restored, and a sync meanwhile deletes nothing', async () => {
+test('a composer that mounts late on entering is restored, and a sync meanwhile deletes nothing', async t => {
 	fixtures(); mock.control.mountedDrafts['live-empty'] = 'unsent';
 	await mount(); await sync();
 	await act(async () => mock.host.state.focusedStoredSessionId.set('history')); await tick();
 	delete mock.control.mountedDrafts['live-empty'];
+	t.mock.timers.enable({ apis: ['setTimeout'] });
 	let mounted = false;
 	mock.control.readDraft = id => id === 'live-empty' && !mounted ? null : mock.control.mountedDrafts[id] ?? mock.control.drafts[id] ?? null;
 	mock.control.composerUnmounted = true;
@@ -137,8 +142,9 @@ test('a composer that mounts late on entering is restored, and a sync meanwhile 
 	await sync();
 	assert.equal(serverText('live-empty'), 'unsent');
 	mounted = true; mock.control.composerUnmounted = false; mock.control.mountedDrafts['live-empty'] = '';
-	await act(async () => new Promise(resolve => setTimeout(resolve, 300))); await sync();
-	assert.equal(mock.control.mountedDrafts['live-empty'], 'unsent');
+	await act(async () => { now += 250; t.mock.timers.tick(250); });
+	assert.equal(mock.control.mountedDrafts['live-empty'], 'unsent', 'the entry retry restores the composer without a sync');
+	await sync();
 	assert.equal(serverText('live-empty'), 'unsent');
 	assert.equal(sent().some(change => change.text === ''), false);
 });

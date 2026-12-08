@@ -101,15 +101,16 @@ test('project validation failures leave history fresh while adoption and ambiguo
 });
 
 for (const outcome of ['confirmed', 'validation failure', 'scope change']) {
-  test(`project ${outcome} does not strand an interrupted first history expansion`, async () => {
+  test(`project ${outcome} does not strand an interrupted first history expansion`, { timeout: 60000 }, async () => {
     const { scope, project, key } = fixture(), before = client.getQueryData(key);
-    mock.control.extra = Array.from({ length: 600 }, (_, index) => ({ id: `older-${index}`, title: `Older ${index}`, project: { ...project } }));
     controller.dispose();
     let release, reached, reads = 0;
     const gate = new Promise(resolve => { release = resolve; }), started = new Promise(resolve => { reached = resolve; });
     controller = createController({ ...mock.ctx, rest: async (path, options) => {
-      const value = await mock.ctx.rest(path, options);
-      if (path.startsWith('/sessions?offset=500') && ++reads === 1) { reached(); await gate; }
+      if (!path.startsWith('/sessions?offset=500')) return mock.ctx.rest(path, options);
+      const current = mock.control.rows.find(row => row.id === 'design').project;
+      const value = { profile: scope.profile, sessions: [{ id: 'older', project: { ...current } }], has_more: false };
+      if (++reads === 1) { reached(); await gate; }
       return value;
     } }, client);
     const expandedKey = [...scopeKey(scope), 'expanded'];
@@ -118,8 +119,10 @@ for (const outcome of ['confirmed', 'validation failure', 'scope change']) {
     let settled;
     const refreshed = new Promise(resolve => { settled = resolve; });
     const unsubscribe = observer.subscribe(result => { if (result.data) settled(result.data); });
+    let timer;
+    const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Expansion did not make progress')), 30000); });
     try {
-      await started;
+      await Promise.race([started, deadline]);
       if (outcome === 'validation failure') mock.control.projectCatalog = [];
       if (outcome === 'scope change') mock.control.afterProjectWrite = () => mock.switchScope();
       const saving = controller.updateProject(scope, project, { icon: 'rocket' });
@@ -129,13 +132,13 @@ for (const outcome of ['confirmed', 'validation failure', 'scope change']) {
       if (outcome === 'scope change') {
         await tick(); assert.equal(reads, 1); assert.equal(client.getQueryData(expandedKey), undefined);
       } else {
-        const data = await Promise.race([refreshed, new Promise((_, reject) => setTimeout(() => reject(new Error('Expansion was not resumed')), 1000))]);
+        const data = await Promise.race([refreshed, deadline]);
         assert.equal(reads, 2); assert.ok(data.sessions.length > 0); assert.equal(data.has_more, false);
         assert.equal(data.sessions[0].project.icon, outcome === 'confirmed' ? 'rocket' : project.icon);
         assert.equal(client.getQueryState(key).isInvalidated, false, 'settled history stays fresh');
         if (outcome === 'validation failure') assert.equal(client.getQueryData(key), before);
       }
-    } finally { release(); unsubscribe(); }
+    } finally { clearTimeout(timer); release(); unsubscribe(); }
   });
 }
 
@@ -237,8 +240,10 @@ test('Project menu: name line with Rename, one line per folder with Filter and C
     ['sf-project-head-mark', 'sf-menu-heading', 'Rename project', 'Filter for /projects/hermes-t3sidebar', 'sf-menu-path', 'Copy path']);
   assert.equal(head.querySelector('.sf-menu-heading').textContent, 'hermes-t3sidebar');
   assert.equal(head.querySelector('.sf-menu-path').textContent, '/projects/hermes-t3sidebar');
-  assert.equal(dialog().querySelectorAll('.sf-project-icons button').length, 64);
-  assert.equal(dialog().querySelectorAll('[aria-label="Project color"] button').length, 49);
+  assert.deepEqual([...dialog().querySelectorAll('.sf-project-icons button')].map(node => node.getAttribute('aria-label')),
+    PROJECT_ICON_GROUPS.flatMap(group => group.icons.map(icon => `Project icon: ${icon}`)));
+  assert.deepEqual([...dialog().querySelectorAll('[aria-label="Project color"] button')].map(node => node.getAttribute('aria-label')),
+    ['No color', ...PROJECT_PALETTE.map(color => `Project color: ${color.name}`)]);
   assert.deepEqual([...dialog().querySelectorAll('.sf-project-choices')].map(set => set.firstElementChild.getAttribute('aria-label')), ['No color', 'Default icon']);
   await click(button('Rename project', dialog()));
   const nameInput = dialog().querySelector('[aria-label="Project name"]');
@@ -346,8 +351,8 @@ test('filter project right-click opens the same appearance menu without selectin
   await click(button('Filter sessions')); await context(button('Filter by docs'));
   assert.ok(dialog());
   assert.equal(dialog().querySelector('.sf-menu-heading').textContent, 'docs');
-  assert.equal(dialog().querySelectorAll('.sf-project-colors button').length, 48);
-  assert.deepEqual([...dialog().querySelectorAll('.sf-project-icon-category legend')].map(node => node.textContent), approved.iconGroups.map(group => group.label));
+  assert.equal(dialog().querySelectorAll('.sf-project-colors button').length, PROJECT_PALETTE.length);
+  assert.deepEqual([...dialog().querySelectorAll('.sf-project-icon-category legend')].map(node => node.textContent), PROJECT_ICON_GROUPS.map(group => group.label));
   assert.equal(document.querySelector('[aria-label="All projects"]').getAttribute('aria-pressed'), 'true');
   assert.ok(document.querySelector('[data-session-id="design"]'));
   assert.ok(document.querySelector('[data-session-id="readme"]'));

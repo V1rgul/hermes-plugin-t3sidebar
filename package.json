@@ -4,10 +4,10 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "test": "node --import ./tests/register-loader.mjs --test tests/*.test.mjs",
-    "test:backend": "python -W error::ResourceWarning -c \"import hermes_bootstrap, unittest; unittest.main(module=None)\" discover -s tests -v",
+    "test": "node tests/run-in-memory.mjs node --import ./tests/register-loader.mjs --test tests/*.test.mjs",
+    "test:backend": "node tests/run-in-memory.mjs python -W error::ResourceWarning -c \"import hermes_bootstrap, unittest; unittest.main(module=None)\" discover -s tests -v",
     "test:all": "concurrently --success all --names frontend,backend,browser --prefix name \"npm:test\" \"npm:test:backend\" \"npm:test:browser\"",
-    "test:browser": "node tests/browser-smoke.mjs",
+    "test:browser": "node tests/run-in-memory.mjs node tests/browser-smoke.mjs",
     "perf": "node tests/perf/browser-bench.mjs",
     "perf:backend": "python -W error::ResourceWarning tests/perf/backend_bench.py",
     "perf:all": "npm run perf && npm run perf:backend",

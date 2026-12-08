@@ -34,6 +34,8 @@ test('calendar snooze presets: +1 day, the next Monday and +1 week at configurab
 					: weekday === 1 ? [['+1 day', 'Tomorrow', 1], ['Monday = +1 week', 'Monday, in 1 week', 2]]
 					: [['+1 day', 'Tomorrow', 1], ['Monday', 'Monday', 1], ['+1 week', 'In 1 week', 1]]);
 				assert.equal(presets.days.reduce((columns, preset) => columns + preset.span, 0), 3);
+				const date = new Date(now), tomorrow = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1, 9);
+				assert.equal(presets.days[0].wake_at, tomorrow.getTime() / 1000, `${timezone}: ${input}`);
 				const wake = new Date(presets.days[monday].wake_at * 1000);
 				assert.equal(wake.getTime(), new Date(expected).getTime(), `${timezone}: ${input}`);
 				assert.equal(wake.getDay(), 1); assert.equal(wake.getHours(), 9);

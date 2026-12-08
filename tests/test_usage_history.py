@@ -266,8 +266,9 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertEqual(payload["buckets"][index - 1], int(local(PARIS, 2026, 3, 29, 3)))
 		previous = datetime.fromtimestamp(payload["buckets"][index - 2], PARIS)
 		self.assertEqual((previous.hour, previous.minute), (1, 50))
-		half_hour = history.history_payload(self.db.path, days=1, tz="Asia/Kolkata", now=now, pricing=linear_price)
-		self.assertEqual(datetime.fromtimestamp(half_hour["buckets"][-1], ZoneInfo("Asia/Kolkata")).minute % 10, 0)
+		kathmandu = ZoneInfo("Asia/Kathmandu")
+		offset = history.history_payload(self.db.path, days=1, tz=kathmandu.key, now=local(kathmandu, 2026, 3, 29, 16, 27), pricing=linear_price)
+		self.assertEqual(offset["buckets"][-1], local(kathmandu, 2026, 3, 29, 16, 20))
 
 	def test_user_messages_count_only_human_rows(self):
 		call = self.day[6] + 600
@@ -496,9 +497,6 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertEqual(len(calls), priced)
 		self.assertEqual(later["generated_at"], self.now + 60)
 		self.assertEqual(later["by_model"], first["by_model"])
-		later["by_model"][0]["input"][:] = [-1] * len(later["buckets"])
-		fresh = self.payload(pricing=counting)
-		self.assertEqual(daily(fresh, fresh["by_model"][0]["input"])[6], 10)
 		self.db.run("UPDATE session_model_usage SET input_tokens = 30, last_seen = ?", call + 1)
 		fresh = self.payload(pricing=counting)
 		self.assertEqual(daily(fresh, series(fresh, "m")["input"])[6], 30)

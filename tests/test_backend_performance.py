@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
-from threading import Event
+from threading import Event, get_ident
 import unittest
 from unittest.mock import patch
 
@@ -78,25 +78,34 @@ class MetadataReadPerformance(unittest.TestCase):
 		self.assertIn("mode=ro", str(opens[0][0][0]))
 		self.assertTrue(opens[0][1].get("uri"))
 		self.assertEqual([s.split()[0].upper() for s in statements], ["BEGIN", "SELECT", "SELECT", "SELECT", "COMMIT"])
+		tables_read = " ".join(statements[1:-1]).lower()
+		for table in ("session_metadata", "session_completions", "session_runs"):
+			self.assertRegex(tables_read, rf"\bfrom\s+{table}\b")
+		self.assertNotIn("completion_receipts", tables_read)
 		self.assertNotIn("IMMEDIATE", " ".join(statements).upper())
 
 	def test_reserved_writer_does_not_block_committed_no_due_snapshot(self):
-		with closing(sqlite3.connect(self.path, isolation_level=None)) as blocker, ThreadPoolExecutor(max_workers=1) as pool:
+		connect = sqlite3.connect
+		def without_busy_wait(*args, **kwargs):
+			kwargs["timeout"] = 0
+			return connect(*args, **kwargs)
+
+		with closing(connect(self.path, isolation_level=None)) as blocker:
 			blocker.execute("BEGIN IMMEDIATE")
 			blocker.execute("UPDATE session_metadata SET pinned = 1")
-			future = pool.submit(self.store.state)
 			try:
-				value = future.result(timeout=.25)
+				with patch.object(backend.sqlite3, "connect", without_busy_wait):
+					value = self.store.state()
 				self.assertFalse(value["sessions"]["future"]["pinned"])
 			finally:
 				blocker.execute("ROLLBACK")
-				future.result(timeout=2)
 
 	def test_due_read_rechecks_after_writer_and_preserves_resnooze(self):
 		self.now = 1100.0
 		attempted = Event()
 		connect = sqlite3.connect
 		def traced(*args, **kwargs):
+			kwargs["timeout"] = 60
 			conn = connect(*args, **kwargs)
 			conn.set_trace_callback(lambda sql: attempted.set() if sql == "BEGIN IMMEDIATE" else None)
 			return conn
@@ -106,10 +115,10 @@ class MetadataReadPerformance(unittest.TestCase):
 			with patch.object(backend.sqlite3, "connect", traced):
 				future = pool.submit(self.store.state)
 				try:
-					self.assertTrue(attempted.wait(1), "due read must use the serialized writer path")
+					self.assertTrue(attempted.wait(60), "due read must use the serialized writer path")
 				finally:
 					blocker.execute("COMMIT")
-				value = future.result(timeout=2)
+				value = future.result(timeout=60)
 		row = value["sessions"]["future"]
 		self.assertEqual((row["state"], row["wake_at"], row["updated_at"], row["woke_at"]), ("snoozed", 1200, 1099, None))
 		self.now = 1300.0
@@ -355,7 +364,7 @@ class RuntimeLoopPerformance(unittest.TestCase):
 		from threading import Barrier
 		from types import SimpleNamespace
 		from hermes_constants import get_hermes_home, set_hermes_home_override, reset_hermes_home_override
-		barrier = Barrier(2, timeout=2)
+		barrier = Barrier(2, timeout=60)
 		def blocking(request, profile, actor):
 			barrier.wait()
 			return {"sessions": [], "home": str(get_hermes_home()), "selected": profile}
@@ -366,7 +375,10 @@ class RuntimeLoopPerformance(unittest.TestCase):
 			finally:
 				reset_hermes_home_override(token)
 		async def probe():
-			return await asyncio.gather(scoped("profile-a"), scoped("profile-b"))
+			try:
+				return await asyncio.gather(scoped("profile-a"), scoped("profile-b"))
+			finally:
+				barrier.abort()
 		with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(None, object())), patch.object(backend, "standalone_runtime", blocking):
 			values = asyncio.run(probe())
 		self.assertEqual([(v["selected"], v["home"]) for v in values], [(name, str(Path(tempfile.gettempdir()) / name)) for name in ("profile-a", "profile-b")])
@@ -377,31 +389,31 @@ class RuntimeLoopPerformance(unittest.TestCase):
 		from gateway.session_contract import SessionActor
 		home = Path(tempfile.gettempdir()) / "flow-synthetic-profile"
 		actor = SessionActor("owner", str(home), frozenset({"session:read"}), "http")
-		entered, release = Event(), Event()
 		observed = []
-		def blocking(request, profile, actual_actor):
-			observed.append((get_hermes_home(), profile, actual_actor))
-			entered.set()
-			if not release.wait(.5):
-				raise TimeoutError("event loop did not release the native read")
-			return {"sessions": []}
 		async def probe():
-			task = asyncio.create_task(backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile"))
-			try:
-				for _ in range(100):
-					if entered.is_set():
-						break
-					await asyncio.sleep(.001)
-				self.assertTrue(entered.is_set())
-				release.set()
-				return await task
-			finally:
-				release.set()
-				if not task.done():
-					await task
+			loop = asyncio.get_running_loop()
+			loop_thread = get_ident()
+			entered, release = asyncio.Event(), Event()
+
+			def blocking(request, profile, actual_actor):
+				self.assertNotEqual(get_ident(), loop_thread, "native read ran on the event loop")
+				observed.append((get_hermes_home(), profile, actual_actor))
+				loop.call_soon_threadsafe(entered.set)
+				if not release.wait(60):
+					raise TimeoutError("event loop did not release the native read")
+				return {"sessions": []}
+
+			with patch.object(backend, "standalone_runtime", blocking):
+				async with asyncio.TaskGroup() as group:
+					task = group.create_task(backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile"))
+					try:
+						await asyncio.wait_for(entered.wait(), timeout=60)
+					finally:
+						release.set()
+				return task.result()
 		token = set_hermes_home_override(str(home))
 		try:
-			with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(None, actor)), patch.object(backend, "standalone_runtime", blocking):
+			with patch("hermes_cli.web_server_sessions._session_mutation_context", return_value=(None, actor)):
 				self.assertEqual(asyncio.run(probe()), {"sessions": []})
 		finally:
 			reset_hermes_home_override(token)

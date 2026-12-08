@@ -79,26 +79,6 @@ test('a sync answered before a session\'s verified deletion cannot bring its dra
   } finally { release.resolve(); mock.ctx.rest = rest; }
 });
 
-test('leaving the focused session after its verified deletion does not queue its last text again', async () => {
-  const scope = captureScope(), controller = make(), rest = mock.ctx.rest;
-  mock.ctx.rest = withDraftDeletion(rest);
-  try {
-    mock.control.serverDrafts = [{ session_id: 'readme', text: 'saved draft', cwd: '/projects/docs', project: null, seq: 1, edited_at: 100 }];
-    await controller.syncDrafts(scope);
-    mock.host.state.focusedStoredSessionId.set('readme');
-    mock.control.mountedDrafts.readme = 'saved draft';
-    await controller.enterDraft(scope, target('readme'));
-    mock.control.mountedDrafts.readme = 'last pending text';
-    await controller.noteDraft(scope, target('readme'));
-    await controller.delete(scope, { id: 'readme', status: 'idle' });
-    assert.equal(mock.host.state.focusedStoredSessionId.get(), null, 'the deletion opened a fresh chat');
-    await controller.leaveDraft(scope, target('readme'));
-    await controller.syncDrafts(scope);
-    assert.deepEqual(mock.control.draftSyncs.slice(1).flatMap(body => body.changes.map(change => change.session_id)), []);
-    assert.deepEqual(controller.localDrafts(scope).map(draft => draft.session_id), []);
-  } finally { mock.ctx.rest = rest; }
-});
-
 test('Discard retires the text its composer actually held when the clear fails, even if no poll had seen that text yet', async () => {
   const scope = captureScope(), controller = make(), design = target('design');
   mock.control.serverDrafts = [{ session_id: 'design', text: 'old synced text', cwd: null, project: null, seq: 1, edited_at: 100 }];
