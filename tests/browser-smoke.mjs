@@ -1637,7 +1637,17 @@ async function polishSection() {
     return { badgeInFold: !!fold?.querySelector('.sf-strip-more'), foldAtEnd: !!fold && Math.abs(fold.getBoundingClientRect().right - line.right) < 1 };
   });
   check('folded, the count is a badge inside the fold button at the far right of the line', folded.badgeInFold && folded.foldAtEnd, folded);
+  // The text's own rectangle, not its box: the box can keep its place while padding or line height moves the glyphs inside it.
+  const leadLine = () => polish.evaluate(() => {
+    const line = document.querySelector('.sf-strip-line'), range = document.createRange(), top = node => node.getBoundingClientRect().top;
+    range.selectNodeContents(line.querySelector('.sf-strip-summary'));
+    return [range.getClientRects()[0].top, top(line.querySelector('.sf-strip-icon svg')), top(line.querySelector('.sf-strip-action')), top(line.querySelector('.sf-strip-fold'))];
+  });
+  const foldedLine = await leadLine();
   await polish.locator('.sf-strip-fold').click();
+  await polish.locator('.sf-strip[data-open=true]').waitFor();
+  const unfoldedLine = await leadLine();
+  check('unfolding leaves the first problem\'s text, icon, action and fold where they were', foldedLine.every((value, i) => Math.abs(value - unfoldedLine[i]) < 0.1), { foldedLine, unfoldedLine });
   const unfolded = await polish.evaluate(() => {
     const items = [...document.querySelectorAll('.sf-strip-item')].filter(item => item.checkVisibility()), boxes = items.map(item => item.getBoundingClientRect());
     const actions = items.map(item => item.querySelector('.sf-strip-action')).filter(Boolean).map(node => Math.round(node.getBoundingClientRect().right));
