@@ -639,7 +639,6 @@ test('the Usage page draws four charts from /usage/history only and toggles spli
   assert.equal($$('.su-xaxis').length, 4, 'every chart has its own time axis, as on the Limits page');
   assert.match($('.su-chart[data-metric="tokens"] .su-total').textContent, /^[\d.]+[KMB]? \/ 7 days$/, 'the total names the period shown');
   assert.match($('.su-chart[data-metric="agents"] .su-total').textContent, /^[\d.]+ mean over 7 days$/, 'a mean is not summed over the period');
-  assert.match(tipText($('.su-chart[data-metric="agents"] .su-legend-item').closest('[data-sf-tip],[title]') ?? $('.su-chart[data-metric="agents"] .su-legend-item')), /on average in this period$/);
   assert.match($('.su-footnote').textContent, /approximate/); assert.doesNotMatch($('.su-footnote').textContent, /No price available/, 'every fixture model is priced');
   const stroke = provider => window.getComputedStyle($(`.su-chart[data-metric="tokens"] [data-series="${provider}"] .su-line`)).stroke;
   const oklch = paint => paint.match(/oklch\([^\s]+\s+([\d.]+)\s+([\d.]+)(?:deg)?\)/)?.slice(1).map(Number) ?? [];
@@ -689,6 +688,41 @@ function fakeFrames(t, reduced) {
   });
   return { frames, run };
 }
+
+test('hovering a legend series dims the others in every chart, a click pins it, and a second click, Escape or another split releases it', async () => {
+  plugin.register(mock.ctx); await render(page());
+  const legend = (metric, series) => $(`.su-chart[data-metric="${metric}"] .su-legend-item[data-series="${series}"]`);
+  const dimmed = node => { const { opacity } = window.getComputedStyle(node); return opacity !== '' && Number(opacity) < 1; };
+  // Which series stay lit across the four charts' drawings and legends, with how many items are dimmed.
+  const lit = () => { const nodes = $$('.su-chart g[data-series], .su-legend-item'), dim = nodes.filter(dimmed); return `${[...new Set(nodes.filter(node => !dim.includes(node)).map(node => node.dataset.series))].join()}/${dim.length}`; };
+  const hover = async (node, on) => act(async () => node.dispatchEvent(new window.MouseEvent(on ? 'pointerover' : 'pointerout', { bubbles: true, relatedTarget: on ? null : document.body })));
+  assert.equal(lit(), 'openai-codex,anthropic/0');
+  assert.equal($$('.su-legend-item').filter(node => node.closest('[data-sf-tip],[title]')).length, 0, 'the legend repeats no total in a tooltip');
+  await hover(legend('cost_usd', 'anthropic'), true);
+  assert.equal(lit(), 'anthropic/8', 'the other provider dims in all four charts and legends');
+  await key($('.su-chart[data-metric="tokens"] .su-plot'), 'End');
+  assert.deepEqual($$('.su-chart[data-metric="tokens"] .su-tip-row[data-series]').map(node => `${node.dataset.series}:${dimmed(node)}`), ['openai-codex:true', 'anthropic:false'], 'the bucket tooltip dims the same series');
+  await key($('.su-chart[data-metric="tokens"] .su-plot'), 'Escape');
+  await hover(legend('cost_usd', 'anthropic'), false);
+  assert.equal(lit(), 'openai-codex,anthropic/0', 'leaving the legend without a click restores every series');
+  await click(legend('tokens', 'openai-codex'));
+  await hover(legend('tokens', 'openai-codex'), false);
+  assert.deepEqual([lit(), $$('.su-legend-item[aria-pressed=true]').map(node => node.dataset.series)], ['openai-codex/8', Array(4).fill('openai-codex')], 'a click keeps the series lit after the pointer leaves');
+  await hover(legend('agents', 'anthropic'), true);
+  assert.equal(lit(), 'anthropic/8', 'hovering another series previews it over the pin');
+  await hover(legend('agents', 'anthropic'), false);
+  assert.equal(lit(), 'openai-codex/8', 'and the pin comes back after');
+  await click(legend('agents', 'openai-codex'));
+  assert.deepEqual([lit(), $$('.su-legend-item[aria-pressed=true]').length], ['openai-codex,anthropic/0', 0], 'clicking the pinned series again releases it');
+  await click(legend('tokens', 'anthropic'));
+  await key(legend('tokens', 'anthropic'), 'Escape');
+  assert.equal(lit(), 'openai-codex,anthropic/0', 'Escape releases the pin');
+  await click(legend('tokens', 'anthropic'));
+  await click(button('Model'));
+  assert.deepEqual([lit().endsWith('/0'), $$('.su-legend-item[aria-pressed=true]').length], [true, 0], 'a provider pin does not carry over to the model split');
+  await click(button('Provider'));
+  assert.equal(lit(), 'openai-codex,anthropic/0', 'nor comes back with the provider split');
+});
 
 test('a usage period change glides all four charts: a longer period widens once it arrives, a shorter one zooms in on the old drawing first', async t => {
   let reduce = false;

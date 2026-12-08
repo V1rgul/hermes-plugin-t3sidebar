@@ -4201,6 +4201,19 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   if (data !== drawn && !(data && drawn && data.days < drawn.days && usageSpan(data) && usageSpan(drawn) && canGlide())) { view = data; setDrawn(data); }
   const [hover, setHover] = useState(null);
   const model = useMemo(() => view ? buildUsageCharts(view, prefs.split, prefs.mode, prefs.peaks) : null, [view, prefs.split, prefs.mode, prefs.peaks]);
+  // A hovered series previews over a pinned one. Another split draws other series, so it drops the pin rather than restoring it on the way back.
+  const [hoveredSeries, setHoveredSeries] = useState(null), [pin, setPin] = useState(null);
+  if (pin && pin.split !== prefs.split) setPin(null);
+  const focusSeries = useMemo(() => ({
+    enter: key => setHoveredSeries(key),
+    leave: key => setHoveredSeries(current => current === key ? null : current),
+    toggle: key => setPin(current => current?.split === prefs.split && current.key === key ? null : { split: prefs.split, key }),
+    release: () => setPin(null),
+  }), [prefs.split]);
+  const seriesKeys = useMemo(() => new Set(model ? model.charts.flatMap(chart => chart.series.map(item => item.key)) : []), [model]);
+  const pinned = pin?.split === prefs.split && seriesKeys.has(pin.key) ? pin.key : null;
+  // A legend item removed under the pointer never reports leaving, so a stale hover must not dim every series.
+  const focused = hoveredSeries !== null && seriesKeys.has(hoveredSeries) ? hoveredSeries : pinned;
   const target = usageSpan(data), shown = usageSpan(view), held = view !== data;
   const targetKey = target ? `${data.days}|${target.start}|${target.end}` : '', shownKey = shown ? `${shown.start}|${shown.end}` : '';
   useLayoutEffect(() => {
@@ -4240,11 +4253,18 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   return h(Fragment, null,
     query.isError ? h(QueryProblem, { query, what: 'Latest usage' }) : null,
     empty ? h(Fragment, null, h(UsageState, null, 'No usage recorded in this period.'), h('div', { className: 'su-axis-row' }, h(AxisRangeControl, { side: 'past', stops: USAGE_RANGE_STOPS, ...range })))
-      : h('div', { className: 'su-charts', ref: charts }, model.charts.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, hover, setHover, range, togglePeaks }))),
+      : h(Fragment, null, focused === null ? null : h('style', null, seriesFocusCss(focused)),
+        h('div', { className: 'su-charts', ref: charts }, model.charts.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, hover, setHover, range, togglePeaks, pinned, focusSeries })))),
     h('p', { className: 'su-footnote' }, 'Per-call timing is reconstructed from message timestamps, so placement within a bucket is approximate. Cost is the API-equivalent price of the same usage, not what a subscription bills. Parallel agents count subagents, not a parent waiting for them or for your answer.',
       view.pricing_missing.length ? ` No price available for: ${view.pricing_missing.join(', ')} (counted as $0).` : ''));
 }
 const VIEW_W = 1000, VIEW_H = 100;
+const cssString = value => `"${String(value).replace(/[\\"\n\r\f]/g, char => char === '\\' || char === '"' ? `\\${char}` : `\\${char.charCodeAt(0).toString(16)} `)}"`;
+// One generated rule dims every other series in all four charts, so hovering a legend item restyles without rendering any chart.
+const seriesFocusCss = key => {
+  const others = `[data-series]:not([data-series=${cssString(key)}])`;
+  return `.su-charts :is(g,.su-dot,.su-peak-line[data-shown=true])${others}{opacity:.18}.su-charts :is(.su-legend-item,.su-tip-row)${others}{opacity:.4}`;
+};
 const bucketX = (index, count) => count > 1 ? index / (count - 1) * VIEW_W : VIEW_W / 2;
 function bucketLabel(model, index) {
   const start = model.buckets[index];
@@ -4260,7 +4280,7 @@ function plotKeys(event, count, setHover) {
 export const periodTotalLabel = days => days === 1 ? '/ day' : Number.isInteger(days) && days > 1 ? `/ ${days} days` : 'total';
 export const periodMeanLabel = days => days === 1 ? 'mean over 24 h' : Number.isInteger(days) && days > 1 ? `mean over ${days} days` : 'mean';
 const PeakGlyph = () => h('svg', { className: 'su-peak-glyph', viewBox: '0 0 16 10', 'aria-hidden': true }, h('path', { d: 'M1,8 C4,8 5,2 8,2 S12,6 15,4' }));
-const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHover, range, togglePeaks }) {
+const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHover, range, togglePeaks, pinned, focusSeries }) {
   const { metric, series, layers, scale, peaks } = chart, count = model.buckets.length, withPeaks = !!(peaks?.shown && peaks.lines.length);
   const hovered = hover !== null && hover < count ? hover : null;
   const pct = hovered === null ? null : bucketX(hovered, count) / VIEW_W * 100;
@@ -4277,8 +4297,10 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
       // Keep the space in the total’s font so it does not look narrower than the space after the slash.
       h('span', { className: 'su-total' }, `${metric.format(chart.total)} `, h('span', { className: 'su-total-label' }, metric.mean ? periodMeanLabel(model.days) : periodTotalLabel(model.days)))),
       sub: h('div', { className: 'su-chart-sub' }, h('span', { className: 'su-yunit' }, metric.mean ? `${metric.unit}, mean per ${model.unit}` : `${metric.unit} / ${model.unit}`),
-      h('div', { className: 'su-legend' }, series.length ? series.map(item => pageTipped(`${item.label}: ${metric.format(item.total)} ${metric.mean ? 'on average' : 'total'} in this period`, h('span', { key: item.key, className: 'su-legend-item', 'data-series': item.key },
-        h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', { className: 'su-legend-label' }, item.label), h('b', null, metric.format(item.total)))))
+      h('div', { className: 'su-legend' }, series.length ? series.map(item => h('button', { key: item.key, type: 'button', className: 'su-legend-item', 'data-series': item.key, 'aria-pressed': pinned === item.key,
+        onPointerEnter: () => focusSeries.enter(item.key), onPointerLeave: () => focusSeries.leave(item.key), onFocus: () => focusSeries.enter(item.key), onBlur: () => focusSeries.leave(item.key),
+        onClick: () => focusSeries.toggle(item.key), onKeyDown: event => { if (event.key === 'Escape') focusSeries.release(); } },
+        h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', { className: 'su-legend-label' }, item.label), h('b', null, metric.format(item.total))))
         : h('span', { className: 'su-muted' }, 'Nothing in this period'),
       series.length && peaks?.lines.length ? pageTipped(`Most ${metric.unit} running at once, per ${model.unit}. Click to show or hide.`,
         h('button', { type: 'button', className: 'su-peak-toggle', 'aria-pressed': peaks.shown, onClick: togglePeaks }, h(PeakGlyph), h('span', { className: 'su-peak-label' }, 'peak'), h('b', null, integerNumber.format(peaks.value)))) : null)),
@@ -4298,7 +4320,7 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
       h('div', { className: 'su-xaxis', 'aria-hidden': true }, model.labelIndexes.map((index, position) => h('span', { key: index, 'data-edge': index === 0 ? 'start' : index === count - 1 ? 'end' : undefined,
         style: { left: `${bucketX(index, count) / VIEW_W * 100}%` } }, model.labels[position]))))
     };
-  }, [chart, model, mode, range, togglePeaks]);
+  }, [chart, model, mode, range, togglePeaks, pinned, focusSeries]);
   return h('section', { className: 'su-chart', 'data-metric': metric.key, 'aria-label': `${metric.title} chart` },
     parts.head, parts.sub,
     h('div', { className: 'su-plot-row' }, parts.yaxis,
@@ -4307,11 +4329,11 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
         parts.svg,
         hovered === null ? null : h(Fragment, null,
           h('div', { className: 'su-cross', style: { left: `${pct}%` } }),
-          layers.map(layer => h('span', { key: layer.key, className: 'su-dot', style: { left: `${pct}%`, bottom: `${layer.upper[hovered] / scale.max * 100}%`, background: model.colors.get(layer.key) } })),
+          layers.map(layer => h('span', { key: layer.key, className: 'su-dot', 'data-series': layer.key, style: { left: `${pct}%`, bottom: `${layer.upper[hovered] / scale.max * 100}%`, background: model.colors.get(layer.key) } })),
           h('div', { className: withPeaks ? 'su-tip su-tip-peaks' : 'su-tip', 'data-side': pct > 60 ? 'left' : 'right', style: pct > 60 ? { right: `calc(${100 - pct}% + 10px)` } : { left: `calc(${pct}% + 10px)` } },
             h('div', { className: 'su-tip-head' }, bucketLabel(model, hovered)),
             withPeaks ? h('div', { className: 'su-tip-cols' }, h('span'), h('span'), h('b', null, 'mean'), h('i', null, 'peak')) : null,
-            series.map(item => h('div', { key: item.key, className: 'su-tip-row' }, h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', null, item.label), h('b', null, metric.format(item.values[hovered])),
+            series.map(item => h('div', { key: item.key, className: 'su-tip-row', 'data-series': item.key }, h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', null, item.label), h('b', null, metric.format(item.values[hovered])),
               withPeaks ? h('i', null, item.peaks ? integerNumber.format(item.peaks[hovered]) : '–') : null)),
             h('div', { className: 'su-tip-row su-tip-total' }, h('span'), h('span', null, 'Total'), h('b', null, metric.format(series.reduce((sum, item) => sum + item.values[hovered], 0))),
               withPeaks ? h('i', null, integerNumber.format(peaks.total[hovered])) : null))))),
@@ -5025,7 +5047,10 @@ ${SEGMENTED_FALLBACK_CSS}
 .su-chart-sub{display:flex;align-items:baseline;gap:4px 16px}.su-chart-sub .su-yunit{flex:none;font-size:11px;color:var(--ui-text-tertiary);white-space:nowrap}.su-chart-sub .su-legend{flex:1 1 auto;justify-content:flex-end}
 .su-sub{font-size:11px;color:var(--ui-text-tertiary)}.su-total{margin-left:auto;font-size:16px;font-weight:500;font-variant-numeric:tabular-nums}
 .su-legend{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;min-height:18px;font-size:11px;color:var(--ui-text-secondary)}
-.su-legend-item{display:inline-flex;align-items:center;gap:5px;min-width:0}.su-legend-item b{font-weight:500;color:var(--ui-text-primary);font-variant-numeric:tabular-nums}
+.su-legend-item{display:inline-flex;align-items:center;gap:5px;min-width:0;margin:-2px -4px;padding:2px 4px;border:0;border-radius:4px;background:none;font:inherit;color:inherit;cursor:pointer}.su-legend-item b{font-weight:500;color:var(--ui-text-primary);font-variant-numeric:tabular-nums}
+.su-legend-item:last-child{margin-right:0}.su-legend-item[aria-pressed=true]{background:color-mix(in srgb,var(--ui-text-primary) 10%,transparent)}.su-legend-item:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.su-charts :is(g,.su-legend-item)[data-series]{transition:opacity 120ms ease-out}
+@media (prefers-reduced-motion: reduce){.su-charts :is(g,.su-legend-item)[data-series]{transition:none}}
 .su-swatch{display:inline-block;width:8px;height:8px;border-radius:2px;flex-shrink:0}
 .su-plot-row{display:grid;grid-template-columns:56px minmax(0,1fr);margin-top:6px}
 .su-yaxis,.su-plot{position:relative;height:128px}.su-yaxis-tall,.su-plot-tall{height:200px}

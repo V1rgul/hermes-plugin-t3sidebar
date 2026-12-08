@@ -77,6 +77,10 @@ test('inspecting a usage bucket redraws only the four overlays, and a fetch with
   assert.equal($$('.su-cross').length, 0);
   assert.equal($$('.su-tip').length, 0);
   reset();
+  const item = $('.su-chart[data-metric="cost_usd"] .su-legend-item');
+  for (const type of ['pointerover', 'pointerout']) await act(async () => item.dispatchEvent(new window.MouseEvent(type, { bubbles: true, relatedTarget: type === 'pointerout' ? document.body : null })));
+  assert.equal(count('UsageChart'), 0, 'hovering a legend series dims the others without drawing any chart again');
+  reset();
   let release;
   mock.control.usageGate = new Promise(resolve => { release = resolve; });
   await act(async () => $('.su-refresh').click());
