@@ -10,7 +10,7 @@ Four charts on one time axis: tokens, API-equivalent cost, user messages and par
 
 - **Periods:** 24 h in ten-minute buckets; 7, 30 and 90 days in hourly, six-hour and daily buckets from local midnight. Each period ends with the bucket in progress. Bars show the amount in each bucket, not a rate.
 - **Split** draws one series per provider or per model; **Mode** stacks them or draws each from zero.
-- **Focus:** hovering a legend item dims every other series in all four charts and their tooltips; clicking it keeps that series lit until it is clicked again, Escape is pressed or the split changes.
+- **Focus:** hovering a legend item dims every other series in all four charts and their tooltips. Clicking legend items keeps those series lit together, to compare several; a second click releases one, Escape or another split releases them all.
 - **Timing is approximate.** Hermes stores token totals per session and model, not per call, so each total is spread over the calls that produced it. Totals are exact; their placement in time is not.
 - **Cost** is the list price of the matching API, including subscription traffic that Hermes records as $0. Models without a known price count as $0 and are named under the charts.
 - **User messages** counts only messages typed by a person: cron, internal and subagent sessions, and notifications Hermes injects, are excluded.
