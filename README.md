@@ -83,13 +83,11 @@
 
 ### Settings
 
-- Snooze preset time
-- Working indicator: Normal or Detailed
-- Pinned sessions: 1 or 2 lines
-- Show token counts
-- Done/Input sound: T3 Code's or one of Desktop's presets, played when a session shows Done or Input
+- Session cards: Working indicator (Normal or Detailed), Pinned sessions (1 or 2 lines), Show token counts
+- Snooze: preset time
+- Sound: Done/Input sound, T3 Code's or one of Desktop's presets, played when a session shows Done or Input
 
-![Plugin settings page in Desktop's Settings, under Plugins: Snooze preset time field with alarm-clock picker, Working indicator Normal or Detailed, Pinned sessions 1 or 2 lines, Show token counts switch, Done/Input sound picker](docs/images/settings.png)
+![Plugin settings page in Desktop's Settings, under Plugins, in three groups with an icon each: Session cards (Working indicator Normal or Detailed with the dashed and solid rings, Pinned sessions 1 or 2 lines with a card glyph, Show token counts switch), Snooze (preset time field with alarm-clock picker) and Sound (Done/Input sound picker)](docs/images/settings.png)
 
 ## Install
 

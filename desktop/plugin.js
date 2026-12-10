@@ -1684,6 +1684,7 @@ const BUNDLED_ICONS = {
   Alarm: ['M5 13a7 7 0 1 0 14 0a7 7 0 1 0 -14 0', 'M12 10l0 3l2 0', 'M7 4l-2.75 2', 'M17 4l2.75 2'],
   AlarmOff: ['M7.587 7.566a7 7 0 1 0 9.833 9.864m1.35 -2.645a7 7 0 0 0 -8.536 -8.56', 'M12 12v1h1', 'M5.261 5.265l-1.011 .735', 'M17 4l2.75 2', 'M3 3l18 18'],
   AlarmSnooze: ['M5 13a7 7 0 1 0 14 0a7 7 0 1 0 -14 0', 'M10 11h4l-4 4h4', 'M7 4l-2.75 2', 'M17 4l2.75 2'],
+  LayoutList: ['M4 6a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2l0 -2', 'M4 16a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v2a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2l0 -2'],
   // Lucide v1.59.0 unfold-horizontal (ISC), split to form one glyph across two buttons.
   UnfoldLeft: ['M19 12H7', 'm10 9-3 3 3 3'],
   UnfoldRight: ['M5 12h12', 'm14 15 3-3-3-3'],
@@ -1964,34 +1965,68 @@ function Settings({ ctx, sound = null }) {
   const saveTokens = on => savePreference('show-tokens', SHOW_TOKENS_KEY, on, 'The token count setting was not saved.', setTokensError);
   const saveSound = id => { if (!validCompletionSound(id)) return; savePreference('completion-sound', COMPLETION_SOUND_KEY, id, 'The completion sound setting was not saved.', setSoundError); void sound?.play(id); };
   const playing = useSyncExternalStore(sound?.subscribe ?? noSubscription, sound?.playing ?? notPlaying);
-  // Desktop supplies the settings page title and gutters.
-  return h('div', null, h('style', null, SETTINGS_CSS), h(sdk.ListRow ?? SettingsRow, {
-    title: 'Snooze preset time',
-    description: '+1 day, Monday and +1 week wake at this local time. Existing snoozes keep their time.',
-    action: h(sdk.Input, { type: 'time', step: 60, value: presetTime, className: 'sf-snooze-time', 'aria-label': 'Snooze preset time', 'aria-invalid': error ? true : undefined, onChange: event => save(event.target.value) }),
-    below: error ? h('div', { role: 'alert', className: 'mt-1.5 text-xs text-destructive' }, error) : null
-  }), h(sdk.ListRow ?? SettingsRow, {
-    title: 'Working indicator',
-    description: 'Detailed: solid circle while the agent itself works, dashed when only subagents or a background command run, and +N running subagents. Normal: the plain dashed circle.',
-    action: h(Segmented, { label: 'Working indicator', showLabel: false, options: [{ id: false, label: 'Normal' }, { id: true, label: 'Detailed' }], value: workingDetails, onChange: saveDetails }),
-    below: detailsError ? h('div', { role: 'alert', className: 'mt-1.5 text-xs text-destructive' }, detailsError) : null
-  }), h(sdk.ListRow ?? SettingsRow, {
-    title: 'Pinned sessions',
-    description: 'Height of pinned session cards. One line drops the project name and provider and puts the title beside the tokens and status.',
-    action: h(Segmented, { label: 'Pinned sessions', showLabel: false, options: [{ id: 1, label: '1 line' }, { id: 2, label: '2 lines' }], value: pinnedLines, onChange: saveLines }),
-    below: linesError ? h('div', { role: 'alert', className: 'mt-1.5 text-xs text-destructive' }, linesError) : null
-  }), h(sdk.ToggleRow ?? SettingsToggleRow, {
-    label: 'Show token counts',
-    description: 'Show total input and output tokens on session cards.',
-    checked: showTokens, onChange: saveTokens,
-    below: tokensError ? h('div', { role: 'alert', className: 'mt-1.5 text-xs text-destructive' }, tokensError) : null
-  }), h(sdk.ListRow ?? SettingsRow, {
-    title: 'Done/Input sound',
-    description: 'Desktop’s Completion Sound plays at every turn end, including when the agent hands work to subagents or waits for a background command while the session is still Working. This one waits for Done or Input.',
-    action: h(SoundPicker, { value: completionSound, onChange: saveSound, onPlay: sound ? id => void sound.play(id) : null, playing }),
-    below: soundError ? h('div', { role: 'alert', className: 'mt-1.5 text-xs text-destructive' }, soundError) : null
-  }), h(NativeSoundStatus, { off: completionSound === 'none' }));
+  const portal = usePortalShell();
+  const failure = message => message ? h('div', { role: 'alert', className: 'mt-1.5 text-xs text-destructive' }, message) : null;
+  // Desktop supplies the settings page title and gutters; the redesign spaces its sections through this native wrapper.
+  return h('div', { className: portal ? 'global-settings-overview' : undefined }, h('style', null, SETTINGS_CSS),
+    h(SettingsGroup, { portal, title: 'Session cards', icon: SETTINGS_GROUP_ICONS.cards },
+      h(sdk.ListRow ?? SettingsRow, {
+        title: 'Working indicator',
+        description: 'Detailed: solid circle while the agent itself works, dashed when only subagents or a background command run, and +N running subagents. Normal: the plain dashed circle.',
+        action: h(Segmented, { label: 'Working indicator', showLabel: false, options: [{ id: false, label: 'Normal', icon: WorkingNormalChoice }, { id: true, label: 'Detailed', icon: WorkingDetailedChoice }], value: workingDetails, onChange: saveDetails }),
+        below: failure(detailsError)
+      }), h(sdk.ListRow ?? SettingsRow, {
+        title: 'Pinned sessions',
+        description: 'Height of pinned session cards. One line drops the project name and provider and puts the title beside the tokens and status.',
+        action: h(Segmented, { label: 'Pinned sessions', showLabel: false, options: [{ id: 1, label: '1 line', icon: OneLineChoice }, { id: 2, label: '2 lines', icon: TwoLinesChoice }], value: pinnedLines, onChange: saveLines }),
+        below: failure(linesError)
+      }), h(sdk.ToggleRow ?? SettingsToggleRow, {
+        label: 'Show token counts',
+        description: 'Show total input and output tokens on session cards.',
+        checked: showTokens, onChange: saveTokens,
+        below: failure(tokensError)
+      })),
+    h(SettingsGroup, { portal, title: 'Snooze', icon: SETTINGS_GROUP_ICONS.snooze },
+      h(sdk.ListRow ?? SettingsRow, {
+        title: 'Snooze preset time',
+        description: '+1 day, Monday and +1 week wake at this local time. Existing snoozes keep their time.',
+        action: h(sdk.Input, { type: 'time', step: 60, value: presetTime, className: 'sf-snooze-time', 'aria-label': 'Snooze preset time', 'aria-invalid': error ? true : undefined, onChange: event => save(event.target.value) }),
+        below: failure(error)
+      })),
+    h(SettingsGroup, { portal, title: 'Sound', icon: SETTINGS_GROUP_ICONS.sound },
+      // One card child, so the redesigned card draws no divider between the row and its Desktop-sound status line.
+      h('div', null, h(sdk.ListRow ?? SettingsRow, {
+        title: 'Done/Input sound',
+        description: 'Desktop’s Completion Sound plays at every turn end, including when the agent hands work to subagents or waits for a background command while the session is still Working. This one waits for Done or Input.',
+        action: h(SoundPicker, { value: completionSound, onChange: saveSound, onPlay: sound ? id => void sound.play(id) : null, playing }),
+        below: failure(soundError)
+      }), h(NativeSoundStatus, { off: completionSound === 'none' }))));
 }
+// Group icons follow the shell: Tabler in classic, Desktop's own Pixelarticons glyph in the redesign, like the SDK's icons.
+const SETTINGS_GROUP_ICONS = { cards: ['LayoutList', 'list-box', '▤'], snooze: ['AlarmSnooze', 'clock', '◷'], sound: ['Bell', 'bell', '♪'] };
+const usePortalShell = () => typeof sdk.usePortalShell === 'function' ? sdk.usePortalShell() : false;
+function groupIcon([name, pixel, fallback], portal) {
+  return portal && typeof sdk.PixelIcon === 'function' ? h(sdk.PixelIcon, { name: pixel, width: 16, height: 16 }) : icon(name, fallback);
+}
+// Desktop draws headings and cards only in the redesign (SettingsGroup/SettingsCard, not in the SDK), so the plugin uses their classes there and classic's own icon heading (SectionHeading) and bordered card elsewhere.
+function SettingsGroup({ portal, title, icon: glyph, children }) {
+  const mark = h('span', { className: 'sf-settings-mark text-muted-foreground', 'aria-hidden': true }, groupIcon(glyph, portal));
+  if (portal) {
+    return h('section', { className: 'portal-section global-settings-section', 'data-slot': 'portal-section', 'aria-label': title },
+      h('div', { className: 'portal-section-head global-settings-section-head', 'data-slot': 'portal-section-head' }, h('h3', { className: 'sf-settings-heading' }, mark, title)),
+      h('div', { className: 'portal-card global-settings-card', 'data-slot': 'portal-card' }, children));
+  }
+  return h('section', { className: 'mb-6', 'aria-label': title },
+    h('h3', { className: 'sf-settings-heading mb-2.5 pt-2 text-[length:var(--conversation-text-font-size)] font-medium' }, mark, title),
+    h('div', { className: 'sf-settings-card rounded-lg border border-border/60 px-3' }, children));
+}
+// Each choice shows what it draws: the sidebar's own Working glyphs, and a card one or two lines tall.
+const choiceGlyph = (paths, extra = null) => ({ className }) => h(Fragment, null,
+  h('svg', { className, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, paths.map(d => h('path', { key: d, d }))), extra);
+const WorkingNormalChoice = choiceGlyph(STATUS_ICONS.working);
+const WorkingDetailedChoice = choiceGlyph(STATUS_ICONS.agent, h('span', { className: 'sf-choice-count', 'aria-hidden': true }, '+2'));
+const OneLineChoice = choiceGlyph(['M5 8h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2', 'M7 12h10']);
+const TwoLinesChoice = choiceGlyph(['M5 5h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2', 'M7 10h10', 'M7 14h6']);
 const noSubscription = () => () => {}, notPlaying = () => false;
 // Radix selects on mouse pointerup or touch click; guard the wrapper even when the preview button is disabled, without moving focus off the item.
 const stopRowEvent = event => event.stopPropagation();
@@ -2067,6 +2102,12 @@ const SETTINGS_CSS = `${SEGMENTED_FALLBACK_CSS}
 .sf-sound-select{min-width:14rem;padding:4px 8px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:transparent;color:inherit;font-size:12px}
 /* Tucked under the row's own 12px bottom padding. */
 .sf-native-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:-4px;padding-bottom:12px}
+.sf-settings-heading{display:flex;align-items:center;gap:8px}
+.sf-settings-mark{display:inline-flex;flex:none}
+.sf-settings-mark svg{width:16px;height:16px}
+/* Classic card rows are divided in the card's own border colour. */
+.sf-settings-card>*+*{border-top:1px solid;border-top-color:inherit}
+.sf-choice-count{margin-left:-2px}
 .sf-native-hint{font-size:12px;color:var(--ui-text-tertiary)}
 .sf-native-hint[data-state=warn]{color:var(--ui-orange,#db704b)}
 .sf-native-hint[data-state=ok]{color:var(--ui-green,#1f8a65)}
@@ -4046,11 +4087,11 @@ export function UsagePage({ ctx, view = 'usage' }) {
   return h(ScopedUsagePage, { key: JSON.stringify(usageScopeKey(scope)), ctx, scope, view: view === 'limits' ? 'limits' : 'usage' });
 }
 function Segmented({ label, options, value, onChange, showLabel = true, sizing, className = '' }) {
-  const items = options.map(option => ({ id: String(option.id), label: option.label }));
+  const items = options.map(option => ({ id: String(option.id), label: option.label, icon: option.icon }));
   const pick = id => { const option = options.find(item => String(item.id) === id); if (option) onChange(option.id); };
   const control = typeof sdk.SegmentedControl === 'function'
     ? h(sdk.SegmentedControl, { options: items, value: String(value), onChange: pick, sizing })
-    : h('div', { className: 'su-seg' }, items.map(item => h('button', { key: item.id, type: 'button', 'aria-pressed': item.id === String(value), onClick: () => pick(item.id) }, item.label)));
+    : h('div', { className: 'su-seg' }, items.map(item => h('button', { key: item.id, type: 'button', 'aria-pressed': item.id === String(value), onClick: () => pick(item.id) }, item.icon ? h(item.icon, { className: 'size-3' }) : null, item.label)));
   return h('div', { className: `su-control ${className}`.trim(), role: 'group', 'aria-label': label }, showLabel ? h('span', { className: 'su-control-label', 'aria-hidden': true }, label) : null, control);
 }
 // Hermes issues a fresh idempotency key per Codex redemption, so retrying an unanswered request can spend a second credit.

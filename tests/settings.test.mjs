@@ -17,8 +17,10 @@ const button = label => [...document.querySelectorAll('button')].find(node => no
 // Monday shares a preset with tomorrow on Sunday and with next week on Monday.
 const dayChoice = pattern => [...document.querySelectorAll('button')].find(node => pattern.test(node.getAttribute('aria-label') || ''));
 const tomorrowAt = time => dayChoice(new RegExp(`^Tomorrow(, Monday)? at ${time}$`)), weekAt = time => dayChoice(new RegExp(`^(In 1 week|Monday, in 1 week) at ${time}$`));
-const pressed = group => $(`[role=group][aria-label="${group}"] button[aria-pressed=true]`)?.textContent ?? null;
-const option = (group, label) => [...document.querySelectorAll(`[role=group][aria-label="${group}"] button`)].find(node => node.textContent === label);
+// A choice's visible name, without its decorative glyph.
+const named = node => [...node.childNodes].filter(child => !(child.nodeType === 1 && child.getAttribute('aria-hidden'))).map(child => child.textContent).join('');
+const pressed = group => { const node = $(`[role=group][aria-label="${group}"] button[aria-pressed=true]`); return node ? named(node) : null; };
+const option = (group, label) => [...document.querySelectorAll(`[role=group][aria-label="${group}"] button`)].find(node => named(node) === label);
 async function click(node) { assert.ok(node); await act(async () => node.click()); await tick(); }
 async function input(node, value) {
 	await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(node, value); node.dispatchEvent(new Event('input', { bubbles: true })); });
@@ -244,4 +246,33 @@ test('the settings page has no Experimental section and asks the backend for no 
 	assert.equal($('section.sf-experimental'), null);
 	assert.doesNotMatch(document.body.textContent, /Experimental|Banked reset expiries/);
 	assert.deepEqual(mock.calls.filter(call => String(call[1]).startsWith('/settings')), []);
+});
+
+test('settings sit in Session cards, Snooze and Sound groups whose headings and cards follow the Desktop shell', async () => {
+	const page = () => [...document.querySelectorAll('section[aria-label]')].filter(section => section.querySelector('.sf-settings-heading')).map(section => ({
+		title: section.querySelector('h3').textContent,
+		icon: section.querySelector('h3 svg')?.dataset.pixelIcon ? 'pixel' : section.querySelector('h3 svg[data-icon]') ? 'tabler' : null,
+		card: section.querySelector('.portal-card.global-settings-card') ? 'redesign' : section.querySelector('.sf-settings-card') ? 'classic' : null,
+		settings: [...section.querySelectorAll('[role=group][aria-label], [role=switch], input[aria-label], [aria-label="Done/Input sound"]')].map(node => node.getAttribute('aria-label'))
+	}));
+	const groups = { 'Session cards': ['Working indicator', 'Pinned sessions', 'Show token counts'], Snooze: ['Snooze preset time'], Sound: ['Done/Input sound'] };
+	plugin.register(mock.ctx); await render();
+	assert.deepEqual(page(), Object.entries(groups).map(([title, settings]) => ({ title, icon: 'tabler', card: 'classic', settings })));
+	assert.ok($('section[aria-label="Sound"] .sf-settings-card').contains(button('Go to setting')), "the Desktop-sound status stays in the Sound card");
+	await act(async () => root.unmount());
+	mock.control.portal = true; await render();
+	assert.deepEqual(page(), Object.entries(groups).map(([title, settings]) => ({ title, icon: 'pixel', card: 'redesign', settings })));
+	assert.equal($('section[aria-label="Sound"] .global-settings-card').children.length, 1, 'one card child: no divider between the sound row and its status line');
+});
+
+test('each Working indicator choice draws the glyph session cards show in that mode', async () => {
+	mock.control.live.find(item => item.id === 'runtime-worker').running_subagents = 2;
+	plugin.register(mock.ctx); await render();
+	const paths = node => [...node.querySelectorAll('path')].map(path => path.getAttribute('d'));
+	const glyph = label => paths(option('Working indicator', label).querySelector('svg'));
+	const card = () => paths($('[data-session-id="root"] .sf-status svg'));
+	assert.deepEqual(glyph('Normal'), card());
+	await click(option('Working indicator', 'Detailed'));
+	assert.deepEqual(glyph('Detailed'), card());
+	assert.notDeepEqual(glyph('Normal'), glyph('Detailed'));
 });

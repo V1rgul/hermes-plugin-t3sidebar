@@ -556,8 +556,11 @@ export function TooltipContent({ side = 'top', children }) {
 }
 // Desktop's SegmentedControl requires string IDs.
 export function SegmentedControl({ options, value, onChange, className, disabled = false }) {
-  return h('div', { className: `mock-segmented ${className || ''}`.trim() }, options.map(({ id, label }) => h('button', { key: id, type: 'button', 'aria-pressed': value === id, disabled, onClick: () => onChange(id) }, label)));
+  return h('div', { className: `mock-segmented ${className || ''}`.trim() }, options.map(({ id, label, icon: Icon }) => h('button', { key: id, type: 'button', 'aria-pressed': value === id, disabled, onClick: () => onChange(id) }, Icon ? h(Icon, { className: 'size-3' }) : null, label)));
 }
+// Desktop's redesign switch; tests set `control.portal` before rendering.
+export function usePortalShell() { return control.portal === true; }
+export function PixelIcon({ name, ...props }) { return h('svg', { ...props, 'data-pixel-icon': name, 'aria-hidden': true }); }
 export function Input({ size, prefix, suffix, containerClassName, ...props }) { return h('input', props); }
 export function ListRow({ title, description, action, below }) { return h('div', { 'data-list-row': true }, h('div', null, h('span', null, title), description ? h('div', null, description) : null, below), action ? h('div', null, action) : null); }
 export function ToggleRow({ label, description, checked, disabled, onChange, below }) {
@@ -647,6 +650,7 @@ export const icons = Object.fromEntries(Object.entries({
   ListFilter: 'M4 5h16M7 12h10M10 19h4', ChevronUp: 'M6 15l6-6 6 6', ChevronDown: 'M6 9l6 6 6-6', ChevronRight: 'M9 6l6 6-6 6',
   HelpCircle: 'M12 8v5M12 16v1M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0', LoaderCircle: 'M20 12a8 8 0 1 1-8-8',
   Clock: 'M12 7v5l3 2M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
+  Bell: 'M10 5a2 2 0 1 1 4 0a7 7 0 0 1 4 6v3a4 4 0 0 0 2 3H4a4 4 0 0 0 2-3v-3a7 7 0 0 1 4-6M9 17v1a3 3 0 0 0 6 0v-1',
   Sun: 'M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2',
   Pin: 'M9 3h6l-1 6 4 4H6l4-4-1-6M12 13v8',
   MessageSquare: 'M4 4h16v12H9l-5 4V4', Undo2: 'M3 10l5-5M3 10l5 5M3 10h11a6 6 0 0 1 0 12',

@@ -42,13 +42,16 @@ Sending a prompt to a snoozed or parked session (a steer sent during a turn coun
 
 ## Settings
 
-In Desktop's Settings, under Plugins:
+In Desktop's Settings, under Plugins, in three groups. Their headings carry an icon that follows Desktop's interface (Tabler in the classic one, Pixelarticons in the redesign), and the rows sit in Desktop's own cards; each Working indicator and Pinned sessions choice shows the glyph or card height it gives.
 
-- **Snooze preset time** (09:00 by default): the time of day used by +1 day, Monday and +1 week.
-- **Working indicator**: **Detailed** makes the circle solid while the session's own turn runs, dashed while only subagents or a background command keep it busy, and adds the number of running subagents.
-- **Pinned sessions**: 2 lines (default) or 1 line per pinned card.
-- **Show token counts** (on by default).
-- **Done/Input sound** (None by default): plays when a card newly shows Done or Input. Desktop's own Completion Sound plays at every turn end, including while subagents still work; the row says whether it is also on and links to it. Desktop's **Mute interface sounds** also mutes this sound.
+- Session cards
+  - **Working indicator**: **Detailed** makes the circle solid while the session's own turn runs, dashed while only subagents or a background command keep it busy, and adds the number of running subagents.
+  - **Pinned sessions**: 2 lines (default) or 1 line per pinned card.
+  - **Show token counts** (on by default).
+- Snooze
+  - **Snooze preset time** (09:00 by default): the time of day used by +1 day, Monday and +1 week.
+- Sound
+  - **Done/Input sound** (None by default): plays when a card newly shows Done or Input. Desktop's own Completion Sound plays at every turn end, including while subagents still work; the row says whether it is also on and links to it. Desktop's **Mute interface sounds** also mutes this sound.
 
 Card geometry can be themed with three CSS variables: `--sf-card-content` (40px), `--sf-card-padding` (6px) and `--sf-card-margin` (1px).
 
