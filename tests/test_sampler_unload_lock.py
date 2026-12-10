@@ -35,7 +35,7 @@ class SamplerUnloadLock(unittest.TestCase):
 		self.entered, self.release = threading.Event(), threading.Event()
 		self.samplers, self.contexts = [], []
 		self.addCleanup(self.stop_samplers)
-		self.store = SimpleNamespace(record=lambda readings, checked_at: 0, write_status=lambda status: None)
+		self.store = SimpleNamespace(record=lambda readings, checked_at: 0, write_status=lambda status: None, read_status=lambda: None)
 		self.key = (limits.os.getpid(), limits._home_key(home))
 
 	def stop_samplers(self):

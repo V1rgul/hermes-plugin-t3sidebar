@@ -759,6 +759,21 @@ class SamplerTests(unittest.TestCase):
 		status = self.store.read_status()
 		self.assertEqual((status["interval_s"], status["started_at"]), (60, NOW))
 
+	def test_a_restarted_sampler_waits_out_the_persisted_interval_before_its_first_poll(self):
+		def first_wait():
+			waits, sampler = [], self.sampler(lambda: [], interval_s=300, first_delay_s=5)
+			sampler._loop(SimpleNamespace(wait=lambda delay: waits.append(delay) or True))
+			return waits[0], sampler.status()
+		self.assertEqual(first_wait()[0], 5, "no previous run")
+		for last_run_at, expected in ((NOW - 100, 200), (NOW - 299, 5), (NOW - 1000, 5), (NOW + 1000, 300)):
+			with self.subTest(last_run_at=last_run_at - NOW):
+				self.store.write_status({"interval_s": 300, "started_at": NOW - 2000, "last_run_at": last_run_at, "last_error": "collector_failed:ValueError"})
+				wait, status = first_wait()
+				self.assertEqual(wait, expected)
+				self.assertEqual((status["last_run_at"], status["last_error"]), (last_run_at, "collector_failed:ValueError"))
+		with patch.object(self.store, "read_status", side_effect=sqlite3.OperationalError("locked")):
+			self.assertEqual(first_wait()[0], 5, "unreadable status")
+
 	def test_run_once_reports_safe_error_classes(self):
 		def broken():
 			raise ValueError("token=abc")

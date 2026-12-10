@@ -1588,8 +1588,24 @@ class LimitsSampler:
 			if self._registry_key is not None and _REGISTRY.get(self._registry_key) is self:
 				del _REGISTRY[self._registry_key]
 
+	def _first_delay(self):
+		"""A plugin reload restarts this thread, so resume the cadence persisted by the previous one instead of polling again within seconds."""
+		try:
+			status = self.store.read_status() or {}
+		except Exception:
+			# Polling early is harmless; letting this kill the thread would stop the history altogether.
+			status = {}
+		last_run_at = _finite(status.get("last_run_at"))
+		if last_run_at is None:
+			return self.first_delay_s
+		if self.last_run_at is None:
+			# Until this thread polls, report the previous one's result rather than "no sample yet".
+			self.last_run_at, self.last_error = last_run_at, _status_error(status.get("last_error"))
+		# Cap at one interval so a clock stepped backwards cannot postpone the poll.
+		return max(self.first_delay_s, min(self.interval_s, last_run_at + self.interval_s - float(self.clock())))
+
 	def _loop(self, stop):
-		delay = self.first_delay_s
+		delay = self._first_delay()
 		while not stop.wait(delay):
 			began = time.monotonic()
 			try:
