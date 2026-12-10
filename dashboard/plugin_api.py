@@ -454,7 +454,8 @@ def running_subagent_count(records):
 	return sum(row["status"] == "running" for row in records)
 
 
-def standalone_subagent_count(server, row, snapshot, db, home):
+def standalone_subagents(server, row, snapshot, db, home):
+	"""The parent's subagent records, or None when they are unknown or the snapshot went stale."""
 	# A replaced runtime must not lend its children to a stale exact-home snapshot.
 	try:
 		from gateway.session_ancillary import subagent_records
@@ -481,10 +482,12 @@ def standalone_subagent_count(server, row, snapshot, db, home):
 		if owner_db is None:
 			return None
 		# Lineage reads can wait for token flushing; release the registry lock and keep the original DB handle for native fallback ownership.
-		count = running_subagent_count(subagent_records(parent, session_id=row["session_key"],
-			session_db=owner_db, route=row["id"], include_fallback_evicted=True))
+		records = subagent_records(parent, session_id=row["session_key"],
+			session_db=owner_db, route=row["id"], include_fallback_evicted=True)
+		if running_subagent_count(records) is None:
+			return None
 		with server._sessions_lock:
-			return count if admitted_db() is owner_db else None
+			return records if admitted_db() is owner_db else None
 	except Exception as exc:
 		log.debug("Running subagent count unavailable (%s)", type(exc).__name__)
 		return None
@@ -563,6 +566,47 @@ def runtime_compacting(session, agent):
 	provenance = getattr(agent, "_last_activity_provenance", None)
 	return (getattr(provenance, "value", provenance) == "agent.compression"
 		and getattr(agent, "_last_activity_desc", None) in _COMPACTION_RUNNING)
+
+
+# Hermes publishes no retry state, so this reads the agent's activity line as runtime_compacting does. compute_error_backoff and the auto-recovery ladder write their wait notice there when a provider retry wait starts, and interruptible_backoff_sleep rewrites it every 30 s with its label (invalid responses, such as quota errors returned as HTTP 200, get only that heartbeat). Other writers can overwrite it mid-wait, such as a background subagent's heartbeat on its parent, which only hides a pause. A slow response ("⏳ waiting on <model> — …") is a live request, not a wait, and does not match.
+_RETRY_WAIT = re.compile(r"⏳ .* retrying (?:automatically )?in \d+s \((?:attempt|cycle) \d+/\d+\)|(?:(?:error )?retry backoff|auto-recovery wait) \(\d+/\d+\), \d+s remaining")
+
+
+def retry_waiting(agent):
+	desc = getattr(agent, "_last_activity_desc", None)
+	return isinstance(desc, str) and _RETRY_WAIT.match(desc) is not None
+
+
+def runtime_retry(parent, main_turn, children, awaiting):
+	"""Retry-wait facts for one runtime row, None where unknown.
+
+	``children`` are the agents of its running subagents. The session is paused only when no agent can progress before a retry: each agent with work is in a retry wait or only waits for its own subagents, at least one is in a retry wait, and no background command will report back. One waiting child among working agents does not pause it."""
+	if main_turn and parent is None or children is None or any(agent is None for agent in children):
+		main = None if main_turn and parent is None else bool(main_turn) and retry_waiting(parent)
+		return {"retrying_main": main, "retrying_subagents": None, "retry_paused": None}
+	agents = [(agent, retry_waiting(agent)) for agent in ([parent] if main_turn else []) + children]
+	main = bool(main_turn) and agents[0][1]
+	subagents = sum(waiting for _, waiting in agents[1 if main_turn else 0:])
+	# Concurrent tool batches join their names, so an exact match means the agent runs delegate_task alone; its list, steer and stop actions return within a poll, so in practice this is the join on its subagents.
+	paused = any(waiting for _, waiting in agents) and all(waiting or getattr(agent, "_current_tool", None) == "delegate_task" for agent, waiting in agents)
+	if paused and awaiting is not False:
+		paused = None if awaiting is None else False
+	return {"retrying_main": main, "retrying_subagents": subagents, "retry_paused": paused}
+
+
+def running_children(records, agent_of=lambda record: record.get("agent")):
+	"""Agents of the running subagent records; None when the records are unknown."""
+	if running_subagent_count(records) is None:
+		return None
+	return [agent_of(record) for record in records if record["status"] == "running"]
+
+
+def registered_agent(record):
+	"""The native subagent projection omits live objects; Hermes's registry keys them by subagent_id."""
+	from agent.subagents import registry
+
+	with registry._active_subagents_lock:
+		return (registry._active_subagents.get(record.get("subagent_id")) or {}).get("agent")
 
 
 def runtime_turn_started_at(session):
@@ -739,12 +783,15 @@ def standalone_runtime(request, profile, actor):
 			item["turn_started_at"] = turn_starts.get(identity) or compaction_started_at
 			item["awaiting_processes"] = awaiting.get(identity)
 			item["compacting"] = compacting.get(identity, False)
-			item["running_subagents"] = standalone_subagent_count(server, row,
-				parents[identity], db, home)
+			subagents = standalone_subagents(server, row, parents[identity], db, home)
+			item["running_subagents"] = running_subagent_count(subagents)
 			session, parent = parents[identity]
+			retry = runtime_retry(parent, row["status"] != "idle", running_children(subagents), item["awaiting_processes"])
 			with server._sessions_lock:
-				valid = (admitted(row["id"], session, parent, row["session_key"])
-					and runtime_session_facts(session) == captured)
+				current = admitted(row["id"], session, parent, row["session_key"])
+				valid = current and runtime_session_facts(session) == captured
+			# A replaced agent must not lend its retry wait to this row.
+			item.update(retry if current else dict.fromkeys(retry))
 			item.update(metadata if valid else {"cwd": None, "project": None, "provider": None})
 			# Native legacy previews can include unsent prompts.
 			visible.append({**item, "preview": "", "source": source.strip().lower()})
@@ -799,11 +846,11 @@ def authority_activity(authority, ref, owed, db_path):
 
 	found = locked_projection(authority, authority.sessions[ref.session_id], ref, owners)
 	if found is None:
-		return None, None
+		return None, None, None
 	keys, ids, target, agent = found
 	compacting = agent is not None and runtime_compacting({}, agent)
 	if owed is None:
-		return None, compacting
+		return None, compacting, agent
 	def owns():
 		return any(key in keys and owner in ids for key, owner in owed)
 
@@ -812,7 +859,7 @@ def authority_activity(authority, ref, owed, db_path):
 		with native_store.NativeStore(db_path) as db:
 			lineage = set(db.compression_lineage(target))
 		keys, ids = keys | lineage, ids | lineage
-	return owns(), compacting
+	return owns(), compacting, agent
 
 
 async def native_runtime(request, profile):
@@ -848,6 +895,7 @@ async def native_runtime(request, profile):
 	# Worker reads outlive cancellation; parallel rows would need cancellation-safe draining and tie up more executor threads per request.
 	for row in value["sessions"]:
 		row["running_subagents"] = row["awaiting_processes"] = row["compacting"] = None
+		row.update(retrying_main=None, retrying_subagents=None, retry_paused=None)
 		# Authority rows omit the turn start; Desktop uses the hook-recorded time.
 		row["turn_started_at"] = None
 		try:
@@ -856,7 +904,8 @@ async def native_runtime(request, profile):
 			ref = SessionRef(reader.profile_id, row["id"])
 			projection = await read(connection, ref, {"session_id": row["id"], "profile": profile}, kind="subagents")
 			row["running_subagents"] = running_subagent_count(projection.get("subagents"))
-			row["awaiting_processes"], row["compacting"] = await asyncio.to_thread(authority_activity, authority, ref, owed, db_path)
+			row["awaiting_processes"], row["compacting"], parent = await asyncio.to_thread(authority_activity, authority, ref, owed, db_path)
+			row.update(runtime_retry(parent, row.get("status") != "idle", running_children(projection.get("subagents"), registered_agent), row["awaiting_processes"]))
 		except Exception as exc:
 			log.debug("Runtime projection unavailable (%s)", type(exc).__name__)
 	return value

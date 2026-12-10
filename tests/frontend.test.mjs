@@ -2458,6 +2458,45 @@ test('remembered subagent counts are per runtime, forgotten when it leaves and r
   assert.equal(flow.rememberSubagents(second, memory, 'scope-b'), second, 'another scope starts empty');
 });
 
+test('pause bars join the unchanged ring only when the backend says no work can progress, and the tooltip names who waits to retry', async () => {
+  const rows = [{ id: 'root', last_active: 10 }];
+  const card = runtime => flow.buildSections(rows, { sessions: {} }, [{ id: 'runtime', session_key: 'root', ...runtime }], { now: 100 }).working[0];
+  const pick = row => ({ paused: row.workingPaused, detail: flow.workingDetail(row) });
+  assert.deepEqual(pick(card({ status: 'working', running_subagents: 0, retrying_main: true, retrying_subagents: 0, retry_paused: true })), { paused: true, detail: 'Agent waiting to retry' });
+  assert.deepEqual(pick(card({ status: 'working', running_subagents: 2, retrying_main: false, retrying_subagents: 1, retry_paused: false })), { paused: false, detail: 'Agent working · 1 of 2 subagents waiting to retry' });
+  assert.deepEqual(pick(card({ status: 'idle', running_subagents: 2, retrying_main: false, retrying_subagents: 1, retry_paused: false })), { paused: false, detail: '1 of 2 subagents waiting to retry' });
+  assert.deepEqual(pick(card({ status: 'idle', running_subagents: 1, retrying_main: false, retrying_subagents: 1, retry_paused: true })), { paused: true, detail: '1 of 1 subagent waiting to retry' });
+  for (const retry_paused of [false, null, undefined]) assert.equal(card({ status: 'working', running_subagents: 0, retrying_main: true, retry_paused }).workingPaused, false, String(retry_paused));
+  assert.equal(flow.buildSections(rows, { sessions: {} }, [{ session_key: 'root', status: 'idle', running_subagents: 0, retry_paused: true }], { now: 100 }).active[0].workingPaused, false);
+  const lineage = [{ id: 'root', _lineage_ids: ['tip'], last_active: 10 }];
+  const paused = { id: 'a', session_key: 'root', status: 'working', running_subagents: 0, retrying_main: true, retry_paused: true };
+  assert.equal(flow.buildSections(lineage, { sessions: {} }, [paused, { id: 'b', session_key: 'tip', status: 'idle', running_subagents: 1, retry_paused: false }], { now: 100 }).working[0].workingPaused, false, 'another runtime still works');
+  assert.equal(flow.buildSections(lineage, { sessions: {} }, [paused, { id: 'b', session_key: 'tip', status: 'idle', running_subagents: 0, awaiting_processes: false, retry_paused: false }], { now: 100 }).working[0].workingPaused, true, 'a runtime known to be idle has no work to vouch for');
+  for (const other of [{ status: 'starting' }, { status: 'idle', running_subagents: null, awaiting_processes: false }, { status: 'idle', running_subagents: 0, awaiting_processes: null }])
+    assert.equal(flow.buildSections(lineage, { sessions: {} }, [paused, { id: 'b', session_key: 'tip', ...other }], { now: 100 }).working[0].workingPaused, false, `unknown work is not a pause: ${JSON.stringify(other)}`);
+  const stale = flow.buildSections(rows, { sessions: {} }, [{ id: 'runtime', session_key: 'root', status: 'working', running_subagents: 0, retrying_main: true, retry_paused: true }], { now: 100, runtimeStale: true });
+  assert.deepEqual([stale.working[0].status, stale.working[0].workingPaused, flow.workingDetail(stale.working[0])], ['unknown', false, 'Agent working'], 'a failed poll drops the retry claim');
+
+  const worker = mock.control.live.find(item => item.id === 'runtime-worker');
+  Object.assign(worker, { running_subagents: 1, retrying_main: false, retrying_subagents: 1, retry_paused: true });
+  await mount();
+  const badge = () => {
+    const status = row('root').querySelector('.sf-status'), paths = [...status.querySelectorAll('svg path')].map(path => path.getAttribute('d'));
+    return { paused: status.dataset.paused ?? null, ring: paths[0], paths: paths.length, count: status.querySelector('.sf-subagents')?.textContent ?? null, label: status.querySelector('.sf-sr').textContent };
+  };
+  const plain = badge();
+  assert.deepEqual({ ...plain, ring: undefined }, { paused: null, ring: undefined, paths: 8, count: null, label: 'Working' }, 'the normal indicator keeps its plain ring');
+  mock.storageData.set('working-details', 'true'); await remount();
+  const solid = 'M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0', detail = 'Working: Agent working · 1 of 1 subagent waiting to retry';
+  assert.deepEqual(badge(), { paused: 'true', ring: solid, paths: 3, count: '+1', label: detail });
+  worker.retry_paused = false; await refresh();
+  assert.deepEqual(badge(), { paused: null, ring: solid, paths: 1, count: '+1', label: detail });
+  Object.assign(worker, { status: 'idle', retry_paused: true }); await refresh();
+  assert.deepEqual(badge(), { paused: 'true', ring: plain.ring, paths: 10, count: '+1', label: 'Working: 1 of 1 subagent waiting to retry' });
+  worker.compacting = true; await refresh();
+  assert.equal(badge().paused, null, 'compaction is work, so its ring wins');
+});
+
 test('compaction draws the pinched ring in detailed mode only, keeps +N and the time, and shows even without a subagent count', async t => {
   const rows = [{ id: 'root', last_active: 10 }];
   const card = runtime => flow.buildSections(rows, { sessions: {} }, [{ id: 'runtime', session_key: 'root', status: 'working', ...runtime }], { now: 100 }).working[0];

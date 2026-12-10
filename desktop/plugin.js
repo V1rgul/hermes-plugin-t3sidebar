@@ -358,6 +358,14 @@ function displayedSubagents(matches) {
   }
   return counts.size ? [...counts.values()].reduce((sum, count) => sum + count, 0) : null;
 }
+// The backend pauses a runtime only when none of its work can progress before a provider retry; every other runtime must be known to be idle, since unknown work is not a pause.
+const knownIdle = item => item.status === 'idle' && item.running_subagents === 0 && item.awaiting_processes === false;
+const retryPaused = matches => matches.some(item => item.retry_paused === true) && matches.every(item => item.retry_paused === true || knownIdle(item));
+function retryingSubagents(matches) {
+  const counts = new Map();
+  for (const item of matches) if (Number.isInteger(item.retrying_subagents) && item.retrying_subagents > 0) counts.set(item.id || item.session_key, Math.max(item.retrying_subagents, counts.get(item.id || item.session_key) ?? 0));
+  return [...counts.values()].reduce((sum, count) => sum + count, 0);
+}
 // Remember counts for display only: stale subagent data must not keep a session Working.
 export function rememberSubagents(live, memory, scope) {
   if (memory.scope !== scope) { memory.scope = scope; memory.counts = new Map(); }
@@ -376,10 +384,11 @@ export function rememberSubagents(live, memory, scope) {
 }
 export function workingDetail(row) {
   if (row.working !== true) return null;
-  const subagents = row.workingSubagents > 0 ? `${row.workingSubagents} subagent${row.workingSubagents > 1 ? 's' : ''} running` : null;
+  const total = row.workingSubagents, waiting = total > 0 ? Math.min(row.workingRetrySubagents || 0, total) : 0, plural = total > 1 ? 's' : '';
+  const subagents = waiting ? `${waiting} of ${total} subagent${plural} waiting to retry` : total > 0 ? `${total} subagent${plural} running` : null;
   if (row.workingCompacting) return ['Compacting context', subagents].filter(Boolean).join(' · ');
   if (!Number.isInteger(row.workingSubagents)) return null;
-  if (row.workingMain) return ['Agent working', subagents].filter(Boolean).join(' · ');
+  if (row.workingMain) return [row.workingRetryMain ? 'Agent waiting to retry' : 'Agent working', subagents].filter(Boolean).join(' · ');
   return subagents || 'Waiting on a background command';
 }
 export function compactTokens(row) {
@@ -557,7 +566,10 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
     result[section].push({ ...row, key: durableId(row), meta, completion: metadata.completions?.[durableId(row)] || null, runStartedAt: workingSince(observed, matches, metadata.runs?.[durableId(row)]), section, status, woke, newSession, drafted,
       activity,
       working, workingMain: working && matches.some(ownTurn), workingSubagents: working ? displayedSubagents(matches) : null,
-      workingCompacting: working && matches.some(i => i.compacting === true) });
+      workingCompacting: working && matches.some(i => i.compacting === true),
+      // A failed poll keeps the card's last ring and time, but not a retry claim it can no longer check.
+      workingRetryMain: status === 'working' && matches.some(i => ownTurn(i) && i.retrying_main === true), workingRetrySubagents: status === 'working' ? retryingSubagents(matches) : 0,
+      workingPaused: status === 'working' && retryPaused(matches) });
   }
   for (const section of SECTIONS) result[section].sort((a, b) => {
     if (section === 'active' && (a.status === 'waiting') !== (b.status === 'waiting')) return a.status === 'waiting' ? -1 : 1;
@@ -1643,9 +1655,11 @@ const STATUS_ICONS = {
   done: ['M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0', 'm16 9-5.5 5.5L8 12'],
   woke: ['M4 13a8 8 0 1 0 16 0a8 8 0 1 0-16 0', 'M12 9v4l2 2', 'M5 3 2 6', 'm22 6-3-3', 'M6.38 18.7 4 21', 'M17.64 18.67 20 21'],
 };
-function statusIcon(status, glyph = status) {
+// Drawn inside the Working ring, which keeps its solid or dashed outline, while the whole session waits on a provider retry.
+const PAUSE_BARS = ['M9.3 7.5v9', 'M14.7 7.5v9'];
+function statusIcon(status, glyph = status, paused = false) {
   return h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true, 'data-status-icon': status },
-    STATUS_ICONS[glyph].map(d => h('path', { key: d, d })));
+    (paused ? [...STATUS_ICONS[glyph], ...PAUSE_BARS] : STATUS_ICONS[glyph]).map(d => h('path', { key: d, d })));
 }
 // Tabler v3.44.0 (MIT), the Desktop SDK's own icon family; these glyphs are not exported by the SDK.
 const BUNDLED_ICONS = {
@@ -2562,8 +2576,9 @@ function statusBadge(badge, row, hidden, details = false) {
   if (badge === 'working') {
     // An unknown subagent count makes the solid/dashed distinction misleading, but compaction is reported independently.
     const compacting = row.workingCompacting === true, known = Number.isInteger(row.workingSubagents), subagents = known && row.workingSubagents > 0 ? row.workingSubagents : 0;
-    return h('span', { className: 'sf-status', 'data-status': badge, 'data-compacting': compacting || undefined, 'data-agent': known && !compacting ? String(row.workingMain === true) : undefined },
-      compacting ? statusIcon('working', 'compacting') : known ? statusIcon('working', row.workingMain ? 'agent' : 'working') : null,
+    const paused = known && !compacting && row.workingPaused === true;
+    return h('span', { className: 'sf-status', 'data-status': badge, 'data-compacting': compacting || undefined, 'data-agent': known && !compacting ? String(row.workingMain === true) : undefined, 'data-paused': paused || undefined },
+      compacting ? statusIcon('working', 'compacting') : known ? statusIcon('working', row.workingMain ? 'agent' : 'working', paused) : null,
       subagents ? h('span', { className: 'sf-subagents', 'aria-hidden': true }, `+${subagents}`) : null,
       h('span', { className: 'sf-sr' }, ['Working', workingDetail(row)].filter(Boolean).join(': ')),
       row.runStartedAt ? h(WorkingDuration, { startedAt: row.runStartedAt, hidden }) : null);

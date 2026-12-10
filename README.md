@@ -32,6 +32,7 @@
 - Dashed circle: only subagents or a background command keep the session busy.
 - `+N`: running subagents.
 - Pinched ring: context compaction.
+- Pause bars inside the circle: no work can progress until a provider retry (rate limit or provider error). One waiting subagent among working ones keeps the plain circle; the tooltip says who waits.
 
 ![Working shelf with the detailed indicator: compacting ring, solid circle with +2 subagents, dashed circle with +3 subagents, dashed circle for a background command](docs/images/working.png)
 

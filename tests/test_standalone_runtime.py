@@ -258,6 +258,31 @@ class StandaloneRuntime(unittest.TestCase):
 			self.assertEqual(self.runtime_row()["running_subagents"], 0)
 		self.assertEqual((self.current / "state.db").read_bytes(), before)
 
+	def test_rows_report_retry_waits_and_pause_only_when_nothing_else_moves(self):
+		from test_retry_waits import native_retry_stamps
+
+		waiting = native_retry_stamps()[0]
+		parent, db = self.attach_subagents()
+		self.start_patch(patch.object(server_requests, "_open", {}))
+
+		def facts():
+			row = self.runtime_row()
+			return row["status"], row["retrying_main"], row["retrying_subagents"], row["retry_paused"]
+		self.assertEqual(facts(), ("working", False, 0, False))
+		parent._last_activity_desc = waiting
+		self.assertEqual(facts(), ("working", True, 0, True))
+		child = self.child("one", parent, db)
+		self.assertEqual(facts(), ("working", True, 0, False), "a working child keeps the session working")
+		child._last_activity_desc = waiting
+		parent._last_activity_desc, parent._current_tool = "delegate_task: subagent 1 working", "delegate_task"
+		self.assertEqual(facts(), ("working", False, 1, True))
+		self.registry["runtime-a"]["running"] = False
+		self.assertEqual(facts(), ("idle", False, 1, True), "only the children remain")
+		self.child("two", parent, db)
+		self.assertEqual(facts(), ("idle", False, 1, False))
+		with patch.object(ancillary, "subagent_records", return_value=None):
+			self.assertEqual(facts(), ("idle", False, None, None))
+
 	def test_reminted_runtime_uses_durable_owner_and_rejects_same_id_foreign_database(self):
 		parent, db = self.attach_subagents()
 		old_parent = SimpleNamespace(session_id="collision", _session_db=db, gateway_session_key="old-runtime")
@@ -337,7 +362,7 @@ class StandaloneRuntime(unittest.TestCase):
 					returned.set()
 					return [{"status": "running", "goal": "private-never-publish"}]
 				with patch.object(ancillary, "subagent_records", blocked), ThreadPoolExecutor(max_workers=1) as pool:
-					future = pool.submit(backend.standalone_subagent_count, native_server, row, request_snapshot, db, self.current)
+					future = pool.submit(backend.standalone_subagents, native_server, row, request_snapshot, db, self.current)
 					try:
 						self.assertTrue(entered.wait(30), "native projection did not start")
 						acquired = native_server._sessions_lock.acquire(blocking=False)
@@ -353,15 +378,19 @@ class StandaloneRuntime(unittest.TestCase):
 					self.assertTrue(returned.is_set())
 
 	def test_snapshot_parent_replacement_cannot_lend_stale_subagent_count(self):
+		from test_retry_waits import native_retry_stamps
+
 		parent, db = self.attach_subagents()
 		self.child("one", parent, db)
+		parent._last_activity_desc = native_retry_stamps()[0]
 		read = legacy._own_profile_read
 		def replaced(*args):
 			result = read(*args)
 			self.registry["runtime-a"] = self.session("collision", self.current)
 			return result
 		with patch.object(legacy, "_own_profile_read", replaced):
-			self.assertIsNone(self.runtime_row()["running_subagents"])
+			row = self.runtime_row()
+		self.assertEqual([row[key] for key in ("running_subagents", "retrying_main", "retrying_subagents", "retry_paused")], [None, None, None, None])
 
 	def test_internal_sources_are_filtered_before_subagent_projection(self):
 		_, parent_db = self.attach_subagents()

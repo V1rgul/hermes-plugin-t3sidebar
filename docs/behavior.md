@@ -45,7 +45,7 @@ Sending a prompt to a snoozed or parked session (a steer sent during a turn coun
 In Desktop's Settings, under Plugins, in three groups. Their headings carry an icon that follows Desktop's interface (Tabler in the classic one, Pixelarticons in the redesign), and the rows sit in Desktop's own cards; each Working indicator and Pinned sessions choice shows the glyph or card height it gives.
 
 - Session cards
-  - **Working indicator**: **Detailed** makes the circle solid while the session's own turn runs, dashed while only subagents or a background command keep it busy, and adds the number of running subagents.
+  - **Working indicator**: **Detailed** makes the circle solid while the session's own turn runs, dashed while only subagents or a background command keep it busy, and adds the number of running subagents. Two pause bars appear inside the circle, which keeps its line, while no agent of the session can progress before a provider retry: the agent or each of its running subagents waits to retry after a rate limit or provider error, or only waits for subagents that do, and no background command will report back.
   - **Pinned sessions**: 2 lines (default) or 1 line per pinned card.
   - **Show token counts** (on by default).
 - Snooze

@@ -151,7 +151,7 @@ class AuthoritySubagents(unittest.TestCase):
 
 			def authority_activity(authority, ref, owed, db_path):
 				events.append(("activity", ref.session_id))
-				return False, False
+				return False, False, None
 			with self.subTest(error=type(error).__name__), patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity):
 				with self.assertRaises(type(error)) as raised:
 					self.runtime()
@@ -177,7 +177,7 @@ class AuthoritySubagents(unittest.TestCase):
 
 		def authority_activity(authority, ref, owed, db_path):
 			events.append(("activity", ref.session_id))
-			return True, False
+			return True, False, None
 		with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", authority_activity):
 			rows = self.runtime()["sessions"]
 		self.assertEqual([row["id"] for row in rows], ids)
@@ -199,7 +199,7 @@ class AuthoritySubagents(unittest.TestCase):
 
 		def authority_activity(authority, ref, owed, db_path):
 			events.append(("activity", ref.session_id))
-			return False, False
+			return False, False, None
 
 		real = asyncio.to_thread
 
@@ -233,7 +233,7 @@ class AuthoritySubagents(unittest.TestCase):
 				finally:
 					pending.remove(sid)
 
-			with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", return_value=(False, False)) as activity:
+			with patch.object(ancillary, "read", read), patch.object(backend, "authority_activity", return_value=(False, False, None)) as activity:
 				task = asyncio.create_task(backend.native_runtime(SimpleNamespace(state=SimpleNamespace()), "exact-profile"))
 				try:
 					await entered.wait()
@@ -437,3 +437,34 @@ class AuthoritySubagents(unittest.TestCase):
 		finally:
 			heartbeat.stop()
 		self.assertEqual(self.activity(), (False, False), "its stop stamp is not a running compaction")
+
+	def test_rows_find_child_retry_waits_through_the_registry_and_pause_only_when_nothing_moves(self):
+		from test_retry_waits import native_retry_stamps
+
+		waiting = native_retry_stamps()[0]
+
+		def facts():
+			row = self.runtime()["sessions"][0]
+			return row["retrying_main"], row["retrying_subagents"], row["retry_paused"]
+		self.assertEqual(facts(), (False, 0, False))
+		child = self.child("one", parent=self.parent)
+		child._last_activity_desc = waiting
+		self.assertEqual(facts(), (False, 1, True), "an idle parent's only child waits")
+		self.child("two", parent=self.parent)
+		self.assertEqual(facts(), (False, 1, False), "a sibling still works")
+		self.children.pop("two")
+		self.rows[0]["status"] = "working"
+		self.parent._last_activity_desc = "calling the model"
+		self.assertEqual(facts(), (False, 1, False), "the main agent still works")
+		self.parent._current_tool = "delegate_task"
+		self.assertEqual(facts(), (False, 1, True), "the main agent only waits for its child")
+		self.parent._current_tool, self.parent._last_activity_desc = None, waiting
+		self.assertEqual(facts(), (True, 1, True))
+		self.process("proc_build", "durable")
+		self.assertEqual(facts(), (True, 1, False), "a background command still works")
+		self.processes.clear()
+		with patch.object(ancillary, "read", AsyncMock(return_value={"subagents": [{"subagent_id": "gone", "status": "running"}]})):
+			self.assertEqual(facts(), (True, None, None), "a child the registry no longer holds is unknown")
+		self.parent.session_id = "another-conversation"
+		with patch.object(ancillary, "read", AsyncMock(return_value={"subagents": []})):
+			self.assertEqual(facts(), (None, None, None), "a cached agent of another conversation lends nothing")
