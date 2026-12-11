@@ -44,7 +44,7 @@ class DraftMarkerPurgeIndex(unittest.TestCase):
 		self.store = backend.session_drafts.DraftStore(self.path, lambda: self.now)
 		self.store.sync(0, [{"session_id": "kept", "text": "kept text", "edited_at": NOW}, {"session_id": "gone", "text": "", "edited_at": NOW}], NOW)
 
-	def test_every_expired_marker_lookup_uses_the_marker_age_index(self):
+	def test_marker_checks_and_quiet_deltas_do_not_scan_unchanged_drafts(self):
 		def measure(store):
 			connect = sqlite3.connect
 			steps = 0
@@ -59,8 +59,8 @@ class DraftMarkerPurgeIndex(unittest.TestCase):
 				connection.set_progress_handler(count, 1)
 				return connection
 
-			def read_delta(connection, *args):
-				# Delta projection has a separate scan; measure the work of finding and purging markers.
+			def echo_winners(connection, *args):
+				# Exclude only the writer's submitted-ID echo. Count the full projection for every poll.
 				connection.set_progress_handler(None, 0)
 				try:
 					return changed_rows(connection, *args)
@@ -70,7 +70,7 @@ class DraftMarkerPurgeIndex(unittest.TestCase):
 			def measured(*args):
 				nonlocal steps
 				steps = 0
-				with patch.object(sqlite3, "connect", instrumented), patch.object(store, "_changed_rows", read_delta):
+				with patch.object(sqlite3, "connect", instrumented):
 					value = store.sync(*args)
 				return value, steps
 
@@ -78,12 +78,14 @@ class DraftMarkerPurgeIndex(unittest.TestCase):
 
 			self.now = NOW
 			quiet = measured(cursor)
-			edit = measured(cursor, [{"session_id": "kept", "text": "newer", "edited_at": NOW}], NOW)
+			with patch.object(store, "_changed_rows", echo_winners):
+				edit = measured(cursor, [{"session_id": "kept", "text": "newer", "edited_at": NOW}], NOW)
+			delta = measured(cursor)
 			self.now += backend.session_drafts.MARKER_DAYS * DAY + 1
 			purge = measured(cursor + 1)
 			with closing(connect(store.path)) as connection:
 				self.assertIsNone(connection.execute("SELECT text FROM session_drafts WHERE session_id = 'gone'").fetchone())
-			return quiet, edit, purge
+			return quiet, edit, delta, purge
 
 		cursor = 4002
 		busy_path = self.path.with_name("more-live-drafts.sqlite3")
@@ -97,7 +99,7 @@ class DraftMarkerPurgeIndex(unittest.TestCase):
 					connection.executemany("INSERT INTO session_drafts VALUES (?, 'live', NULL, ?, ?, ?)",
 						[(f"live-{seq}", NOW, seq, NOW) for seq in range(3, cursor + 1)])
 		busy = backend.session_drafts.DraftStore(busy_path, lambda: self.now)
-		for phase, (small_value, small_steps), (large_value, large_steps) in zip(("quiet", "edit", "purge"), measure(self.store), measure(busy)):
+		for phase, (small_value, small_steps), (large_value, large_steps) in zip(("quiet", "edit", "delta", "purge"), measure(self.store), measure(busy)):
 			with self.subTest(phase=phase):
 				self.assertEqual(large_value, small_value)
 				self.assertGreater(small_steps, 0, (phase, small_steps, large_steps))

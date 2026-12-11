@@ -126,6 +126,8 @@ class QuietDraftSync(unittest.TestCase):
 		self.assertEqual(len(traced.opens), 1)
 		self.assertIn("mode=ro", traced.opens[0][0])
 		self.assertTrue(traced.opens[0][1])
+		# Only the schema, cursor and marker checks; no draft projection when caught up.
+		self.assertLessEqual(traced.kinds().count("SELECT"), 3, traced.statements)
 		self.assertNotIn("BEGIN IMMEDIATE", traced.kinds())
 		self.assertFalse(any(kind in ("CREATE", "INSERT", "UPDATE", "DELETE") for kind in traced.kinds()))
 

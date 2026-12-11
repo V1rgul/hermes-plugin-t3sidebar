@@ -109,8 +109,7 @@ class DraftStore:
 				connection.execute("DELETE FROM session_drafts WHERE text IS NULL AND updated_at < ?", (now - MARKER_DAYS * 86400,))
 				purged_seq = max(purged_seq, purged)
 			connection.execute("UPDATE session_drafts_sync SET seq = ?, purged_seq = ? WHERE id = 1", (seq, purged_seq))
-			reset = since == 0 or since < purged_seq or since > seq
-			rows = self._changed_rows(connection, since, reset, changed)
+			reset, rows = self._changed_rows(connection, since, seq, purged_seq, changed)
 			connection.execute("COMMIT")
 		except BaseException:
 			if connection.in_transaction:
@@ -121,11 +120,20 @@ class DraftStore:
 		return {"cursor": seq, "reset": reset, "drafts": [dict(row) for row in rows]}
 
 	@staticmethod
-	def _changed_rows(connection, since, reset, changed):
-		return connection.execute(f"""
+	def _changed_rows(connection, since, seq, purged_seq, submitted=()):
+		reset = since == 0 or since < purged_seq or since > seq
+		if not reset and since == seq and not submitted:
+			return reset, []
+		where, params = ("text IS NOT NULL", ()) if reset else ("seq > ?", (since,))
+		# Even an empty OR list turns the sequence range lookup into a full index scan.
+		if submitted:
+			where += " OR session_id IN (SELECT value FROM json_each(?))"
+			params += (json.dumps(submitted),)
+		rows = connection.execute(f"""
 			SELECT session_id, text, cwd, edited_at, seq FROM session_drafts
-			WHERE {"text IS NOT NULL" if reset else "seq > ?"} OR session_id IN (SELECT value FROM json_each(?)) ORDER BY seq
-		""", ((json.dumps(changed),) if reset else (since, json.dumps(changed)))).fetchall()
+			WHERE {where} ORDER BY seq
+		""", params).fetchall()
+		return reset, rows
 
 	def _quiet(self, since):
 		"""Quiet polls must not compete with completion hooks and organisation writes for the writer lock."""
@@ -146,8 +154,7 @@ class DraftStore:
 				(now - MARKER_DAYS * 86400,)).fetchone() is not None:
 				return None
 			seq, purged_seq = state
-			reset = since == 0 or since < purged_seq or since > seq
-			rows = self._changed_rows(connection, since, reset, [])
+			reset, rows = self._changed_rows(connection, since, seq, purged_seq)
 			connection.execute("COMMIT")
 		finally:
 			connection.close()
