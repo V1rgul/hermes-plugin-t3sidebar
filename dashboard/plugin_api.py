@@ -516,11 +516,13 @@ def subagent_run(record):
 	return isinstance(config, dict) and config.get("_delegate_from") is not None
 
 
-def stored_rows(db, session_ids):
+def stored_rows(db, session_ids, *, fields=None):
 	rows = {}
 	for sid in dict.fromkeys(sid for sid in session_ids if sid):
 		row = db.get_session(sid)
 		if row is not None:
+			if fields is not None:
+				row = {key: row[key] for key in fields if key in row}
 			rows[sid] = row
 	return rows
 
@@ -1030,7 +1032,9 @@ def card_rows(db, rows):
 	rows = list(rows)
 	segment_ids = {sid for row in rows if row.get("_lineage_ids")
 		for sid in [row["id"], *row["_lineage_ids"]]}
-	segments = stored_rows(db, segment_ids) if segment_ids else {}
+	# Drop hydrated prompts and tool snapshots before reading the next segment.
+	segment_fields = ("source", "model", "model_config", "billing_provider", "input_tokens", "output_tokens")
+	segments = stored_rows(db, segment_ids, fields=segment_fields) if segment_ids else {}
 	subagents = card_subagent_usage(db, {row["id"] for row in rows} | segment_ids)
 	tips = [segments.get(row["id"], {}) if row.get("_lineage_ids") else row for row in rows]
 	providers = [card_provider(tip.get("model_config")) for tip in tips]

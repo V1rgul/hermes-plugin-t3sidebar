@@ -7,6 +7,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from weakref import WeakSet
 
 from hermes_cli import projects_db
 from gateway.session_contract import SessionActor
@@ -170,19 +171,36 @@ class CardMetadata(unittest.TestCase):
 		for key in ("provider", "input_tokens", "output_tokens", "total_tokens"):
 			self.assertIsNone(rows[1][key])
 
+	def test_compressed_cards_release_prompt_and_tool_snapshots_before_reading_the_next_segment(self):
+		class Snapshot(str):
+			pass
+
+		live = WeakSet()
+
+		def fetch(sid):
+			self.assertFalse(live, "previous segment snapshots still retained")
+			prompt, tools = Snapshot("prompt"), Snapshot("tools")
+			live.update((prompt, tools))
+			return {"system_prompt": prompt, "tool_names": tools, "input_tokens": 2, "output_tokens": 1}
+
+		with store_double(get_session=fetch) as db:
+			(card,) = backend.card_rows(db, [{"id": "tip", "_lineage_ids": ["root", "tip"], "source": "cli"}])
+		self.assertEqual((card["source"], card["total_tokens"]), ("cli", 6))
+
 	def test_batched_segments_partial_unknown_counts_and_tip_not_root(self):
 		stored = {
 			"root": {"input_tokens": 3, "output_tokens": 4, "model_config": {"provider": "root-only"}},
-			"tip": {"input_tokens": 5, "output_tokens": None, "model": "tip-model", "model_config": None},
+			"tip": {"input_tokens": 5, "output_tokens": None, "model": "tip-model", "model_config": None, "source": None},
 			"other": {"input_tokens": 0, "output_tokens": 0},
 		}
 		fetch = Mock(side_effect=stored.get)
 		with store_double(get_session=fetch) as db:
 			rows = backend.card_rows(db, [
-				{"id": "tip", "_lineage_ids": ["root", "tip", "root"], "model_config": {"provider": "must-not-use-root"}},
+				{"id": "tip", "_lineage_ids": ["root", "tip", "root"], "source": "cli", "model_config": {"provider": "must-not-use-root"}},
 				{"id": "other", "_lineage_ids": ["other", "absent"]},
 			])
 		self.assertEqual(sorted(call.args[0] for call in fetch.call_args_list), ["absent", "other", "root", "tip"])
+		self.assertIsNone(rows[0]["source"])
 		self.assertIsNone(rows[0]["provider"])
 		self.assertEqual(rows[0]["model"], "tip-model")
 		self.assertEqual(rows[0]["input_tokens"], 8)
