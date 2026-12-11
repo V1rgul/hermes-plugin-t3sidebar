@@ -957,6 +957,10 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       writing = true; generation++;
       const key = [...scopeKey(scope), 'metadata'];
       const native = payload.action === 'archive' || payload.action === 'unarchive';
+      // Verification always needs a fresh GET. Don't ask the writer to build that same snapshot while it holds the lock.
+      const postMetadata = (action, state) => fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}`, {
+        method: 'POST', body: state?.minimal_writes === true ? { ...action, minimal: true } : action
+      }));
       let confirmed = false;
       try {
         await client.cancelQueries({ queryKey: native ? scopeKey(scope) : key, exact: !native }); check(scope);
@@ -974,14 +978,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
             // Without a metadata entry, the companion cannot backfill an older conversation restored to Ready. A park ends with the archive, so an unarchive from Desktop's own Archived Chats also lands in Ready.
             const metadataPayload = (!archived && (!meta || meta.state !== 'active')) || parked(meta) ? { action: 'restore' } : null;
             if (metadataPayload) {
-              await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}`, { method: 'POST', body: metadataPayload }));
+              await postMetadata(metadataPayload, state);
               state = verifyAction(validState(await fenced(scope, () => ctx.rest('/state'))), id, metadataPayload);
             }
           } catch (error) { check(scope); throw new Error(`Native ${archived ? 'archive' : 'unarchive'} confirmed, but organization restore failed: ${error.message}`); }
           check(scope); client.setQueryData(key, state);
           return { archived, before };
         }
-        try { await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}`, { method: 'POST', body: payload })); }
+        try { await postMetadata(payload, client.getQueryData?.(key)); }
         catch (error) {
           // The transport puts the HTTP status and raw body in the error message, which Electron may wrap.
           const body = /(?:^|error:\s*)409:\s*(\{.*\})\s*$/is.exec(String(error?.message ?? error))?.[1];

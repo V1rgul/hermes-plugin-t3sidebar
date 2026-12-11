@@ -122,6 +122,7 @@ class SessionAction(BaseModel):
 	model_config = ConfigDict(extra="forbid", strict=True)
 
 	action: Action
+	minimal: bool = False
 	wake_at: float | None = None
 	woke_at: float | None = None
 	done_token: str | None = Field(default=None, min_length=1, max_length=256)
@@ -243,6 +244,11 @@ class FlowState(BaseModel):
 	runs: dict[str, RunMetadata] = Field(default_factory=dict)
 	# Every state response, mutations included, carries the server's Desktop UI hash so the sidebar can compare it with its own; a missing field marks an older companion.
 	build: str | None = Field(default_factory=lambda: UI_BUILD)
+
+
+class StateRead(FlowState):
+	# Older companions reject unknown action fields. Advertise the smaller reply on the existing read, not a separate probe.
+	minimal_writes: Literal[True] = True
 
 
 def default_state_path() -> Path:
@@ -427,8 +433,10 @@ class HermesT3SidebarStore:
 					connection.execute("""
 						UPDATE session_metadata SET pinned = ?, updated_at = ? WHERE session_id = ?
 					""", (int(body.action == "pin"), now, session_id))
-			rows = connection.execute("SELECT * FROM session_metadata ORDER BY session_id").fetchall()
-			result = self._state_rows(rows, CompletionStore.read(connection), CompletionStore.read_runs(connection))
+			result = {}
+			if body is None or not body.minimal:
+				rows = connection.execute("SELECT * FROM session_metadata ORDER BY session_id").fetchall()
+				result = self._state_rows(rows, CompletionStore.read(connection), CompletionStore.read_runs(connection))
 			connection.execute("COMMIT")
 			return result
 		except BaseException:
@@ -1532,12 +1540,12 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			profile = listing_profile(request)
 			return await native_rename(request, profile, session_id, body)
 
-	@api.get("/state", response_model=FlowState)
+	@api.get("/state", response_model=StateRead)
 	def get_state(request: Request):
 		listing_profile(request)
 		return store().state()
 
-	@api.post("/sessions/{session_id}", response_model=FlowState)
+	@api.post("/sessions/{session_id}", response_model=FlowState | None)
 	def update_session(session_id: SessionId, body: SessionAction, request: Request):
 		profile = listing_profile(request)
 		if body.action in ("pin", "snooze", "park"):
@@ -1547,7 +1555,8 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 				raise HTTPException(503, "native_archive_state_unavailable")
 			if archive["archived"]:
 				raise HTTPException(409, "native_session_archived")
-		return store().mutate(session_id, body)
+		result = store().mutate(session_id, body)
+		return None if body.minimal else result
 
 	@api.get("/usage/history")
 	async def get_usage_history(request: Request, days: int = Query(7), tz: str = Query("UTC", min_length=1, max_length=64)):

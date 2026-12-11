@@ -62,6 +62,29 @@ function fixture(t, action, { disabledWhileMutating = false, failure } = {}) {
 		get readback() { return readback; }, get stateReads() { return stateReads; }, get posts() { return posts; }, get invalidations() { return invalidations; } };
 }
 
+test('only an advertised minimal write skips the POST snapshot, never the independent readback', async t => {
+	mock.reset();
+	const scope = captureScope(), key = [...scopeKey(scope), 'metadata'];
+	const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+	let supported = true;
+	const posts = [];
+	const controller = createController({ ...mock.ctx, rest: async (path, options) => {
+		const result = await mock.ctx.rest(path, options);
+		if (path === '/state') return supported ? { ...result, minimal_writes: true } : result;
+		posts.push(options.body);
+		return options.body.minimal ? null : result;
+	} }, client);
+	t.after(() => { controller.dispose(); client.clear(); });
+	client.setQueryData(key, await controller.metadata(scope));
+	await controller.mutate(scope, 'design', { action: 'pin' });
+	assert.equal(client.getQueryData(key).sessions.design.pinned, true);
+	supported = false;
+	await controller.mutate(scope, 'design', { action: 'unpin' });
+	assert.equal(client.getQueryData(key).sessions.design.pinned, false);
+	await controller.mutate(scope, 'design', { action: 'pin' });
+	assert.deepEqual(posts, [{ action: 'pin', minimal: true }, { action: 'unpin', minimal: true }, { action: 'pin' }]);
+});
+
 for (const action of ['pin', 'snooze', 'restore', 'ack_done', 'ack_wake']) {
 	for (const disabledWhileMutating of [false, true]) {
 		test(`${action} publishes independent readback without a duplicate metadata fetch (${disabledWhileMutating ? 'mutation-disabled/re-enabled' : 'active'} observer)`, { timeout: 30000 }, async t => {
