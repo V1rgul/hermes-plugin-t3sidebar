@@ -83,11 +83,12 @@ class NativeContracts(unittest.TestCase):
 			db.create_session("collision", "cli")
 		from persistence_assembly import profile_scope
 
-		authority = SimpleNamespace(profile_id=str(self.path), persistence=SimpleNamespace(scope=profile_scope(home=self.path)))
+		authority = SimpleNamespace(profile_id=str(self.path), persistence=SimpleNamespace(scope=profile_scope(home=self.path)), retiring=False, retired=False)
 		actor = SessionActor("authenticated-subject", str(self.path), frozenset({"session:read", "session:control"}), "http")
 		setattr(fake, "_session_mutation_context", lambda request, profile: (authority, actor))
-		controls = SimpleNamespace(snapshot=lambda sid, generation: [{"kind": "approval"}])
+		controls = SimpleNamespace(snapshot=lambda sid, generation: [{"kind": "approval"}], waiting_kinds=lambda: ["approval"])
 		entry = LiveEntry("collision", SimpleNamespace(controls=controls), SessionHandle(SessionRef(str(self.path), "collision"), "instance", 1, 0, 1, "running"), {"source": "cli", "title": "Owned", "started_at": 1}, [], False)
+		authority.sessions = {"collision": entry.live, "internal": entry.live}
 		async def entries(owner, principal):
 			self.assertIs(owner, authority)
 			self.assertEqual(principal.subject, actor.subject)
