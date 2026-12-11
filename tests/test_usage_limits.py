@@ -344,6 +344,7 @@ class FakeEntry:
 		self.label = row.get("label")
 		self.priority = row.get("priority", 0)
 		self.last_status = row.get("last_status")
+		self.auth_type = row.get("auth_type", "api_key")
 		self.runtime_api_key = row.get("access_token", "")
 		self.runtime_base_url = row.get("base_url")
 
@@ -616,30 +617,36 @@ class CollectorTests(unittest.TestCase):
 
 	def test_default_collector_only_uses_vetted_native_functions(self):
 		from agent import account_usage
-		from hermes_cli import auth, auth_xai, inventory
+		from hermes_cli import auth, auth_xai, runtime_provider
 
 		token = xai_jwt("healthy")
 		pool = {
 			"openai-codex": [{"id": "7ad3ca", "access_token": "tok-b", "base_url": "https://chatgpt.com/backend-api/codex"}],
-			"xai-oauth": [{"id": "x00001", "access_token": token, "base_url": XAI_ROUTE, "auth_type": "oauth", "refresh_token": "r"}],
+			"xai-oauth": [
+				{"id": "x00001", "access_token": token, "base_url": XAI_ROUTE, "auth_type": "oauth", "refresh_token": "r"},
+				{"id": "x00002", "access_token": xai_jwt("key"), "base_url": "https://cli-chat-proxy.grok.com/v1", "auth_type": "api_key"},
+			],
 		}
 		fetched = []
+		billing, plans = [], []
 		attempts = guard_credential_side_effects(self)
 		self.enterContext(patch.object(auth, "read_credential_pool", return_value=pool))
 		self.enterContext(patch.object(account_usage, "fetch_account_usage", self.symbols(pool, fetched)["fetch_account_usage"]))
-		self.enterContext(patch.object(inventory, "_pool_entry_route_base_url", lambda provider, entry: pool[provider][0]["base_url"]))
-		self.enterContext(patch.object(inventory, "_pool_entry_host", lambda provider, entry: provider))
+		# Keep Hermes's real route resolution: it can move a stored api.x.ai row to the Grok proxy.
+		self.enterContext(patch.object(runtime_provider, "get_secret_str", return_value=""))
+		self.enterContext(patch.object(runtime_provider, "_get_model_config", return_value={}))
 		self.enterContext(patch.object(auth_xai, "_xai_access_token_is_expiring", return_value=False))
 		# Load under the guards so a top-level alias cannot bypass a patched Hermes function.
 		collector = load_limits()
 		with tempfile.TemporaryDirectory() as temp, collector._home_scope(Path(temp)):
 			readings = collector.collect_native(join_timeout=HANG_GUARD_S, clock=lambda: NOW, credits_fetcher=lambda *_: [],
 				claude_login=lambda _: {"token": "sk-ant-oat-test-only", "expired": False}, claude_profile=lambda _: "max",
-				anthropic_fetcher=lambda _: USAGE_BODY, xai_fetcher=lambda _: XAI_BODY, xai_profile=lambda _: "X Premium")
+				anthropic_fetcher=lambda _: USAGE_BODY, xai_fetcher=lambda t: billing.append(t) or XAI_BODY, xai_profile=lambda t: plans.append(t) or "X Premium")
 		self.assertEqual(attempts, [])
+		self.assertEqual((billing, plans), ([token], [token]))
 		self.assertEqual([provider for provider, _ in fetched], ["openai-codex"], fetched)
 		self.assertEqual([(r["provider"], [a["error"] for a in r["accounts"]]) for r in readings],
-			[("anthropic", [None]), ("openai-codex", [None]), ("xai-oauth", [None])])
+			[("anthropic", [None]), ("openai-codex", [None]), ("xai-oauth", [None, "no_data"])])
 		self.assertEqual(set(collector.VETTED_PROVIDERS), {"openai-codex", "anthropic", "xai-oauth"})
 
 
@@ -1608,13 +1615,13 @@ class XaiLimitsTests(NoNetworkTestCase):
 	def test_only_an_oauth_token_on_xais_own_route_is_sent_and_only_to_the_billing_read(self):
 		tokens = {name: xai_jwt(name) for name in ("ok", "proxy", "http", "old", "fails", "empty")}
 		pool = {"xai-oauth": [
-			{"id": "x00001", "label": "Grok subscription", "priority": 0, "access_token": tokens["ok"], "base_url": XAI_ROUTE},
-			{"id": "x00002", "priority": 1, "access_token": "xai-apikey0123456789", "base_url": XAI_ROUTE},
-			{"id": "x00003", "priority": 2, "access_token": tokens["proxy"], "base_url": "https://proxy.example.invalid/v1"},
-			{"id": "x00004", "priority": 3, "access_token": tokens["http"], "base_url": "http://api.x.ai/v1"},
-			{"id": "x00005", "priority": 4, "access_token": tokens["old"], "base_url": XAI_ROUTE},
-			{"id": "x00006", "priority": 5, "access_token": tokens["fails"], "base_url": XAI_ROUTE},
-			{"id": "x00007", "priority": 6, "access_token": tokens["empty"], "base_url": XAI_ROUTE},
+			{"id": "x00001", "label": "Grok subscription", "priority": 0, "auth_type": "oauth", "access_token": tokens["ok"], "base_url": XAI_ROUTE},
+			{"id": "x00002", "priority": 1, "auth_type": "oauth", "access_token": "xai-apikey0123456789", "base_url": XAI_ROUTE},
+			{"id": "x00003", "priority": 2, "auth_type": "oauth", "access_token": tokens["proxy"], "base_url": "https://proxy.example.invalid/v1"},
+			{"id": "x00004", "priority": 3, "auth_type": "oauth", "access_token": tokens["http"], "base_url": "http://api.x.ai/v1"},
+			{"id": "x00005", "priority": 4, "auth_type": "oauth", "access_token": tokens["old"], "base_url": XAI_ROUTE},
+			{"id": "x00006", "priority": 5, "auth_type": "oauth", "access_token": tokens["fails"], "base_url": XAI_ROUTE},
+			{"id": "x00007", "priority": 6, "auth_type": "oauth", "access_token": tokens["empty"], "base_url": XAI_ROUTE},
 		], "openai-codex": [{"id": "7c202b", "priority": 0, "access_token": "tok-b", "base_url": "https://chatgpt.com/backend-api/codex"}]}
 		sent, plans, hermes_calls = [], [], []
 		body = lambda token: sent.append(token) or {tokens["fails"]: None, tokens["empty"]: {"config": {}}}.get(token, XAI_BODY)
@@ -1638,10 +1645,17 @@ class XaiLimitsTests(NoNetworkTestCase):
 		self.assertEqual((grok["label"], account["label"], account["plan"]), ("xAI Grok", "Grok subscription", "X Premium"))
 		self.assertEqual([(w["key"], w["remaining_percent"], w["window_seconds"]) for w in account["windows"]], [("weekly", 97.0, 604800)])
 
+	def test_grok_lookalikes_userinfo_and_alternate_ports_never_trigger_a_billing_read(self):
+		for authority in ("cli-chat-proxy.grok.com:8443", "other@cli-chat-proxy.grok.com", "cli-chat-proxy.grok.com.example.org", "other.grok.com"):
+			with self.subTest(authority=authority):
+				pool = {"xai-oauth": [{"id": "x00001", "auth_type": "oauth", "access_token": xai_jwt("proxy"), "base_url": f"https://{authority}/v1"}]}
+				(reading,) = collect_xai(pool, body=None, plan=None)
+				self.assertEqual((reading["accounts"][0]["error"], self.network), ("no_data", []))
+
 	def test_the_plan_is_read_at_the_first_collection_then_hourly(self):
 		token, now, plans = xai_jwt("ok"), [NOW], []
 		answers = iter(("X Premium", "SuperGrok"))
-		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": token, "base_url": XAI_ROUTE}]}
+		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "auth_type": "oauth", "access_token": token, "base_url": XAI_ROUTE}]}
 		collect = lambda: collect_xai(pool, plan=lambda token: plans.append(token) or next(answers), clock=lambda: now[0])[0]["accounts"][0]["snapshot"]["plan"]
 		self.assertEqual((collect(), plans), ("X Premium", [token]))
 		now[0] += limits.PLAN_INTERVAL_S - 1
@@ -1651,7 +1665,7 @@ class XaiLimitsTests(NoNetworkTestCase):
 
 	def test_a_token_that_reaches_its_expiry_margin_mid_collection_is_not_sent(self):
 		# Credentials may expire after admission but before either xAI request.
-		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
+		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "auth_type": "oauth", "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
 		for valid_checks, error, usage_sent, plan_sent in ((1, "token_expired", 0, 0), (2, None, 1, 0)):
 			with self.subTest(valid_checks=valid_checks):
 				checks, sent, plans = [], [], []
@@ -1667,14 +1681,27 @@ class XaiLimitsTests(NoNetworkTestCase):
 		# Hermes's pool refresh persists the rotated row for the next pool read.
 		old, fresh = xai_jwt("old"), xai_jwt("fresh")
 		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": old, "refresh_token": "r1", "auth_type": "oauth", "base_url": XAI_ROUTE}]}
-		hermes = FakeXaiPool(pool, {"x00001": fresh})
+		hermes = FakeXaiPool(pool, {"x00001": {"access_token": fresh, "base_url": "https://cli-chat-proxy.grok.com/v1"}})
 		sent, plans = [], []
 		(reading,) = collect_xai(pool, lambda token: sent.append(token) or XAI_BODY, lambda token: plans.append(token) or "X Premium", expired={old}, load_pool=hermes.load)
 		(account,) = reading["accounts"]
 		self.assertEqual((hermes.loaded, hermes.refreshed), (["xai-oauth"], ["x00001"]))
-		self.assertEqual((account["error"], sent, plans, account["snapshot"]["plan"]), (None, [fresh], [fresh], "X Premium"))
+		self.assertIsNone(account["error"])
+		self.assertEqual((sent, plans, account["snapshot"]["plan"]), ([fresh], [fresh], "X Premium"))
 		self.assertNotIn("eyJ", repr(reading))
 		self.assertEqual(limits._XAI_REFRESH_ASKED, {})
+
+	def test_the_reread_row_still_needs_oauth_and_an_approved_route(self):
+		old, fresh = xai_jwt("old"), xai_jwt("fresh")
+		for change in ({"auth_type": "api_key"}, {"base_url": "https://proxy.example.invalid/v1"}):
+			with self.subTest(change=change):
+				limits._XAI_REFRESH_ASKED.clear()
+				pool = {"xai-oauth": [{"id": "x00001", "access_token": old, "refresh_token": "r1", "auth_type": "oauth", "base_url": XAI_ROUTE}]}
+				hermes = FakeXaiPool(pool, {"x00001": {"access_token": fresh, **change}})
+				billing, plans = [], []
+				(reading,) = collect_xai(pool, lambda t: billing.append(t) or XAI_BODY, lambda t: plans.append(t) or "X Premium", expired={old}, load_pool=hermes.load)
+				self.assertEqual(hermes.refreshed, ["x00001"])
+				self.assertEqual((reading["accounts"][0]["error"], billing, plans), ("no_data", [], []))
 
 	def test_a_refresh_that_leaves_the_token_expired_is_retried_only_after_the_delay(self):
 		old = xai_jwt("old")
@@ -1753,7 +1780,7 @@ class XaiLimitsTests(NoNetworkTestCase):
 		self.assertEqual(set(margins), {limits.XAI_EXPIRY_MARGIN_S})
 		self.assertCountEqual(sent, [tokens[name] for name in ("healthy", "new-b", "new-e")])
 		self.assertEqual({a["id"]: a["error"] for a in reading["accounts"]}, {
-			"x00001": "token_expired", "x00002": None, "x00003": "token_expired", "x00004": "token_expired", "x00005": None,
+			"x00001": "token_expired", "x00002": None, "x00003": "token_expired", "x00004": "no_data", "x00005": None,
 			"gone01": "credential_dead", "x00006": None,
 		})
 
@@ -1774,7 +1801,7 @@ class XaiLimitsTests(NoNetworkTestCase):
 		token, now = xai_jwt("ok"), [NOW]
 		entered, release = threading.Event(), threading.Event()
 		reads, workers, timeouts = [], [], []
-		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": token, "base_url": XAI_ROUTE}]}
+		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "auth_type": "oauth", "access_token": token, "base_url": XAI_ROUTE}]}
 		join = threading.Thread.join
 
 		def hanging(token):
@@ -1815,7 +1842,7 @@ class XaiLimitsTests(NoNetworkTestCase):
 
 	def test_the_user_agent_is_hermes_own_at_every_collection(self):
 		# Hermes's xAI identity embeds its version and can change between collections.
-		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
+		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "auth_type": "oauth", "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
 		sent = []
 		with patch.object(limits, "_fetch_xai_usage", side_effect=lambda token, user_agent: sent.append(user_agent) or XAI_BODY):
 			for version in ("0.23.1", "0.24.0"):
@@ -1823,7 +1850,7 @@ class XaiLimitsTests(NoNetworkTestCase):
 		self.assertEqual(sent, ["Hermes-Agent/0.23.1", "Hermes-Agent/0.24.0"])
 
 	def test_without_hermes_xai_helpers_or_a_sane_identity_nothing_is_sent(self):
-		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
+		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "auth_type": "oauth", "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
 		for overrides in ({"hermes_user_agent": None}, {"_xai_access_token_is_expiring": None}, {"hermes_user_agent": lambda product: "Hermes\r\nX-Injected: 1"}, {"hermes_user_agent": lambda product: ""}):
 			with self.subTest(overrides=sorted(overrides)):
 				sent = []

@@ -82,7 +82,7 @@ XAI_BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
 XAI_SETTINGS_URL = "https://cli-chat-proxy.grok.com/v1/settings"
 # The billing surface requires the Grok CLI token kind.
 XAI_CLI_HEADERS = {"Accept": "application/json", "x-xai-token-auth": "xai-grok-cli"}
-XAI_INFERENCE_HOST = "api.x.ai"
+XAI_INFERENCE_HOSTS = ("api.x.ai", "cli-chat-proxy.grok.com")
 _XAI_TOKEN_PATTERN = re.compile(r"^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 _XAI_PLAN_PATTERN = re.compile(r"^[A-Za-z0-9 +._-]{1,64}$")
 XAI_EXPIRY_MARGIN_S = 60
@@ -707,11 +707,14 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 		# A token can pass discovery but expire while other reads are running.
 		return bool(symbols["_xai_access_token_is_expiring"](token, XAI_EXPIRY_MARGIN_S))
 
-	def xai_gate(base_url, token):
+	def xai_gate(entry, base_url, token):
 		try:
+			if getattr(entry, "auth_type", None) != "oauth" or not _is_xai_oauth_token(token):
+				return "no_data"
 			route = urlsplit(base_url or "")
-			# The Grok billing endpoint must never receive tokens intended for a proxy or alternate host.
-			if not (route.scheme == "https" and route.hostname == XAI_INFERENCE_HOST and _is_xai_oauth_token(token)):
+			# Hermes also routes subscriptions through Grok Build. Match the authority to exclude userinfo and non-default ports.
+			authority = route.netloc.lower().removesuffix(":443")
+			if not (route.scheme == "https" and route.netloc.isascii() and authority in XAI_INFERENCE_HOSTS):
 				return "no_data"
 			return "token_expired" if xai_expiring(token) else None
 		except Exception:
@@ -782,7 +785,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 			seen.add((host, fingerprint))
 			reading["accounts"].append(account)
 			if provider == "xai-oauth":
-				account["error"] = xai_gate(base_url, token)
+				account["error"] = xai_gate(entry, base_url, token)
 				if account["error"] == "token_expired":
 					xai_expired.append((account, reading))
 				if account["error"] is not None:
@@ -825,7 +828,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 				except Exception:
 					account["error"] = "internal_error"
 					continue
-				account["error"] = "credential_dead" if dead else xai_gate(base_url, token) if token else "no_credential"
+				account["error"] = "credential_dead" if dead else xai_gate(entry, base_url, token) if token else "no_credential"
 				if account["error"] is not None:
 					continue
 				with _XAI_REFRESH_LOCK:
