@@ -76,13 +76,24 @@ class ProjectOwners(unittest.TestCase):
 		CountedProject.reads = 0
 		self.catalog = [CountedProject("outer", "/work/repo", "/second"), CountedProject("inner", "/work/repo/nested"), CountedProject("other", "/elsewhere")]
 
-	def test_a_listing_flattens_the_catalog_once_whatever_its_number_of_cards(self):
-		rows = [{"id": f"s{index}", "cwd": f"/work/repo/nested/{index}" if index % 2 else "/second/x", "source": "cli",
-			"model_config": {"provider": "fixture-provider"}} for index in range(40)]
-		with patch.object(backend, "card_subagent_usage", return_value={}), patch.object(backend, "card_projects", return_value=self.catalog):
+	def test_a_listing_flattens_the_catalog_once_and_resolves_each_raw_cwd_once(self):
+		from hermes_cli.projects_db import _normalize_path
+
+		self.catalog.append(CountedProject("tie", "/work/repo/nested"))
+		paths = ["/work/repo/nested/src", "/second/x", "/second/x/"]
+		rows = [{"id": f"s{index}", "cwd": cwd, "model_config": {"provider": "fixture-provider"}}
+			for index, cwd in enumerate([*paths, None, [], " "] * 6)]
+		del rows[-1]["cwd"]
+		with patch.object(backend, "card_subagent_usage", return_value={}), patch.object(backend, "card_projects", return_value=self.catalog), \
+				patch("hermes_cli.projects_db._normalize_path", wraps=_normalize_path) as normalize:
 			cards = backend.card_rows(object(), rows)
-		self.assertEqual(CountedProject.reads, len(self.catalog))
-		self.assertEqual({card["project"]["id"] for card in cards}, {"inner", "outer"})
+			self.assertEqual(CountedProject.reads, len(self.catalog))
+			self.assertCountEqual([call.args[0] for call in normalize.call_args_list], paths)
+			self.catalog[1].name = "Renamed"
+			self.assertEqual(backend.card_rows(object(), rows[:1])[0]["project"]["name"], "Renamed")
+		self.assertEqual([card["project"]["id"] for card in cards], (["inner", "outer", "outer"] + ["__no_project__"] * 3) * 6)
+		self.assertEqual(len({id(card["project"]) for card in cards}), len(cards))
+		self.assertNotIn("cwd", cards[-1])
 
 	def test_a_draft_sync_flattens_the_catalog_once_whatever_its_number_of_drafts(self):
 		drafts = [{"session_id": f"d{index}", "text": "kept", "cwd": f"/work/repo/{index}"} for index in range(40)]

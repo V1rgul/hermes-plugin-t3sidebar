@@ -1043,6 +1043,7 @@ def card_rows(db, rows):
 	billing = card_billing_providers(db, billing_ids) if billing_ids else {}
 	projects = card_projects(getattr(db, "db_path", None)) if rows else []
 	owners = project_owners(projects)
+	projects_by_cwd = {}
 	result = []
 	for row, tip, provider in zip(rows, tips, providers):
 		chain = list(dict.fromkeys([row["id"], *(row.get("_lineage_ids") or [])]))
@@ -1061,7 +1062,12 @@ def card_rows(db, rows):
 			counts[key] = sum(values) if all(type(value) is int and value >= 0 for value in values) else None
 		item = {k: row[k] for k in LIST_FIELDS if k in row}
 		item["archived"] = bool(row.get("archived", False))
-		item.update(project=card_project(row.get("cwd"), projects, owners), provider=provider,
+		cwd = row.get("cwd")
+		if not isinstance(cwd, str):
+			cwd = None
+		if cwd not in projects_by_cwd:
+			projects_by_cwd[cwd] = card_project(cwd, projects, owners)
+		item.update(project=projects_by_cwd[cwd].copy(), provider=provider,
 			model=tip.get("model"), source=tip.get("source", row.get("source")), **counts)
 		item["total_tokens"] = counts["input_tokens"] + counts["output_tokens"] if all(value is not None for value in counts.values()) else None
 		result.append(item)
