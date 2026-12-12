@@ -963,6 +963,31 @@ class CompletionHookTests(unittest.TestCase):
 				self.assertEqual(self.native_flags(), {"human": 1})
 				self.assertEqual(self.markers(), {})
 
+	def test_fresh_receipts_are_not_swept_on_begin_and_end(self):
+		epoch = self.pin_epoch()
+		self.observer._capacity = 2
+		self.begin(turn="first")
+		epoch.now += self.observer._ttl
+		receipts = self.observer._receipts
+		with patch.object(receipts, "items", wraps=receipts.items) as sweep:
+			self.begin(turn="second")
+			self.end(turn="second")
+			self.assertEqual(self.markers()["human"]["done_token"], "second")
+			sweep.assert_not_called()
+
+	def test_a_delayed_begin_expires_before_the_receipt_inserted_ahead_of_it(self):
+		epoch = self.pin_epoch()
+		self.db.create_session("other", "cli")
+		self.begin(turn="recent")
+		# A worker can take its timestamp before another worker acquires the lock.
+		epoch.now -= 1
+		self.begin("other", "delayed")
+		epoch.now += self.observer._ttl + 1
+		self.end("other", "delayed")
+		self.assertEqual(self.markers(), {})
+		self.end(turn="recent")
+		self.assertIn("human", self.markers())
+
 	def test_receipts_are_bounded_expire_and_cleanup_fences_workers(self):
 		self.observer._capacity = 2
 		for turn in ("one", "two", "three"):

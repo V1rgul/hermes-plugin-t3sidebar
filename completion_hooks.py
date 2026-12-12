@@ -201,6 +201,7 @@ class CompletionObserver:
 		self.clock = clock
 		self._lock = RLock()
 		self._receipts = OrderedDict()
+		self._oldest_receipt_at = math.inf
 		self._latest = {}
 		self._closed = False
 		self._ttl = 24 * 60 * 60
@@ -210,10 +211,22 @@ class CompletionObserver:
 		from hermes_constants import get_hermes_home
 		return get_hermes_home().resolve() == self.home
 
+	def _set_receipt(self, key, receipt):
+		# Starts are timestamped before locking and ends refresh in place. A stale lower bound after refresh or eviction only triggers an early sweep.
+		self._oldest_receipt_at = min(self._oldest_receipt_at, receipt[0])
+		self._receipts[key] = receipt
+
 	def _prune(self, now):
-		for key, (created, *_) in list(self._receipts.items()):
-			if now - created > self._ttl:
-				self._receipts.pop(key, None)
+		if now - self._oldest_receipt_at > self._ttl:
+			oldest = math.inf
+			for key, receipt in list(self._receipts.items()):
+				if now - receipt[0] > self._ttl:
+					del self._receipts[key]
+				elif receipt[0] < oldest:
+					oldest = receipt[0]
+			self._oldest_receipt_at = oldest
+		elif len(self._receipts) <= self._capacity:
+			return
 		while len(self._receipts) > self._capacity:
 			self._receipts.popitem(last=False)
 		# A late end can outlive a newer receipt's eviction; a missing latest entry does not prove it is current.
@@ -241,7 +254,7 @@ class CompletionObserver:
 					return None
 				# Reserve before I/O so duplicate callbacks cannot both restore the archive.
 				pending = (started, None, False)
-				self._receipts[key] = pending
+				self._set_receipt(key, pending)
 			snapshot = native_snapshot(self.home, sid, dispatched_before=started_wall)
 			fired = heartbeat_fired_at(self.home, snapshot.aliases) if snapshot is not None else None
 			typed = snapshot is not None and typed_turn(conversation_history)
@@ -260,7 +273,7 @@ class CompletionObserver:
 					if snapshot is not None and typed:
 						self._resume(snapshot.root)
 					recorded = snapshot is not None and self._begin_run(snapshot.root, key[1], started_wall, fired)
-					self._receipts[key] = (started, snapshot, recorded, started_wall)
+					self._set_receipt(key, (started, snapshot, recorded, started_wall))
 					self._prune(now)
 		except Exception as exc:
 			log.debug("Completion begin observation unavailable (%s)", type(exc).__name__)
@@ -305,7 +318,7 @@ class CompletionObserver:
 				now = self.clock()
 				self._prune(now)
 				receipt = self._receipts.get(key)
-				self._receipts[key] = (now, None, False)
+				self._set_receipt(key, (now, None, False))
 				self._prune(now)
 			# Undelivered results already present at start are being consumed or stale; auto-resume debt can only be settled by a later report. Native Stop suppresses wake-ups until the next prompt.
 			before = receipt[1] if receipt is not None else None
@@ -350,6 +363,7 @@ class CompletionObserver:
 		with self._lock:
 			self._closed = True
 			self._receipts.clear()
+			self._oldest_receipt_at = math.inf
 			self._latest.clear()
 
 
