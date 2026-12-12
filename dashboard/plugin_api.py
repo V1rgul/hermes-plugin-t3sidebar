@@ -686,7 +686,7 @@ def runtime_stored_state(db, session_id, record):
 		lineage = db.compression_lineage(root)
 		if lineage and lineage[0] != root:
 			root = lineage[0]
-			archived = (db.get_session(root) or {}).get("archived")
+			archived = db.session_archived(root)
 	return {"stored": True, "archived": bool(archived), "root_id": root}
 
 

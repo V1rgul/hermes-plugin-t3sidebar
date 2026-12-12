@@ -313,11 +313,18 @@ class AuthoritySubagents(unittest.TestCase):
 	def test_authority_rows_report_stored_state_and_archive_flag(self):
 		with closing(NativeWriter(self.home / "state.db")) as db:
 			self.assertTrue(db.set_session_archived("durable", True, notify=False))
+			db.end_session("durable", "compression")
+			db.create_session("tip", "cli", parent_session_id="durable")
+			self.assertFalse(db.get_session("tip")["archived"])
+		self.rows.append({"id": "tip", "session_key": "tip", "source": "cli", "message_count": 0})
 		self.rows.append({"id": "draft", "session_key": "never-persisted", "source": "desktop", "message_count": 0})
-		with patch.object(ancillary, "read", AsyncMock(return_value={"subagents": []})):
+		store = backend.native_store.NativeStore
+		with patch.object(ancillary, "read", AsyncMock(return_value={"subagents": []})), \
+				patch.object(store, "get_session", autospec=True, side_effect=store.get_session) as reads:
 			rows = self.runtime()["sessions"]
 		self.assertEqual([(row["id"], row["stored"], row["archived"], row["root_id"]) for row in rows],
-			[("durable", True, True, "durable"), ("draft", False, False, None)])
+			[("durable", True, True, "durable"), ("tip", True, True, "durable"), ("draft", False, False, None)])
+		self.assertCountEqual([call.args[1] for call in reads.call_args_list], ["durable", "tip", "never-persisted"])
 
 	def test_persisted_history_is_not_erased_by_authority_runtime_zero(self):
 		with closing(NativeWriter(self.home / "state.db")) as db:

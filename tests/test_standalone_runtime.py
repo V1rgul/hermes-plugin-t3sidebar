@@ -450,8 +450,10 @@ class StandaloneRuntime(unittest.TestCase):
 		self.registry["draft"] = {**self.session("never-persisted", None), "source": "desktop", "history": [], "agent": None, "running": False}
 		self.registry["plain"] = self.session("collision", None)
 		before = (self.current / "state.db").read_bytes()
-		response = self.client.get("/runtime?profile=exact-profile")
+		with patch.object(NativeStore, "get_session", autospec=True, side_effect=NativeStore.get_session) as reads:
+			response = self.client.get("/runtime?profile=exact-profile")
 		self.assertEqual(response.status_code, 200, response.text)
+		self.assertNotIn("archived-root", [call.args[1] for call in reads.call_args_list])
 		facts = {row["id"]: (row["stored"], row["archived"], row["root_id"]) for row in response.json()["sessions"]}
 		self.assertEqual(facts, {"stored": (True, True, "archived-root"), "draft": (False, False, None), "plain": (True, False, "collision")})
 		self.assertEqual((self.current / "state.db").read_bytes(), before)
