@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 
@@ -502,6 +503,21 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertEqual(daily(fresh, series(fresh, "m")["input"])[6], 30)
 		self.db.message("s1", "user", call - 5, "a new human message")
 		self.assertEqual(self.payload(pricing=counting)["totals"]["user_messages"], 1)
+
+	def test_full_layout_cache_rebuilds_only_changed_and_evicted_sessions(self):
+		call = self.day[6] + 60
+		for session, when in (("a", call), ("b", call), ("c", call), ("older", self.day[0] - 86400)):
+			self.db.session(session)
+			self.db.message(session, "assistant", when, "ok")
+			self.db.usage(session, "m", "p", when, when, input=10)
+		with patch.object(history, "_LAYOUT_LIMIT", 3), patch.object(history, "_layout", wraps=history._layout) as build:
+			self.assertEqual(self.payload()["totals"]["tokens"], 30)
+			self.db.message("a", "user", call - 5, "new")
+			self.assertEqual(self.payload()["totals"]["user_messages"], 1)
+			self.assertEqual(self.payload(days=30)["totals"]["tokens"], 40)
+			self.assertEqual(build.call_count, 5, "three initial layouts, one replacement and one new session")
+			self.payload(days=90)
+			self.assertEqual(build.call_count, 6, "only one layout should have been evicted")
 
 	def test_database_is_opened_read_only(self):
 		call = self.day[6] + 60

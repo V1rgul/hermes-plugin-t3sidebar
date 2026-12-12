@@ -47,7 +47,7 @@ _cache_lock = threading.Lock()
 _price_memo = {}
 _price_memo_lock = threading.Lock()
 _LAYOUT_LIMIT = 20000
-_layouts = {}
+_layouts = OrderedDict()
 _layout_lock = threading.Lock()
 
 
@@ -468,10 +468,13 @@ def _session_layouts(conn, db_key, batch, non_human, message_query, sources_quer
 		fresh = {session_id: _layout(rows_by_session[session_id], messages.get(session_id, ()), signatures[session_id][1], signatures[session_id][3]) for session_id in stale}
 		layouts.update(fresh)
 		with _layout_lock:
-			if len(_layouts) + len(fresh) > _LAYOUT_LIMIT:
-				_layouts.clear()
-			for session_id, layout in fresh.items():
-				_layouts[(db_key, session_id)] = (signatures[session_id], layout)
+			# Evict by last rebuild, not by reads that revisit the whole window on each poll.
+			for session_id in stale:
+				key = (db_key, session_id)
+				_layouts[key] = (signatures[session_id], layouts[session_id])
+				_layouts.move_to_end(key)
+			while len(_layouts) > _LAYOUT_LIMIT:
+				_layouts.popitem(last=False)
 	for session_id in batch:
 		if rows_by_session[session_id]:
 			yield rows_by_session[session_id], layouts[session_id]
