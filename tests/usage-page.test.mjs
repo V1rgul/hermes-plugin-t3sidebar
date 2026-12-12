@@ -1342,7 +1342,16 @@ test('a fold and a new projection reuse the pooled history path until the drawn 
   // Only the step 3.5 days ago has x=250 on the 7d + 7d plot. Count its formatting, not DOM writes (React skips equal strings).
   const fixed = t.mock.method(Number.prototype, 'toFixed');
   const stepCount = () => fixed.mock.calls.filter(call => call.this === 250 && call.arguments[0] === 2).length;
+  const sort = Array.prototype.sort, firstReadings = [];
+  t.after(() => { Array.prototype.sort = sort; });
+  Array.prototype.sort = function (...args) {
+    const rows = sort.apply(this, args);
+    if (rows.length === history.length && rows[0]?.account === 'a' && Number.isFinite(rows[0].units)) firstReadings.push(rows[0]);
+    return rows;
+  };
   plugin.register(mock.ctx); await render(limitsPage());
+  assert.ok(firstReadings.length > 0);
+  assert.equal(firstReadings.length, new Set(firstReadings).size, 'the pooled line and past resets must not re-sort the same readings');
   const path = kind => $(`.su-line.su-${kind}`).getAttribute('d');
   const past = path('past'), projected = path('projected');
   assert.match(past, /^M0\.00,10\.00 H250\.00 V80\.00 H428\.57 V5\.00 .* H500\.00$/);

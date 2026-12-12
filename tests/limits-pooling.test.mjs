@@ -73,6 +73,25 @@ test('the pooled history summed once per distinct time equals the one re-summed 
   }
 });
 
+test('pooling and past resets reuse ordered readings and sort a shuffled history only once when rebuilding the pool', t => {
+  const readings = Object.freeze([
+    { t: 1, account: 'a', value: 10 }, { t: 2, account: 'b', value: 5 },
+    { t: 2, account: 'a', value: 20 }, { t: 2, account: 'a', value: 30 }
+  ].map(Object.freeze));
+  const shuffled = Object.freeze([readings[1], readings[2], readings[0], readings[3]]);
+  const points = referencePooledHistory(readings), markers = referencePastResetMarkers([], readings, 1, 2);
+  const sort = Array.prototype.sort;
+  let sorts = 0;
+  t.after(() => { Array.prototype.sort = sort; });
+  Array.prototype.sort = function (...args) { if (readings.includes(this[0])) sorts++; return sort.apply(this, args); };
+  const pooled = pooledHistory(readings);
+  assert.deepEqual(pooled, points);
+  assert.deepEqual(pastResetMarkers([], readings, 1, 2, null, pooled), markers);
+  assert.equal(sorts, 0);
+  assert.deepEqual(pastResetMarkers([], shuffled, 1, 2), markers);
+  assert.equal(sorts, 1);
+});
+
 test('past reset markers from the caller\'s pooled series equal the ones that rebuilt it, for every range', () => {
   const accounts = [{ id: 'b', label: 'Business', priority: 2 }, { id: 'c', plan: 'prolite', priority: 1 }, { id: 'a', priority: 1 }];
   const sample = (t, account, value, resets_at = null, units) => ({ t, account, value, resets_at, units });

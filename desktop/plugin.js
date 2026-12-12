@@ -3834,8 +3834,16 @@ export function limitSamples(accounts, history, windowKey, provider = null) {
   return samples.sort((a, b) => a.t - b.t);
 }
 const sampleUnits = sample => Number.isFinite(sample.units) ? sample.units : sample.value;
+// The chart already has limitSamples in time order; callers with their own readings may need a stable sort.
+function samplesByTime(samples) {
+  if (Array.isArray(samples) && samples.every((sample, index) => !index || sample.t - samples[index - 1].t >= 0)) return samples;
+  return [...samples].sort((a, b) => a.t - b.t);
+}
 export function pooledHistory(samples) {
-  const last = new Map(), points = [], sorted = [...samples].sort((a, b) => a.t - b.t);
+  return poolOrderedSamples(samplesByTime(samples));
+}
+function poolOrderedSamples(sorted) {
+  const last = new Map(), points = [];
   // Resum the current readings to avoid floating-point drift from incremental updates.
   sorted.forEach((sample, index) => {
     last.set(sample.account, sampleUnits(sample));
@@ -3988,10 +3996,13 @@ export function resetMarkers(projection, from, to, minShare = 0.01) {
     return { t: group.t, accounts };
   }).filter(group => group.accounts.length);
 }
-export function pastResetMarkers(accounts, samples, from, to, provider = null, pooled = pooledHistory(samples || [])) {
+export function pastResetMarkers(accounts, samples, from, to, provider = null, pooled) {
+  return pastResetsFromOrderedSamples(accounts, samplesByTime(samples || []), from, to, provider, pooled);
+}
+function pastResetsFromOrderedSamples(accounts, samples, from, to, provider, pooled = poolOrderedSamples(samples)) {
   const info = new Map((accounts || []).map((account, index) => [account.id, { label: account.label || account.id, plan_label: planLabel(provider, account.plan), priority: Number.isFinite(account.priority) ? account.priority : Infinity, index }]));
   const previous = new Map(), steps = [];
-  for (const sample of [...(samples || [])].sort((a, b) => a.t - b.t)) {
+  for (const sample of samples) {
     const before = previous.get(sample.account);
     previous.set(sample.account, sample);
     if (!before || sample.t <= from || sample.t > to) continue;
@@ -4866,7 +4877,7 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
   const held = view.past !== target.past || view.future !== target.future;
   const horizonS = view.future;
   const samples = useMemo(() => limitSamples(provider.accounts, provider.history, windowKey, providerId), [provider, windowKey, providerId]);
-  const past = useMemo(() => pooledHistory(samples), [samples]);
+  const past = useMemo(() => poolOrderedSamples(samples), [samples]);
   const projection = useMemo(() => projectPool(provider.accounts, provider.history, windowKey, now, horizonS, { lookbackS, provider: providerId, samples }), [provider, windowKey, now, horizonS, lookbackS, providerId, samples]);
   const start = now - view.past, end = now + view.future, targetStart = now - target.past, targetEnd = now + target.future;
   useLayoutEffect(() => {
@@ -4883,7 +4894,7 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
   useEffect(() => () => glide.current.run?.cancel(), []);
   const waste = useMemo(() => wasteMarks(projection).filter(mark => mark.t > now && mark.t < end), [projection, now, end]);
   const resets = useMemo(() => resetMarkers(projection, now, end), [projection, now, end]);
-  const pastResets = useMemo(() => pastResetMarkers(provider.accounts, samples, start, now, providerId, past), [provider, samples, start, now, providerId, past]);
+  const pastResets = useMemo(() => pastResetsFromOrderedSamples(provider.accounts, samples, start, now, providerId, past), [provider, samples, start, now, providerId, past]);
   const flags = useMemo(() => bankedFlags(provider.accounts, now, end), [provider, now, end]);
   // An older reading can exceed today’s capacity after a plan change.
   const cap = useMemo(() => past.reduce((max, point) => Math.max(max, point.value), projection.capacity || BASE_PLAN_UNITS), [past, projection.capacity]);
