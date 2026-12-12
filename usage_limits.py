@@ -420,7 +420,7 @@ def _read_anthropic(token, fetcher, clock):
 	return anthropic_snapshot(fetcher(token), clock())
 
 
-def _cached_plan(account_id, token, fetcher, clock):
+def _cached_plan(account_id, token, fetcher, clock, timeout=None):
 	"""A plan read can outlive the collection deadline; one in-flight request per home and account prevents pileups and out-of-order results."""
 	key = _plan_key(account_id)
 	now = float(clock())
@@ -429,16 +429,31 @@ def _cached_plan(account_id, token, fetcher, clock):
 		if key in _PLAN_INFLIGHT or checked is not None and 0 <= now - checked < (PLAN_INTERVAL_S if ok else PLAN_RETRY_S):
 			return plan
 		_PLAN_INFLIGHT.add(key)
-	fresh = None
-	try:
-		fresh = fetcher(token)
-	except Exception:
+
+	def read():
 		fresh = None
-	finally:
-		with _PLAN_LOCK:
-			_PLAN_INFLIGHT.discard(key)
-			_PLAN_READ[key] = (now, fresh if fresh is not None else plan, fresh is not None)
-	return fresh if fresh is not None else plan
+		try:
+			fresh = fetcher(token)
+		except Exception:
+			pass
+		finally:
+			with _PLAN_LOCK:
+				_PLAN_INFLIGHT.discard(key)
+				_PLAN_READ[key] = (now, fresh if fresh is not None else plan, fresh is not None)
+
+	if timeout is None:
+		read()
+	else:
+		try:
+			thread = threading.Thread(target=contextvars.copy_context().run, args=(read,), name="t3sidebar-limits-plan", daemon=True)
+			thread.start()
+		except BaseException:
+			with _PLAN_LOCK:
+				_PLAN_INFLIGHT.discard(key)
+			raise
+		thread.join(max(0.0, float(timeout)))
+	with _PLAN_LOCK:
+		return _PLAN_READ.get(key, (None, None, False))[1]
 
 
 def _plan_key(account_id):
@@ -446,25 +461,6 @@ def _plan_key(account_id):
 		return (_home_key(_default_home()), account_id)
 	except Exception:
 		return ("", account_id)
-
-
-def _last_plan(account_id):
-	with _PLAN_LOCK:
-		return _PLAN_READ.get(_plan_key(account_id), (None, None, False))[1]
-
-
-def _call_with_deadline(fn, timeout):
-	result = [TIMEOUT]
-
-	def run():
-		try:
-			result[0] = fn()
-		except Exception:
-			result[0] = None
-	thread = threading.Thread(target=contextvars.copy_context().run, args=(run,), name="t3sidebar-limits-plan", daemon=True)
-	thread.start()
-	thread.join(max(0.0, float(timeout)))
-	return result[0]
 
 
 def _is_xai_oauth_token(token):
@@ -899,8 +895,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 		for account, token in xai_plans:
 			if account["error"] is None and account["snapshot"]:
 				plan_id = f"xai-oauth:{account['id']}"
-				plan = _call_with_deadline(lambda plan_id=plan_id, token=token: _cached_plan(plan_id, token, lambda token: None if xai_expiring(token) else fetch_xai_plan(token), clock), PLAN_DEADLINE_S)
-				account["snapshot"]["plan"] = _last_plan(plan_id) if plan is TIMEOUT else plan
+				account["snapshot"]["plan"] = _cached_plan(plan_id, token, lambda token: None if xai_expiring(token) else fetch_xai_plan(token), clock, timeout=PLAN_DEADLINE_S)
 	finally:
 		requests.clear()
 		slots.clear()

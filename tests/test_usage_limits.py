@@ -1679,16 +1679,36 @@ class XaiLimitsTests(NoNetworkTestCase):
 				(reading,) = collect_xai(pool, body=None, plan=None)
 				self.assertEqual((reading["accounts"][0]["error"], self.network), ("no_data", []))
 
-	def test_the_plan_is_read_at_the_first_collection_then_hourly(self):
-		token, now, plans = xai_jwt("ok"), [NOW], []
-		answers = iter(("X Premium", "SuperGrok"))
+	def test_plan_workers_start_only_when_the_hourly_read_or_retry_is_due(self):
+		token, now, plans, workers = xai_jwt("ok"), [NOW], [], []
+		track_workers(self, workers, "t3sidebar-limits-plan")
+		answers = iter(("X Premium", None, "SuperGrok"))
 		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "auth_type": "oauth", "access_token": token, "base_url": XAI_ROUTE}]}
 		collect = lambda: collect_xai(pool, plan=lambda token: plans.append(token) or next(answers), clock=lambda: now[0])[0]["accounts"][0]["snapshot"]["plan"]
 		self.assertEqual((collect(), plans), ("X Premium", [token]))
 		now[0] += limits.PLAN_INTERVAL_S - 1
 		self.assertEqual((collect(), plans), ("X Premium", [token]))
+		self.assertEqual(len(workers), 1)
 		now[0] += 1
-		self.assertEqual((collect(), plans), ("SuperGrok", [token, token]))
+		self.assertEqual((collect(), plans), ("X Premium", [token, token]))
+		now[0] += limits.PLAN_RETRY_S - 1
+		self.assertEqual((collect(), len(workers)), ("X Premium", 2))
+		now[0] += 1
+		self.assertEqual((collect(), plans), ("SuperGrok", [token] * 3))
+
+	def test_failed_plan_worker_start_does_not_block_the_next_collection(self):
+		pool = {"xai-oauth": [{"id": "x00001", "auth_type": "oauth", "access_token": xai_jwt("ok"), "base_url": XAI_ROUTE}]}
+		start = threading.Thread.start
+
+		def fail_plan_start(thread):
+			if thread.name == "t3sidebar-limits-plan":
+				raise RuntimeError("plan worker unavailable")
+			start(thread)
+
+		with patch.object(threading.Thread, "start", fail_plan_start), self.assertRaisesRegex(RuntimeError, "plan worker unavailable"):
+			collect_xai(pool, clock=lambda: NOW)
+		(reading,) = collect_xai(pool, clock=lambda: NOW)
+		self.assertEqual(reading["accounts"][0]["snapshot"]["plan"], "X Premium")
 
 	def test_a_token_that_reaches_its_expiry_margin_mid_collection_is_not_sent(self):
 		# Credentials may expire after admission but before either xAI request.
@@ -1845,13 +1865,8 @@ class XaiLimitsTests(NoNetworkTestCase):
 			if thread not in workers:
 				return join(thread, timeout)
 			timeouts.append(timeout)
-			self.assertEqual(timeout, limits.PLAN_DEADLINE_S)
-			if len(timeouts) == 1:
-				self.assertTrue(entered.wait(WATCHDOG_S), "the first plan read entered")
-				join(thread, 0)
-			else:
-				join(thread, WATCHDOG_S)
-				self.assertFalse(thread.is_alive(), "a duplicate lookup did not start a second plan read")
+			self.assertTrue(entered.wait(WATCHDOG_S), "the first plan read entered")
+			join(thread, 0)
 		track_workers(self, workers, "t3sidebar-limits-plan")
 		self.enterContext(patch.object(threading.Thread, "join", join_at_deadline))
 		self.addCleanup(release_workers, self, release, workers)
@@ -1862,7 +1877,8 @@ class XaiLimitsTests(NoNetworkTestCase):
 		self.assertEqual((reading["accounts"][0]["error"], reading["accounts"][0]["snapshot"]["plan"]), (None, "X Premium"))
 		(reading,) = collect_xai(pool, plan=hanging, clock=lambda: now[0])
 		self.assertEqual((reads, reading["accounts"][0]["snapshot"]["plan"]), ([token], "X Premium"))
-		self.assertEqual(timeouts, [limits.PLAN_DEADLINE_S] * 2)
+		self.assertEqual(len(workers), 2)
+		self.assertEqual(timeouts, [limits.PLAN_DEADLINE_S])
 		release_workers(self, release, workers)
 		(reading,) = collect_xai(pool, plan=hanging, clock=lambda: now[0])
 		self.assertEqual((reads, reading["accounts"][0]["snapshot"]["plan"]), ([token], "SuperGrok"))
