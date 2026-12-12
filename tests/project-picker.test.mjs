@@ -22,14 +22,14 @@ async function mount(mode = 'filter') {
 	controller = createController(mock.ctx);
 	root = createRoot(document.getElementById('app'));
 	const selected = [], closed = [];
-	const scope = captureScope();
-	await mock.queryClient.ensureQueryData({ queryKey: [...scopeKey(scope), 'projects'], queryFn: () => controller.projects(scope) });
-	await mock.queryClient.ensureQueryData({ queryKey: [...scopeKey(scope), 'project-home'], queryFn: () => controller.projectHome(scope) });
-	await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(ProjectPicker, {
-		controller, scope: captureScope(), mode, filterProject: cwd => selected.push(cwd), close: () => closed.push(true)
-	}))));
-	await tick(); await tick();
-	return { selected, closed };
+	const render = async () => {
+		await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(ProjectPicker, {
+			controller, scope: captureScope(), mode, filterProject: cwd => selected.push(cwd), close: () => closed.push(true)
+		}))));
+		await tick(); await tick();
+	};
+	await render();
+	return { selected, closed, render };
 }
 const groupedFixture = () => {
 	mock.control.home = '/home/fixture';
@@ -207,6 +207,43 @@ const freshFixture = () => {
 };
 const labelled = () => [...document.querySelectorAll('.sf-project-new')].map(node => node.closest('button').querySelector('.sf-project-name').textContent);
 
+test('the picker accepts a selection while waiting for New labels from the current activation', async t => {
+	freshFixture();
+	const { selected, closed, render } = await mount();
+	assert.deepEqual(labelled(), ['Fresh', 'Multi']);
+	const { connectionId, profile } = captureScope();
+	mock.switchScope(connectionId, profile);
+	const start = mock.calls.length, request = mock.host.request, held = Promise.withResolvers();
+	const reads = method => mock.calls.slice(start).filter(call => call[2] === method).length;
+	t.mock.method(mock.host, 'request', async (method, params) => {
+		const result = await request(method, params);
+		if (method === 'projects.list') await held.promise;
+		return result;
+	});
+	try {
+		await render();
+		assert.ok(button('Filter by Fresh'), 'the optional catalog must not block the tree');
+		assert.deepEqual(labelled(), [], 'a reconnect must not reuse creation times from the previous activation');
+		assert.equal(reads('projects.list'), 1);
+		await click(button('Filter by Fresh'));
+		assert.deepEqual(selected, ['/home/fixture/fresh']);
+		assert.equal(closed.length, 1);
+	} finally { await act(async () => held.resolve()); await tick(); }
+	assert.deepEqual(labelled(), ['Fresh', 'Multi']);
+	assert.equal(reads('projects.tree'), 1, 'adding the labels must not reload the tree');
+});
+
+test('retrying a failed tree also recovers missing New labels', async () => {
+	freshFixture(); mock.control.projectError = true;
+	await mount();
+	assert.match(document.querySelector('[role=alert]').textContent, /fixture projects unavailable/);
+	assert.equal(button('Filter by Fresh'), null);
+	mock.control.projectError = false;
+	await click(document.querySelector('[role=alert] button'));
+	assert.ok(button('Filter by Fresh'));
+	assert.deepEqual(labelled(), ['Fresh', 'Multi']);
+});
+
 for (const mode of ['filter', 'new']) {
 	test(`${mode} picker labels new projects in place, once per project`, async () => {
 		freshFixture(); await mount(mode);
@@ -219,9 +256,12 @@ for (const mode of ['filter', 'new']) {
 	});
 }
 
-test('a failed catalog read keeps the picker working without labels', async () => {
-	freshFixture(); mock.control.projectListError = true;
-	await mount('new');
+test('a failed catalog refresh keeps the picker working without stale labels', async () => {
+	freshFixture(); await mount('new');
+	assert.deepEqual(labelled(), ['Fresh', 'Multi']);
+	mock.control.projectListError = true;
+	await act(async () => mock.queryClient.invalidateQueries({ queryKey: scopeKey(captureScope()) })); await tick();
 	assert.ok(button('New session in Fresh'));
+	assert.equal(document.querySelector('[role=alert]'), null);
 	assert.deepEqual(labelled(), []);
 });

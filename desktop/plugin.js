@@ -1397,11 +1397,10 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       await this.ackDone(scope, row);
       check(scope); refresh(scope, { queryKey: [...scopeKey(scope), 'sessions'] });
     },
-    async projects(scope) {
-      // Only projects.list supplies creation times for the pickers’ New labels.
-      const [tree, catalog] = await Promise.all([projectsFor(scope), activeRequest(scope, 'projects.list', {}).catch(() => null)]);
-      const created = new Map((Array.isArray(catalog?.projects) ? catalog.projects : []).filter(p => Number.isFinite(p?.created_at)).map(p => [p.id, p.created_at]));
-      return { projects: tree.projects.map(choice => created.has(choice.projectId) ? { ...choice, createdAt: created.get(choice.projectId) } : choice) };
+    projects: scope => projectsFor(scope),
+    async projectCreationTimes(scope) {
+      const catalog = await activeRequest(scope, 'projects.list', {});
+      return new Map((Array.isArray(catalog?.projects) ? catalog.projects : []).filter(p => Number.isFinite(p?.created_at)).map(p => [p.id, p.created_at]));
     },
 
     async projectHome(scope) {
@@ -2985,6 +2984,8 @@ export function ProjectPicker({ controller, scope, close, mode = 'new', selected
   const alive = useRef(true), creationKeys = useRef(new Map());
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const projects = useQuery({ queryKey: [...scopeKey(scope), 'projects'], queryFn: () => controller.projects(scope), retry: false });
+  // Only the New labels need projects.list. Keep them out of the shared tree so choices are usable as soon as it arrives.
+  const created = useQuery({ queryKey: [...scopeKey(scope), 'projects', 'created-at'], queryFn: () => controller.projectCreationTimes(scope), retry: false });
   const home = useQuery({ queryKey: [...scopeKey(scope), 'project-home'], queryFn: () => controller.projectHome(scope), retry: false, staleTime: Infinity });
   const filtering = mode === 'filter', moving = mode === 'move';
   const select = async project => {
@@ -3013,8 +3014,10 @@ export function ProjectPicker({ controller, scope, close, mode = 'new', selected
   const choiceProps = { scope, controller, filterProject, busy, setEditor, release, onSelect: choose };
   const owned = key => editor?.key === key ? editor : null;
   const verb = filtering ? 'Filter by' : moving ? 'Move to' : 'New session in';
+  const now = Date.now(), times = created.isError ? null : created.data;
+  const fresh = choice => isNewProject({ createdAt: times?.get(choice.projectId), sessionCount: choice.sessionCount }, now);
   const renderChoice = (choice, pathOnly = false) => h(ProjectChoice, { ...choiceProps, key: choice.id, owner: `choice:${choice.id}`, choice, pathOnly, editor: owned(`choice:${choice.id}`),
-    selected: (filtering || moving) && selected === choice.path, label: `${verb} ${choice.name}${pathOnly ? `: ${prepared.paths.get(choice)}` : ''}`,
+    fresh: !pathOnly && fresh(choice), selected: (filtering || moving) && selected === choice.path, label: `${verb} ${choice.name}${pathOnly ? `: ${prepared.paths.get(choice)}` : ''}`,
     displayPath: prepared.paths.get(choice) });
   return h('div', { ref: menuRef, className: 'sf-menu sf-project-picker', 'aria-label': filtering ? 'Choose project filter' : moving ? 'Choose project to move the session to' : 'Choose project for new session' },
     h('strong', null, filtering ? 'Filter by project' : moving ? 'Move to…' : 'New session in…'),
@@ -3024,18 +3027,17 @@ export function ProjectPicker({ controller, scope, close, mode = 'new', selected
         onClick: () => { controller.check(scope); filterProject('*'); close(); } }, h('span', { className: 'sf-project-icon', 'aria-hidden': true }, icon('ListFilter', '≡')), h('span', { className: 'sf-project-details' }, h('span', { className: 'sf-project-name' }, 'All projects'))) : null,
       ...groups.map(group => group.multiple ? h('div', { key: group.id, className: 'sf-project-group', role: 'group', 'aria-label': group.name },
         // Key the heading editor by the project: filtering can replace its representative folder without replacing the heading.
-        h(ProjectChoice, { ...choiceProps, owner: `heading:${group.id}`, choice: group.choices[0], heading: true, label: `Project ${group.name}`, editor: owned(`heading:${group.id}`) }),
+        h(ProjectChoice, { ...choiceProps, owner: `heading:${group.id}`, choice: group.choices[0], heading: true, fresh: fresh(group.choices[0]), label: `Project ${group.name}`, editor: owned(`heading:${group.id}`) }),
         ...group.choices.map(choice => renderChoice(choice, true))) : renderChoice(group.choices[0]))),
     projects.isLoading ? h('div', { role: 'status' }, 'Loading projects…') : null,
-    projects.isError ? h('div', { role: 'alert' }, projects.error.message, h(sdk.Button, { onClick: () => projects.refetch() }, 'Retry projects')) : null,
+    projects.isError ? h('div', { role: 'alert' }, projects.error.message, h(sdk.Button, { onClick: () => { void projects.refetch(); if (created.isError) void created.refetch(); } }, 'Retry projects')) : null,
     projects.data && !groups.length ? h('div', { role: 'status' }, prepared.groups.length ? 'No matching projects' : 'No projects available') : null,
     busy ? h('div', { role: 'status' }, moving ? 'Moving session…' : 'Creating session…') : null,
     error ? h('div', { role: 'alert' }, error) : null);
 }
-const ProjectChoice = memo(function ProjectChoice({ owner: key, choice, selected, scope, controller, filterProject, busy, label, displayPath, onSelect, editor, setEditor, release, heading = false, pathOnly = false }) {
+const ProjectChoice = memo(function ProjectChoice({ owner: key, choice, fresh, selected, scope, controller, filterProject, busy, label, displayPath, onSelect, editor, setEditor, release, heading = false, pathOnly = false }) {
   useEffect(() => () => release(key), [release, key]);
   const setOpen = useCallback(open => setEditor(current => current?.key === key ? { ...current, open } : current), [setEditor, key]);
-  const fresh = !pathOnly && isNewProject(choice);
   const openMenu = event => { event.preventDefault(); event.stopPropagation(); if (busy) return; controller.check(scope); setEditor({ key, open: true }); };
   const button = h(sdk.Button, { type: 'button', variant: 'ghost', className: `sf-project-choice${heading ? ' sf-project-heading' : pathOnly ? ' sf-project-folder' : ''}`, disabled: busy, 'aria-disabled': heading || undefined, 'aria-label': label, 'aria-description': fresh ? 'New project' : undefined, 'aria-pressed': heading ? undefined : selected, ...(heading ? null : sharedTip(choice.path)),
     // Cancel the Radix trigger's default toggle so a left click selects the project instead of reopening its editor.
