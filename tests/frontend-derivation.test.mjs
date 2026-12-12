@@ -56,6 +56,31 @@ test('unchanged polls without snoozes advance ages without reclassifying or sort
 	} finally { Array.prototype.sort = originalSort; Date.now = realNow; }
 });
 
+test('editing a listed draft does not re-sort history, but an orphan still follows its edit time', async t => {
+	await mount();
+	const key = flow.draftSyncKey(flow.captureScope());
+	const publish = async drafts => { await act(async () => mock.queryClient.setQueryData(key, drafts)); await tick(); };
+	const draft = (session_id, edited_at) => ({ session_id, edited_at, cwd: '/drafts' });
+	const now = Date.now() / 1000;
+	const orphans = [draft('first', now), draft('second', now - 1)];
+	const order = () => [...document.querySelectorAll('[data-section="active"] .sf-row')].slice(0, 2).map(node => node.dataset.sessionId);
+	const sort = Array.prototype.sort;
+	let sorts = 0;
+	t.after(() => { Array.prototype.sort = sort; });
+	Array.prototype.sort = function (...args) { if (this[0]?.section) sorts++; return sort.apply(this, args); };
+	await publish([...orphans, draft('probe-1', now)]);
+	assert.deepEqual(order(), ['first', 'second']);
+	assert.ok(sorts > 0);
+	sorts = 0;
+	await publish([...orphans, draft('probe-1', now + 1)]);
+	assert.equal(sorts, 0, 'a listed draft timestamp does not affect the shelves');
+	assert.equal(mock.queryClient.getQueryData(key).at(-1).edited_at, now + 1, 'sync retains the actual timestamp');
+	await publish([orphans[0], draft('second', now + 2), draft('probe-1', now + 1)]);
+	assert.deepEqual(order(), ['second', 'first']);
+	await publish([]);
+	assert.deepEqual(order(), ['probe-0', 'probe-1']);
+});
+
 test('session search reuses row text and normalizes each query once, then refreshes changed fields', async () => {
 	await mount();
 	const lower = String.prototype.toLowerCase, trim = String.prototype.trim;

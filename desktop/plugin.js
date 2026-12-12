@@ -3080,9 +3080,6 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const [settled, setSettled] = useState(false);
   const draftFocus = useRef(null);
   const lastSend = useRef(null);
-  // Keep draft sync separate from list invalidation and wait for the initial feeds to resolve the focused session's folder.
-  const drafts = useQuery({ queryKey: draftSyncKey(scope), queryFn: () => controller.syncDrafts(scope, () => draftFocus.current?.()), placeholderData: () => controller.localDrafts(scope),
-    enabled: loaded, refetchInterval: DRAFT_SYNC_MS, staleTime: DRAFT_SYNC_MS, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false });
   useEffect(() => { if (loaded) setSettled(true); }, [loaded]);
   const previousLimits = useRef({ limit, archiveLimit });
   useEffect(() => {
@@ -3097,7 +3094,6 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const liveCounts = useMemo(() => rememberSubagents(live, subagentMemory.current, scopeId), [live, scopeId]);
   const rich = sessions.data?.sessions || EMPTY_ROWS, extra = sessions.data?.capped ? EMPTY_ROWS : expanded.data?.sessions || EMPTY_ROWS;
   const archivedRows = archives.data?.sessions || EMPTY_ROWS;
-  const serverDrafts = drafts.data || EMPTY_ROWS;
   const listed = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
   // Unlisted roots come from the loaded pages alone, so fetched cards cannot remove themselves from their own query key.
   const unlisted = useMemo(() => unlistedRoots(listed, live), [listed, live]);
@@ -3109,6 +3105,11 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   // Fetched cards rank below every loaded page.
   const stored = useMemo(() => cardRows.length ? mergeStored(rich, [...cardRows, ...extra], true, archivedRows) : listed, [listed, cardRows, rich, extra, archivedRows]);
   const merged = useMemo(() => overlayLive(stored, live), [stored, live]);
+  // Listed cards only use draft presence. Query structural sharing keeps the shelves stable while typing, without dropping timestamps from sync or orphan cards.
+  const selectDrafts = useCallback(items => items.map(item => stored.known.has(item.session_id) ? { session_id: item.session_id } : item), [stored]);
+  const drafts = useQuery({ queryKey: draftSyncKey(scope), queryFn: () => controller.syncDrafts(scope, () => draftFocus.current?.()), placeholderData: () => controller.localDrafts(scope),
+    select: selectDrafts, enabled: loaded, refetchInterval: DRAFT_SYNC_MS, staleTime: DRAFT_SYNC_MS, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false });
+  const serverDrafts = drafts.data || EMPTY_ROWS;
   const rows = useMemo(() => withDraftRows(merged, serverDrafts), [merged, serverDrafts]);
   // Matching a conversation ID is useful visually, but does not authorize focused-session side effects on this gateway.
   const unresolvedMatches = useMemo(() => activeId && !activeOwner ? rows.filter(row => hasAlias(row, activeId)) : EMPTY_ROWS, [activeId, activeOwner, rows]);
