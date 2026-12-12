@@ -2769,7 +2769,7 @@ function exitGhost(element) {
   ghost.style.pointerEvents = 'none';
   return ghost;
 }
-function SessionWindow({ entries, section, renderRow, navigators, rowRefs, animate = false, menuKey = null, strideKey = null }) {
+function SessionWindow({ entries, section, renderRow, navigators, rowRefs, closed = false, animate = false, menuKey = null, strideKey = null }) {
   const body = useRef(null), pending = useRef(null), viewportHeight = useRef(null), scrollHeight = useRef(0);
   const [stride, setStride] = useState(DEFAULT_CARD_STRIDE), strideRef = useRef(DEFAULT_CARD_STRIDE);
   useLayoutEffect(() => { const next = cardStride(body.current); strideRef.current = next; setStride(next); }, [strideKey]);
@@ -2781,15 +2781,19 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
   const windowing = useRef(windowed);
   const positions = useMemo(() => new Map(entries.map((row, index) => [row.key, index])), [entries]);
   // React removes the slot before the layout effect, so keep its detached node long enough to make an exit ghost.
-  const slots = useRef(new Map()), previousKeys = useRef(null), slotRefs = useRef(new Map());
+  const slots = useRef(new Map()), previousSlots = useRef({}), slotRefs = useRef(new Map());
+  const keys = useMemo(() => windowed ? null : entries.map(row => row.key), [entries, windowed]);
   const slotRef = key => {
     if (!slotRefs.current.has(key)) slotRefs.current.set(key, element => { if (element) slots.current.set(key, element); });
     return slotRefs.current.get(key);
   };
   useLayoutEffect(() => {
-    const keys = windowed ? null : entries.map(row => row.key), before = previousKeys.current, container = body.current;
-    previousKeys.current = keys;
-    const motion = animate && keys && before && container && typeof container.animate === 'function' && !reducedMotion();
+    const { keys: before, closed: wasClosed } = previousSlots.current;
+    previousSlots.current = { keys, closed };
+    if (keys === before) return;
+    // The closing commit runs before pinShelfBodies sets the inline height that marks a fold in progress.
+    const container = body.current, folded = closed && wasClosed && !container?.parentElement?.style.height;
+    const motion = animate && !folded && keys && before && container && typeof container.animate === 'function' && !reducedMotion();
     if (motion) {
       const present = new Set(keys), previous = new Set(before), size = strideRef.current;
       before.forEach((key, index) => {
@@ -2813,7 +2817,7 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
     } else {
       for (const key of slots.current.keys()) if (!positions.has(key)) { slots.current.delete(key); slotRefs.current.delete(key); }
     }
-  }, [entries, windowed, animate, positions]);
+  }, [keys, windowed, animate, positions, closed]);
   const update = useCallback(() => {
     const element = body.current?.parentElement;
     if (!element) return;
@@ -3270,7 +3274,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   };
   const renderSection = section => {
     const entries = sections[section], closed = isClosed(section);
-    const items = h(SessionWindow, { entries, section, renderRow, navigators, rowRefs, animate: settled, menuKey: menu?.open ? menu.key : null, strideKey: section === 'pinned' ? pinnedLines : null });
+    const items = h(SessionWindow, { entries, section, renderRow, navigators, rowRefs, closed, animate: settled, menuKey: menu?.open ? menu.key : null, strideKey: section === 'pinned' ? pinnedLines : null });
     const headerless = section === 'active' || section === 'pinned';
     const floors = section === 'active' ? { '--sf-floor-cards': SHELVES.filter(other => !isClosed(other) && sections[other].length > 0).length } : null;
     return h('section', { key: section, className: 'sf-section', 'aria-label': LABELS[section], 'data-section': section, 'data-populated': entries.length > 0, 'data-closed': closed, style: { '--sf-count': entries.length, ...floors } },

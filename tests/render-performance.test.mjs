@@ -30,6 +30,44 @@ afterEach(async () => {
   mock.control.disposers.forEach(dispose => dispose()); mock.reset();
 });
 
+test('search skips slot motion only after a shelf has finished folding', async t => {
+  const archived = mock.control.rows.find(item => item.id === 'archived');
+  mock.control.rows.push({ ...archived, id: 'other-archive', title: 'Other archive' });
+  await mount();
+  const search = document.querySelector('input[type=search]'), retained = row('archived');
+  const clone = t.mock.method(row('other-archive').closest('.sf-slot'), 'cloneNode');
+  const motion = { archived: [], working: [], snoozed: [] }, animate = HTMLElement.prototype.animate;
+  HTMLElement.prototype.animate = function () {
+    if (this.classList.contains('sf-slot')) motion[this.closest('section').dataset.section]?.push(this.dataset.exiting ? 'exit' : 'enter');
+    return { finished: Promise.resolve() };
+  };
+  t.after(() => { if (animate === undefined) delete HTMLElement.prototype.animate; else HTMLElement.prototype.animate = animate; });
+  await click(button('Working (1)'));
+  await click(button('Archived (2)'));
+
+  // Keep the Snoozed fold in flight while Archived is already at rest.
+  const snoozed = document.querySelector('[data-section=snoozed]'), fold = Promise.withResolvers();
+  const transition = { transitionProperty: 'flex-grow', currentTime: 0, effect: { getComputedTiming: () => ({ endTime: 220 }) }, finished: fold.promise };
+  for (const node of document.querySelectorAll('.sf-shelves, .sf-shelves > section')) node.getAnimations = () => node === snoozed ? [transition] : [];
+  snoozed.querySelector('.sf-section-body').getBoundingClientRect = () => ({ height: transition.currentTime ? 0 : 54 });
+  await click(button('Snoozed (1)'));
+  await input(search, 'SDK inventory');
+  await input(search, '');
+  snoozed.getAnimations = () => [];
+  fold.resolve(); await tick();
+  assert.deepEqual(motion.working, ['exit', 'enter'], 'search opens Working and clearing it starts the fold');
+  assert.deepEqual(motion.archived, []);
+  assert.equal(clone.mock.callCount(), 0);
+
+  await input(search, 'SDK inventory');
+  await click(button('Archived (1)'));
+  assert.ok(row('archived') === retained);
+  assert.deepEqual(motion.archived, [], 'reopening does not replay hidden changes');
+  await input(search, '');
+  assert.deepEqual(motion.archived, ['enter']);
+  assert.deepEqual(motion.snoozed, ['exit', 'enter'], 'only the first search ran while the pinned body was still visible');
+});
+
 test('toolbar/search retain cards; folding and focus only render affected cards and preserve local menu state', async () => {
   await mount();
   const descriptor = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, 'format');
