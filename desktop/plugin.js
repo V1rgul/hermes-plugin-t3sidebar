@@ -2805,7 +2805,12 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
         animateSlot(slot, 0, size).finished.then(() => { slot.style.removeProperty('overflow'); }, () => {});
       }
     }
-    for (const key of slots.current.keys()) if (!positions.has(key)) { slots.current.delete(key); slotRefs.current.delete(key); }
+    if (windowed) {
+      // Windowed slots have no ref, even when the same keys survive a search change.
+      if (before) { slots.current.clear(); slotRefs.current.clear(); }
+    } else {
+      for (const key of slots.current.keys()) if (!positions.has(key)) { slots.current.delete(key); slotRefs.current.delete(key); }
+    }
   }, [entries, windowed, animate, positions]);
   const update = useCallback(() => {
     const element = body.current?.parentElement;

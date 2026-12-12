@@ -106,6 +106,23 @@ test('small-list keyboard reveal consumes focus immediately without stealing lat
 	}
 });
 
+test('entering windowing releases small-list slots and ref callbacks even when their keys survive', async () => {
+	const fixture = windowFixture(), small = fixture.entries.slice(-8), probe = small[0].key;
+	const set = Map.prototype.set;
+	let slots, refs;
+	Map.prototype.set = function (key, value) {
+		if (key === probe && value?.className === 'sf-slot') slots = this;
+		if (key === probe && typeof value === 'function') refs = this;
+		return set.call(this, key, value);
+	};
+	try { await render(fixture.tree(small)); } finally { Map.prototype.set = set; }
+	assert.deepEqual([slots.size, refs.size], [small.length, small.length]);
+	const node = slots.get(probe);
+	await render(fixture.tree(fixture.entries));
+	assert.equal(node.isConnected, false);
+	assert.deepEqual([slots.size, refs.size], [0, 0], 'no detached slots or callbacks remain cached');
+});
+
 test('crossing the window threshold synchronizes cached scroll and last-positive viewport height', async t => {
 	const resize = observeViewport(t), fixture = windowFixture(), small = fixture.entries.slice(0, 80), large = fixture.entries.slice(0, 81);
 	await render(fixture.tree(small));
