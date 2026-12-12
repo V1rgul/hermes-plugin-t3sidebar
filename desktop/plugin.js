@@ -2773,7 +2773,9 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
   const body = useRef(null), pending = useRef(null), viewportHeight = useRef(null), scrollHeight = useRef(0);
   const [stride, setStride] = useState(DEFAULT_CARD_STRIDE), strideRef = useRef(DEFAULT_CARD_STRIDE);
   useLayoutEffect(() => { const next = cardStride(body.current); strideRef.current = next; setStride(next); }, [strideKey]);
-  const [viewport, setViewport] = useState({ top: 0, height: 560 });
+  const initialHeight = 560;
+  const [viewport, setViewport] = useState(() => ({ top: 0, rows: Math.ceil(initialHeight / DEFAULT_CARD_STRIDE) }));
+  const measured = useRef({ height: initialHeight, range: viewport });
   const [focusedKey, setFocusedKey] = useState(null);
   const windowed = entries.length > 80;
   const windowing = useRef(windowed);
@@ -2816,18 +2818,27 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
     const element = body.current?.parentElement;
     if (!element) return;
     // Cache geometry with ResizeObserver to avoid a layout read on every scroll, and update the fade without rendering the cards.
-    const top = Math.floor(element.scrollTop / strideRef.current), height = viewportHeight.current ?? element.clientHeight;
-    if (windowing.current) setViewport(previous => previous.top === top && (!height || previous.height === height) ? previous : { top, height: height || previous.height });
-    const more = height > 0 && element.scrollTop + height < scrollHeight.current - 1;
+    const scrollTop = element.scrollTop, height = viewportHeight.current ?? element.clientHeight;
+    if (windowing.current) {
+      // Keep fractional heights for stride changes, but only publish a different row range to React.
+      const last = measured.current, size = strideRef.current;
+      if (height > 0) last.height = height;
+      const top = Math.floor(scrollTop / size), rows = Math.ceil(last.height / size);
+      if (last.range.top !== top || last.range.rows !== rows) {
+        last.range = { top, rows };
+        setViewport(last.range);
+      }
+    }
+    const more = height > 0 && scrollTop + height < scrollHeight.current - 1;
     if (element.dataset.moreBelow !== String(more)) element.dataset.moreBelow = more;
   }, []);
   useLayoutEffect(() => {
     windowing.current = windowed;
     if (windowed) update();
-  }, [windowed, update]);
+  }, [windowed, strideKey, update]);
   useEffect(() => {
     const element = body.current?.parentElement;
-    if (typeof ResizeObserver === 'function') viewportHeight.current = element.clientHeight || 560;
+    if (typeof ResizeObserver === 'function') viewportHeight.current = element.clientHeight || initialHeight;
     scrollHeight.current = element.scrollHeight;
     update();
     element.addEventListener('scroll', update, { passive: true });
@@ -2864,7 +2875,7 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, anima
     if (element) { pending.current = null; element.focus({ preventScroll: true }); }
   });
   const start = Math.max(0, Math.min(viewport.top - 3, entries.length - 1));
-  const end = Math.min(entries.length, viewport.top + Math.ceil(viewport.height / stride) + 3);
+  const end = Math.min(entries.length, viewport.top + viewport.rows + 3);
   const indexes = windowed ? [...new Set([
     ...Array.from({ length: Math.max(0, end - start) }, (_, offset) => start + offset),
     ...[menuKey, focusedKey].map(key => positions.get(key)).filter(index => index !== undefined)

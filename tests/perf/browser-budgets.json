@@ -45,7 +45,7 @@
       "ms": 19,
       "cardRenders": 26,
       "mounted": 4,
-      "componentRenders": 233
+      "componentRenders": 230
     },
     "sidebar/fold:working:open": {
       "ms": 20,
@@ -57,7 +57,7 @@
       "ms": 19,
       "cardRenders": 26,
       "mounted": 4,
-      "componentRenders": 189
+      "componentRenders": 186
     },
     "sidebar/fold:snoozed:open": {
       "ms": 20,

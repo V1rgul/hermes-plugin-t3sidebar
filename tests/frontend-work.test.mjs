@@ -39,8 +39,8 @@ function windowFixture() {
 	const navigators = { current: new Map() }, rowRefs = { current: new Map() };
 	let keyReads = 0, renders = 0;
 	const entries = Array.from({ length: 500 }, (_, index) => ({ get key() { keyReads++; return `window-${index}`; } }));
-	const tree = rows => h('div', { className: 'sf-section-body' }, h(flow.SessionWindow, {
-		entries: rows, section: 'active', navigators, rowRefs,
+	const tree = (rows, strideKey) => h('div', { className: 'sf-section-body' }, h(flow.SessionWindow, {
+		entries: rows, section: 'active', navigators, rowRefs, strideKey,
 		renderRow(row) {
 			renders++;
 			return h('button', { 'data-session-id': row.key, ref: node => { if (node) rowRefs.current.set(row.key, node); else rowRefs.current.delete(row.key); } }, row.key);
@@ -59,6 +59,36 @@ test('window scrolling keeps layout-effect bookkeeping bounded to mounted rows',
 	assert.ok(document.querySelector('[data-session-id="window-30"]'));
 	assert.ok(fixture.renders <= 8, `only the viewport and overscan render: ${fixture.renders}`);
 	assert.ok(fixture.keyReads < 100, `scroll must not revisit 500 logical keys: ${fixture.keyReads}`);
+});
+
+test('windowed resizes publish only changed row counts but keep precise heights for fade, reveal and stride changes', async t => {
+	const resize = observeViewport(t), fixture = windowFixture();
+	await render(fixture.tree(fixture.entries));
+	const body = document.querySelector('.sf-section-body');
+	Object.defineProperty(body, 'scrollHeight', { value: fixture.entries.length * 54 });
+	await resize(body, 108.25);
+	fixture.reset();
+	await resize(body, 108);
+	assert.equal(fixture.renders, 5, 'one render of two visible rows plus overscan at the top');
+	await act(async () => { body.scrollTop = body.scrollHeight - 108; body.dispatchEvent(new Event('scroll')); });
+	assert.equal(body.dataset.moreBelow, 'false');
+	fixture.reset();
+	for (const height of [107, 104, 102, 100.5, 0]) await resize(body, height);
+	assert.equal(fixture.renders, 0, 'resizes within two visible rows must not render');
+	assert.equal(body.dataset.moreBelow, 'true');
+	await act(async () => fixture.navigators.current.get('active')('window-499'));
+	assert.equal(body.scrollTop, body.scrollHeight - 100.5);
+	assert.equal(body.dataset.moreBelow, 'false');
+	await act(async () => { body.scrollTop = 540; body.dispatchEvent(new Event('scroll')); });
+	await resize(body, 98.5);
+	const previous = globalThis.getComputedStyle;
+	globalThis.getComputedStyle = node => node.style;
+	t.after(() => { if (previous === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = previous; });
+	body.querySelector('.sf-window').style.setProperty('--sf-card-content', '19px');
+	await render(fixture.tree(fixture.entries, 1));
+	assert.ok(body.querySelector('[data-session-id="window-16"]'), 'the top row follows the new 33px stride without a scroll event');
+	assert.equal(body.querySelectorAll('[data-session-id]').length, 10, 'three visible rows at 98.5px plus overscan and the focused row');
+	assert.equal(document.activeElement.dataset.sessionId, 'window-499');
 });
 
 test('small-list resizes and scrolling update caches/fades without rendering unused viewport state', async t => {
