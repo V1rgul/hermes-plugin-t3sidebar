@@ -807,6 +807,12 @@ test('the peak chip shows and hides the dotted peaks, zooming the agents y scale
   [, y, , height] = box();
   assert.deepEqual([lines(), agents().dataset.zooming, Math.abs(height - 100 * means / top()) < 1e-6, Math.abs(y + height - 100) < 1e-6], ['openai-codex:true,anthropic:true', 'true', true, true],
     `showing zooms out from the independent means drawn just before, not from the finished zoom's stacked scale (${means} → ${top()}: ${box()})`);
+  const midnight = agents().querySelector('.su-day-grid'), mutations = [];
+  const watch = new window.MutationObserver(records => mutations.push(...records));
+  watch.observe(midnight, { attributes: true, attributeFilter: ['y1'] });
+  await run(1500); await run(1610);
+  watch.disconnect();
+  assert.equal(mutations.length, 0, 'a zoom entirely inside the plot does not move the midnight line endpoints');
   await click(button('Stacked'));
   assert.deepEqual([agents().dataset.zooming, box().join(' ')], [undefined, '0 0 1000 100'], 'a mode change mid-zoom redraws on its own scale and stops the zoom');
   await run(2000); await run(2300);
@@ -1392,7 +1398,12 @@ test('a range change glides through the viewBox and translates, then settles; po
   await click($('.su-axis-range[data-side=future] [data-direction=left]'));
   const gridline = () => grid().querySelector('.su-plot > svg > line.su-grid');
   assert.deepEqual([grid().dataset.gliding, viewBox(), gridline().getAttribute('x2'), near(spans(), settled), ends.length], ['true', '0.000 0 1000.000 100', '1000.000', true, 0], 'the click keeps the wide drawing');
+  const endpoints = [];
+  const watch = new window.MutationObserver(records => endpoints.push(...records));
+  watch.observe(gridline(), { attributes: true, attributeFilter: ['x1', 'x2'] });
   await run(1500); await run(1610);
+  watch.disconnect();
+  assert.equal(endpoints.length, 0, 'zooming inside the drawing does not rewrite stationary gridlines');
   const zoom = Number(viewBox().split(' ')[2]);
   assert.ok(zoom < 1000 && zoom > 14 / 37 * 1000 && ends.length === 0, `half way it zooms inside the same drawing (${viewBox()})`);
   await run(1800);

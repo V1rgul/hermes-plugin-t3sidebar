@@ -4705,6 +4705,15 @@ function AxisRangeControl({ side, hours, stops, onChange }) {
 // CSS scaling made a 2px non-scaling SVG stroke render at 6px at 3×, so animate the viewBox instead.
 const RANGE_MOTION_MS = 220;
 const easeOutCubic = progress => 1 - (1 - progress) ** 3;
+// Every gridline shares the same extent; a zoom inside the drawing leaves that edge stationary for the whole glide.
+function gridEdge(lines, attribute) {
+  let previous;
+  return value => {
+    if (value === previous) return;
+    previous = value;
+    for (const line of lines) line.setAttribute(attribute, value);
+  };
+}
 function glideRange(grid, from, to, drawn, onEnd) {
   const frame = globalThis.requestAnimationFrame, cancelFrame = globalThis.cancelAnimationFrame;
   const plot = grid.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg'), span = drawn.end - drawn.start;
@@ -4721,12 +4730,13 @@ function glideRange(grid, from, to, drawn, onEnd) {
     return { node, side: node.dataset.side, end: node.dataset.align === 'end', low: Number(node.dataset.low) / 100, high: Number(node.dataset.high) / 100, center: Number(node.dataset.center) / 100, full: box + (text ? Math.max(0, text.scrollWidth - text.clientWidth) : 0) };
   }) : [];
   const gridlines = [...svg.querySelectorAll(':scope > line.su-grid')];
+  const setLeft = gridEdge(gridlines, 'x1'), setRight = gridEdge(gridlines, 'x2');
   let shown = { ...from }, handle = 0, started = null, done = false;
   const show = (start, end) => {
     shown = { start, end };
     const left = (start - drawn.start) / span * VIEW_W, visible = (end - start) / span * VIEW_W;
     svg.setAttribute('viewBox', `${left.toFixed(3)} 0 ${visible.toFixed(3)} ${VIEW_H}`);
-    for (const line of gridlines) { line.setAttribute('x1', Math.min(0, left).toFixed(3)); line.setAttribute('x2', Math.max(VIEW_W, left + visible).toFixed(3)); }
+    setLeft(Math.min(0, left).toFixed(3)); setRight(Math.max(VIEW_W, left + visible).toFixed(3));
     for (const { node, share } of gliders) node.style.translate = `${(at(share, start, end) - share) * width}px 0`;
     for (const item of spans) {
       const a = at(item.from, start, end), b = at(item.to, start, end);
@@ -4743,7 +4753,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
     if (done) return;
     done = true; handle = 0; shown = { ...to };
     svg.setAttribute('viewBox', `0 0 ${VIEW_W} ${VIEW_H}`);
-    for (const line of gridlines) { line.setAttribute('x1', '0'); line.setAttribute('x2', String(VIEW_W)); }
+    setLeft('0'); setRight(String(VIEW_W));
     for (const { node } of gliders) node.style.translate = '';
     for (const item of spans) if (item.node.isConnected) { item.node.style.left = item.left; item.node.style.width = item.size; }
     if (row?.isConnected) placeMeasureLabels(row);
@@ -4755,7 +4765,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
     const progress = Math.min(1, (time - started) / RANGE_MOTION_MS);
     if (progress >= 1) { if (onEnd) { show(to.start, to.end); handle = 0; onEnd(); } else settle(); return; }
     const eased = easeOutCubic(progress);
-    show(from.start + (to.start - from.start) * eased, from.end + (to.end - from.end) * eased);
+    if (progress > 0) show(from.start + (to.start - from.start) * eased, from.end + (to.end - from.end) * eased);
     handle = frame(step);
   };
   grid.dataset.gliding = 'true';
@@ -4769,13 +4779,14 @@ function glideScale(chart, from, to) {
   const plot = chart.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg');
   if (!svg || typeof frame !== 'function') return null;
   const height = plot.getBoundingClientRect().height, days = [...svg.querySelectorAll(':scope > line.su-day-grid')];
+  const setTop = gridEdge(days, 'y1');
   const ticks = [...chart.querySelectorAll('.su-yaxis > span')].map(node => ({ node, tick: Number(node.dataset.tick) })).filter(item => item.tick > 0);
   let shown = from, handle = 0, started = null, done = false;
   const show = max => {
     shown = max;
     const visible = VIEW_H * max / to, top = VIEW_H - visible;
     svg.setAttribute('viewBox', `0 ${top} ${VIEW_W} ${visible}`);
-    for (const line of days) line.setAttribute('y1', String(Math.min(0, top)));
+    setTop(String(Math.min(0, top)));
     for (const { node, tick } of ticks) {
       const share = tick / max;
       node.style.translate = `0 ${((tick / to - share) * height).toFixed(2)}px`;
@@ -4786,7 +4797,7 @@ function glideScale(chart, from, to) {
     if (done) return;
     done = true; handle = 0; shown = to;
     svg.setAttribute('viewBox', `0 0 ${VIEW_W} ${VIEW_H}`);
-    for (const line of days) line.setAttribute('y1', '0');
+    setTop('0');
     for (const { node } of ticks) { node.style.translate = ''; node.style.opacity = ''; }
     delete chart.dataset.zooming;
   };
@@ -4794,7 +4805,7 @@ function glideScale(chart, from, to) {
     started ??= time;
     const progress = Math.min(1, (time - started) / RANGE_MOTION_MS);
     if (progress >= 1) { settle(); return; }
-    show(from + (to - from) * easeOutCubic(progress));
+    if (progress > 0) show(from + (to - from) * easeOutCubic(progress));
     handle = frame(step);
   };
   chart.dataset.zooming = 'true';
