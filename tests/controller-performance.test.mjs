@@ -477,8 +477,7 @@ test('a history invalidation while an expansion discovers its route makes that e
   assert.deepEqual({ calls, result: operation.value.sessions[0].id }, { calls: 2, result: 'page-2' });
 });
 
-test('an expanded page read for a listing a write superseded never reaches the query cache', async t => {
-  // An outer ticket check would still let React Query cache a superseded page.
+test('a write during route discovery prevents the obsolete history request', async t => {
   let release;
   const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }) });
   const operation = track(f.controller.expanded(f.scope, 1));
@@ -486,8 +485,25 @@ test('an expanded page read for a listing a write superseded never reaches the q
   await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
   release([{ ...f.scope }]); await operation.done;
   assert.equal(operation.error?.message, 'Superseded session listing.');
+  assert.deepEqual(mock.calls.filter(call => call[0] === 'rest' && call[1].startsWith('/sessions?')), []);
   const pages = f.client.getQueryCache().getAll().filter(query => query.queryKey[4] === 'page');
   assert.equal(pages.some(query => query.state.data !== undefined), false, 'no superseded page cached');
+});
+
+test('a write after the history GET starts still prevents caching its reply', async t => {
+  const request = gate();
+  t.after(request.release);
+  const f = readFixture(t, { routes: mock.host.profileRoutes, rest: async (path, options) => {
+    if (!path.startsWith('/sessions?')) return mock.ctx.rest(path, options);
+    await request.wait();
+    return page([{ id: 'old' }]);
+  } });
+  const operation = track(f.controller.expanded(f.scope, 1));
+  await request.started;
+  await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
+  request.release(); await operation.done;
+  assert.equal(operation.error?.message, 'Superseded session listing.');
+  assert.equal(f.client.getQueryData([...scopeKey(f.scope), 'page', 500]), undefined);
 });
 
 // The delete response includes every removed compression segment and delegated child.

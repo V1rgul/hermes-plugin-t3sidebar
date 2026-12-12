@@ -942,6 +942,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       readTicket(scope, ticket);
       // React Query can share an in-flight fetch or cached error beyond the caller that checked the route.
       const route = await routeFor(scope), sessions = [];
+      readTicket(scope, ticket);
       let has_more = true;
       for (let page = 1; page <= pages && has_more; page++) {
         const offset = page * HISTORY_PAGE_SIZE;
