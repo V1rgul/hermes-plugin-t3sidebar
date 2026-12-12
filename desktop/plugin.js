@@ -4882,19 +4882,23 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
   const pastResets = useMemo(() => pastResetMarkers(provider.accounts, samples, start, now, providerId, past), [provider, samples, start, now, providerId, past]);
   const flags = useMemo(() => bankedFlags(provider.accounts, now, end), [provider, now, end]);
   // An older reading can exceed today’s capacity after a plan change.
-  const cap = Math.max(projection.capacity || BASE_PLAN_UNITS, ...past.map(point => point.value));
+  const cap = useMemo(() => past.reduce((max, point) => Math.max(max, point.value), projection.capacity || BASE_PLAN_UNITS), [past, projection.capacity]);
   const ticks = unitTicks(cap);
   const axis = useMemo(() => { const midnights = localMidnights(start, end), times = timeAxisTicks(start, end, undefined, 10, midnights); return { ...times, labels: axisLabels(times.times, undefined, times.resolution), midnights }; }, [start, end]);
-  const x = t => (t - start) / (end - start) * VIEW_W, y = value => VIEW_H - value / cap * VIEW_H;
-  const pastAt = t => stepValueAt(past, t);
+  // A new averaging period changes the projection, not the history on the drawn axes.
+  const { x, y, pastAt, pastLine, pastArea } = useMemo(() => {
+    const x = t => (t - start) / (end - start) * VIEW_W, y = value => VIEW_H - value / cap * VIEW_H;
+    const pastAt = t => stepValueAt(past, t);
+    const initial = pastAt(start), inside = past.filter(point => point.t > start && point.t <= now);
+    const sequence = initial !== null ? [{ t: start, value: initial }, ...inside] : inside;
+    let pastLine = null, pastArea = null;
+    if (sequence.length) {
+      pastLine = `M${x(sequence[0].t).toFixed(2)},${y(sequence[0].value).toFixed(2)}` + sequence.slice(1).map(point => ` H${x(point.t).toFixed(2)} V${y(point.value).toFixed(2)}`).join('') + ` H${x(now).toFixed(2)}`;
+      pastArea = `${pastLine} V${VIEW_H} H${x(sequence[0].t).toFixed(2)} Z`;
+    }
+    return { x, y, pastAt, pastLine, pastArea };
+  }, [past, start, end, now, cap]);
   const projectedAt = t => linearValueAt(projection.points, t);
-  const initial = pastAt(start), inside = past.filter(point => point.t > start && point.t <= now);
-  const sequence = initial !== null ? [{ t: start, value: initial }, ...inside] : inside;
-  let pastLine = null, pastArea = null;
-  if (sequence.length) {
-    pastLine = `M${x(sequence[0].t).toFixed(2)},${y(sequence[0].value).toFixed(2)}` + sequence.slice(1).map(point => ` H${x(point.t).toFixed(2)} V${y(point.value).toFixed(2)}`).join('') + ` H${x(now).toFixed(2)}`;
-    pastArea = `${pastLine} V${VIEW_H} H${x(sequence[0].t).toFixed(2)} Z`;
-  }
   const projectedLine = projection.points.map((point, index) => `${index ? 'L' : 'M'}${x(point.t).toFixed(2)},${y(point.value).toFixed(2)}`).join(' ');
   const projectedArea = `${projectedLine} V${VIEW_H} H${x(now).toFixed(2)} Z`;
   const nowPct = x(now) / VIEW_W * 100;

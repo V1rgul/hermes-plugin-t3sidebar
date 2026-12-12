@@ -1333,6 +1333,32 @@ test('the lookback slider moves between stops, changes the drain rate and widens
   assert.equal(mock.ctx.storage.get('usage-preferences').lookback, 720, 'the leftmost stop is the longest lookback');
 });
 
+test('a fold and a new projection reuse the pooled history path until the drawn range changes', async t => {
+  const { run } = fakeFrames(t, () => false);
+  const now = Date.parse('2026-10-28T15:00:00+01:00') / 1000;
+  t.mock.method(Date, 'now', () => now * 1000);
+  const history = [[-8 * D, 90], [-3.5 * D, 20], [-D, 95], [-6 * H, 80], [0, 65]].map(([offset, remaining_percent]) => ({ t: now + offset, account: 'a', window: 'weekly', remaining_percent }));
+  mock.control.usageLimits = { providers: [{ ...codex, accounts: [account('a', 0, 65, now + 5 * D, 7 * D, now)], history: mock.limitSeries(history) }] };
+  // Only the step 3.5 days ago has x=250 on the 7d + 7d plot. Count its formatting, not DOM writes (React skips equal strings).
+  const fixed = t.mock.method(Number.prototype, 'toFixed');
+  const stepCount = () => fixed.mock.calls.filter(call => call.this === 250 && call.arguments[0] === 2).length;
+  plugin.register(mock.ctx); await render(limitsPage());
+  const path = kind => $(`.su-line.su-${kind}`).getAttribute('d');
+  const past = path('past'), projected = path('projected');
+  assert.match(past, /^M0\.00,10\.00 H250\.00 V80\.00 H428\.57 V5\.00 .* H500\.00$/);
+  assert.ok(stepCount() > 0);
+  fixed.mock.resetCalls();
+  await click($('.su-disclosure'));
+  await slide(await lookbackSlider(), usage.lookbackPosition(24));
+  assert.notEqual(path('projected'), projected);
+  assert.equal(path('past'), past);
+  assert.equal(stepCount(), 0, 'neither action reformatted the past step');
+  await click($('.su-axis-range[data-side=future] [data-direction=left]'));
+  assert.equal(path('past'), past, 'shrinking the horizon holds the wider drawing during the glide');
+  await run(1000); await run(1300);
+  assert.match(path('past'), / H875\.00$/, 'Now moves to seven eighths of the shorter plot');
+});
+
 test('unfold arrows beside each end of the x axis set four page-wide ranges that survive a remount', async () => {
   mock.ctx.storage.set('usage-preferences', { horizon: 30 });
   plugin.register(mock.ctx); await render(limitsPage());
