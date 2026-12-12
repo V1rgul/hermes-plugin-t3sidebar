@@ -471,7 +471,7 @@ def _session_layouts(conn, db_key, batch, non_human, message_query, sources_quer
 
 		cursor = conn.execute(message_query.format(",".join("?" * len(stale))), stale)
 		for session_id, group in groupby(cursor, itemgetter(0)):
-			rebuild(session_id, (record[1:] for record in group))
+			rebuild(session_id, group)
 		# Usage without timestamped messages still needs evenly spaced placements.
 		for session_id in stale:
 			if session_id not in layouts:
@@ -490,29 +490,32 @@ def _session_layouts(conn, db_key, batch, non_human, message_query, sources_quer
 
 
 def _layout(rows, messages, human, started=None):
-	# In-place compaction can rewrite the same messages under new row IDs.
-	timestamps = []
-	prefix = [0]
+	previous = None
+	total = context = 0
 	calls = []
 	users = []
 	spans = []
 	seen = set()
 	own = started - COPY_SLACK_S if isinstance(started, (int, float)) else -math.inf
-	for role, timestamp, size, display_kind, compressed, head, tool in messages:
-		identity = (role, timestamp, size)
+	for _, role, timestamp, size, display_kind, compressed, head, tool in messages:
+		# The cursor is chronological. Tied replies share the context before their timestamp, and compaction copies can only repeat within that timestamp.
+		if timestamp != previous:
+			context = total
+			seen.clear()
+		identity = (role, size)
 		if identity in seen:
 			continue
 		seen.add(identity)
 		if role == "assistant":
-			calls.append((timestamp, size, prefix[bisect.bisect_left(timestamps, timestamp)]))
+			calls.append((timestamp, size, context))
 		elif role == "user" and human and is_human_user_row(display_kind, compressed, head):
 			users.append((timestamp, size))
-		if timestamps and (role != "user" or display_kind == "steer") and tool not in _WAIT_TOOLS:
-			begin = max(timestamps[-1], own)
+		if previous is not None and (role != "user" or display_kind == "steer") and tool not in _WAIT_TOOLS:
+			begin = max(previous, own)
 			if timestamp > begin:
 				spans.append((begin, timestamp))
-		timestamps.append(timestamp)
-		prefix.append(prefix[-1] + size)
+		previous = timestamp
+		total += size
 	call_times = [timestamp for timestamp, _, _ in calls]
 	placements = []
 	for row in rows:

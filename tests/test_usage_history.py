@@ -145,6 +145,22 @@ class UsageHistoryTests(unittest.TestCase):
 		layout = history._layouts[(str(self.db.path.resolve()), "s1")][1]
 		self.assertEqual(layout[0][0][1], [0.25, 0.75])
 
+	def test_tied_replies_share_only_prior_context_and_copies_do_not_inflate_the_next_reply(self):
+		first, second = self.day[5] + 60, self.day[6] + 60
+		self.db.session("s1")
+		self.db.message("s1", "user", first - 5, "u" * 9)
+		self.db.message("s1", "assistant", first, "a" * 30)
+		self.db.message("s1", "tool", first, "t" * 50)
+		self.db.message("s1", "assistant", first, "b" * 10)
+		self.db.message("s1", "assistant", first, "a" * 30)
+		self.db.message("s1", "assistant", second, "c" * 20)
+		self.db.usage("s1", "m", "p", first, second, calls=3, input=1200, output=630)
+		payload = self.payload()
+		entry = series(payload, "m")
+		# Both tied replies see nine bytes; the next sees all 99 distinct bytes, including the tool result.
+		self.assertEqual(daily(payload, entry["input"])[5:7], [200, 1000])
+		self.assertEqual(daily(payload, entry["output"])[5:7], [420, 210])
+
 	def test_model_switch_inside_a_session(self):
 		early, late = self.day[3] + 1000, self.day[5] + 1000
 		self.db.session("s1")
