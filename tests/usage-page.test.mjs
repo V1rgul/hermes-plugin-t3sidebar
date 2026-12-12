@@ -482,6 +482,19 @@ test('stacked layers accumulate while independent layers start from zero', () =>
   assert.deepEqual(usage.usageSeries(history, 'model', 'tokens').map(item => item.total), [5, 1, 6]);
 });
 
+test('usage areas close straight along zero and retrace only shared curves, even with one bucket', () => {
+  const points = path => path.match(/[\d.]+,[\d.]+/g);
+  for (const buckets of [[0], [0, H, 2 * H]]) {
+    const layers = mode => usage.buildUsageCharts({ ...history, buckets }, 'provider', mode).charts[0].layers;
+    const [bottom, top] = layers('stacked');
+    for (const { line, area } of [bottom, ...layers('independent')]) {
+      assert.match(line, /^M0\.00,.* 1000\.00,[\d.]+$/);
+      assert.equal(area, `${line} V100 H0 Z`);
+    }
+    assert.deepEqual(points(top.area.slice(top.line.length)), points(bottom.line).reverse(), 'the next band follows every anchor and control point backwards');
+  }
+});
+
 test('usage charts plot the amount in each bucket, the bucket size being the unit', () => {
   const hourly = usage.buildUsageCharts({ ...history, resolution: '60m', bucket_minutes: 60, tz: 'UTC', buckets: [0, H, 2 * H], window_end: 3 * H }, 'provider', 'stacked');
   const daily = usage.buildUsageCharts({ ...history, buckets: [0, D, 2 * D] }, 'provider', 'stacked');

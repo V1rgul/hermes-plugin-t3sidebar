@@ -3643,7 +3643,12 @@ export function buildUsageCharts(history, split, mode, showPeaks = true) {
   return { buckets: history.buckets, days: history.days, bucketMinutes, unit: bucketUnit(bucketMinutes), lengths, tz, colors, ...usageAxis(history.buckets, axis, tz), charts: all.map(({ metric, series }) => {
     const { layers, max } = chartLayers([...series].reverse(), mode), peaks = metric.peak ? peakLines(history, series, metric.key, mode) : null;
     const scale = niceScale(Math.max(max, showPeaks && peaks ? peaks.max : 0), 4, metric.integer);
-    const drawn = layers.map(layer => { const line = usagePath(layer.upper, layer.upperSlope, scale.max); return { ...layer, line, area: `${line} ${usagePath(layer.lower, layer.lowerSlope, scale.max, true)} Z` }; });
+    const drawn = layers.map((layer, index) => {
+      const line = usagePath(layer.upper, layer.upperSlope, scale.max);
+      // Only a band above another needs a reverse curve. Even a single bucket spans the full width.
+      const lower = mode === 'stacked' && index > 0 ? usagePath(layer.lower, layer.lowerSlope, scale.max, true) : `V${VIEW_H} H0`;
+      return { ...layer, line, area: `${line} ${lower} Z` };
+    });
     // Hidden peaks are still drawn so that hiding can fade them out during the zoom.
     const peakDrawn = peaks && { shown: showPeaks, total: peaks.total, value: peaks.value, lines: peaks.lines.map(item => ({ key: item.key, line: usagePath(item.values, curveSlopes(item.values), scale.max) })) };
     return { metric, series, layers: drawn, scale, peaks: peakDrawn, total: series.reduce((sum, item) => sum + item.total, 0) };
