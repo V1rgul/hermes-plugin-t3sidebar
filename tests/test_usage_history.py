@@ -190,6 +190,32 @@ class UsageHistoryTests(unittest.TestCase):
 		self.assertEqual(daily(payload, series(payload, "sol")["input"]), [0, 0, 25, 25, 0, 0, 0])
 		self.assertEqual(daily(payload, series(payload, "openai-codex", "by_provider")["input"]), [0, 0, 25, 25, 100, 100, 100])
 
+	def test_message_groups_are_processed_before_the_batch_ends_even_with_empty_sessions(self):
+		call = self.day[6] + 60
+		for session in ("a", "b", "c", "d", "e"):
+			self.db.session(session)
+			self.db.usage(session, session, "p", call, call, input=10)
+		for session in ("b", "d"):
+			self.db.message(session, "user", call - 5, "go")
+			self.db.message(session, "user", call - 5, "xx", display_kind="process_complete")
+			self.db.message(session, "assistant", call, "ok")
+		# The identical prompts tie on reply time. The first session and the first row ID win.
+		processed_before_last_row = []
+		with patch.object(history, "is_human_user_row", wraps=history.is_human_user_row) as classify:
+			def observe(cursor, row):
+				if row[:2] == ("d", "assistant"):
+					processed_before_last_row.append(classify.called)
+				return row
+
+			reader = history._connect(self.db.path)
+			reader.conn.row_factory = observe
+			with patch.object(history, "_connect", return_value=reader):
+				payload = self.payload()
+		self.assertEqual(processed_before_last_row, [True])
+		self.assertEqual(payload["totals"]["tokens"], 50)
+		self.assertEqual(payload["totals"]["user_messages"], 1)
+		self.assertEqual(sum(series(payload, "b")["user_messages"]), 1)
+
 	def test_rows_straddling_the_window_keep_full_session_weights(self):
 		before, inside = self.day[0] - 3600, self.day[6] + 60
 		self.db.session("s1")

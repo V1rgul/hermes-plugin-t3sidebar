@@ -4,7 +4,9 @@ import bisect
 from collections import OrderedDict, defaultdict
 import copy
 from datetime import datetime, timedelta
+from itertools import groupby
 import math
+from operator import itemgetter
 from pathlib import Path
 import re
 import sqlite3
@@ -462,11 +464,17 @@ def _session_layouts(conn, db_key, batch, non_human, message_query, sources_quer
 			else:
 				stale.append(session_id)
 	if stale:
-		messages = defaultdict(list)
-		for record in conn.execute(message_query.format(",".join("?" * len(stale))), stale):
-			messages[record[0]].append(record[1:])
-		fresh = {session_id: _layout(rows_by_session[session_id], messages.get(session_id, ()), signatures[session_id][1], signatures[session_id][3]) for session_id in stale}
-		layouts.update(fresh)
+		def rebuild(session_id, messages):
+			_, human, _, started = signatures[session_id]
+			layouts[session_id] = _layout(rows_by_session[session_id], messages, human, started)
+
+		cursor = conn.execute(message_query.format(",".join("?" * len(stale))), stale)
+		for session_id, group in groupby(cursor, itemgetter(0)):
+			rebuild(session_id, (record[1:] for record in group))
+		# Usage without timestamped messages still needs evenly spaced placements.
+		for session_id in stale:
+			if session_id not in layouts:
+				rebuild(session_id, ())
 		with _layout_lock:
 			# Evict by last rebuild, not by reads that revisit the whole window on each poll.
 			for session_id in stale:
