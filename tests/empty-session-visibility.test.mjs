@@ -176,6 +176,21 @@ test('a composer that mounts late on entering is restored, and a sync meanwhile 
 	assert.equal(sent().some(change => change.text === ''), false);
 });
 
+test('only the current focus visit retries a missing composer, and none retry after unmount', async t => {
+	fixtures(); mock.host.state.focusedStoredSessionId.set(null);
+	await mount();
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	for (const id of ['live-empty', 'history', 'live-empty']) await act(async () => mock.host.state.focusedStoredSessionId.set(id));
+	const retries = async () => {
+		const start = mock.calls.length;
+		await act(async () => { now += 250; t.mock.timers.tick(250); });
+		return mock.calls.slice(start).filter(([method]) => method === 'getDraft').map(([, id]) => id);
+	};
+	const focused = await retries();
+	await act(async () => root.unmount()); root = null;
+	assert.deepEqual([focused, await retries()], [['live-empty'], []]);
+});
+
 test('text typed and left between two syncs goes up with the next one', async () => {
 	fixtures(); mock.host.state.focusedStoredSessionId.set('history');
 	await mount(); await sync();

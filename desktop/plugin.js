@@ -1094,12 +1094,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     },
     localDrafts(scope) { return draftView(draftState(scope)); },
     flushDrafts(scope) { refresh(scope, { queryKey: draftSyncKey(scope) }); },
-    async enterDraft(scope, target) {
+    async enterDraft(scope, target, shouldRetry = () => true) {
       if (!ownsFocus(scope)) return;
       const state = draftState(scope);
       if (state.settled === target.key) state.settled = null;
       for (let attempt = 0; attempt < 20 && state.settled !== target.key && !(await reconcileFocused(scope, state, target)); attempt++) {
         await new Promise(resolve => setTimeout(resolve, 250));
+        // Stop only retries: a read already in flight can still have an edit to publish.
+        if (!shouldRetry()) return;
       }
       publishDrafts(scope, state);
     },
@@ -2554,7 +2556,10 @@ function useDraftFocus({ controller, scope, rows, focusedId, focus, lastSend }) 
     previous.current = focusedId;
     const left = before && before !== focusedId ? targetFor(before) : null, entered = focusedId ? targetFor(focusedId) : null;
     if (left) void controller.leaveDraft(scope, left).catch(() => {});
-    if (entered) void controller.enterDraft(scope, entered).catch(() => {});
+    if (!entered) return;
+    let active = true;
+    void controller.enterDraft(scope, entered, () => active).catch(() => {});
+    return () => { active = false; };
   }, [focusedId, controller, scope, targetFor]);
   // Desktop clears the composer before awaitingResponse rises on send, but focusing a waiting session can also raise it; reread the draft instead of clearing it.
   const awaiting = useValue(host.state.awaitingResponse ?? NO_FLAG), client = useQueryClient(), wasAwaiting = useRef(awaiting);
