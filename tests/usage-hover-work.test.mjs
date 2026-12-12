@@ -52,6 +52,7 @@ test('inspecting a usage bucket redraws only the four overlays, and a fetch with
   let tipRows = 0;
   const countTips = () => { tipRows += $$('.su-tip-row').length; };
   formatted = 0;
+  const dates = t.mock.getter(Intl.DateTimeFormat.prototype, 'format');
   const plot = $('.su-chart[data-metric="tokens"] .su-plot');
   await key(plot, 'End'); countTips();
   assert.deepEqual([$$('.su-cross').length, $$('.su-tip').length], [4, 4]);
@@ -71,6 +72,10 @@ test('inspecting a usage bucket redraws only the four overlays, and a fetch with
   assert.equal(staticMarkup(), before, 'the charts around the overlays are the same markup');
   assert.ok(tipRows > 8 * 4, 'every step showed the four tooltips');
   assert.equal(formatted, tipRows, 'each step formatted its tooltip rows and nothing of the static chart: totals, legends and axes were not drawn again');
+  assert.equal(dates.mock.callCount(), 8 * 2, 'one start and end per inspected bucket, shared by all four charts');
+  const heads = $$('.su-tip-head').map(node => node.textContent);
+  assert.match(heads[0], / – /);
+  assert.deepEqual(heads, Array(4).fill(heads[0]));
   assert.equal(count('AxisRangeControl'), 0, 'no period control re-rendered');
   assert.equal(count('UsageChart'), 4 * 8, 'each step re-ran the four charts for their overlays only');
   await key(other, 'Escape');

@@ -754,7 +754,10 @@ test('a usage period change glides all four charts: a longer period widens once 
   const settled = Array(4).fill('0 0 1000 100').join();
   const step = direction => click($(`.su-axis-range [data-direction=${direction}]`));
   assert.deepEqual([gliding(), boxes().join(), days()], [',,,', settled, 7], 'nothing glides on the first render');
+  await key($('.su-plot'), 'End');
+  assert.equal($$('.su-tip').length, 4);
   await step('left');
+  assert.equal($$('.su-tip').length, 0, 'the 30-day drawing has fewer buckets, so the old last index is no longer valid');
   let [left, , width] = box();
   assert.deepEqual([gliding(), days(), new Set(boxes()).size], ['true,true,true,true', 30, 1], 'all four charts glide on the 30-day drawing, through one window');
   // The hour in progress can extend the short range beyond the last six-hour bucket's start.

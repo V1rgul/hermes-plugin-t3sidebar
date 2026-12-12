@@ -4292,6 +4292,10 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   if (data !== drawn && !(data && drawn && data.days < drawn.days && usageSpan(data) && usageSpan(drawn) && canGlide())) { view = data; setDrawn(data); }
   const [hover, setHover] = useState(null);
   const model = useMemo(() => view ? buildUsageCharts(view, prefs.split, prefs.mode, prefs.peaks) : null, [view, prefs.split, prefs.mode, prefs.peaks]);
+  const inspection = useMemo(() => {
+    if (!model || !Number.isInteger(hover) || hover < 0 || hover >= model.buckets.length) return null;
+    return { index: hover, pct: bucketX(hover, model.buckets.length) / VIEW_W * 100, label: bucketLabel(model, hover) };
+  }, [model, hover]);
   // Clicks pin several series to compare them; a hovered series previews alone over them. Another split draws other series, so it drops the pins rather than restoring them on the way back.
   const [hoveredSeries, setHoveredSeries] = useState(null), [pins, setPins] = useState(null);
   if (pins && pins.split !== prefs.split) setPins(null);
@@ -4354,7 +4358,7 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
     query.isError ? h(QueryProblem, { query, what: 'Latest usage' }) : null,
     empty ? h(Fragment, null, h(UsageState, null, 'No usage recorded in this period.'), h('div', { className: 'su-axis-row' }, h(AxisRangeControl, { side: 'past', stops: USAGE_RANGE_STOPS, ...range })))
       : h(Fragment, null, focused.length ? h('style', null, seriesFocusCss(focused)) : null,
-        h('div', { className: 'su-charts', ref: charts }, model.charts.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, hover, setHover, range, togglePeaks, pinned, focusSeries })))),
+        h('div', { className: 'su-charts', ref: charts }, model.charts.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, inspection, setHover, range, togglePeaks, pinned, focusSeries })))),
     h('p', { className: 'su-footnote' }, 'Per-call timing is reconstructed from message timestamps, so placement within a bucket is approximate. Cost is the API-equivalent price of the same usage, not what a subscription bills. Parallel agents count subagents, not a parent waiting for them or for your answer.',
       view.pricing_missing.length ? ` No price available for: ${view.pricing_missing.join(', ')} (counted as $0).` : ''));
 }
@@ -4380,10 +4384,9 @@ function plotKeys(event, count, setHover) {
 export const periodTotalLabel = days => days === 1 ? '/ day' : Number.isInteger(days) && days > 1 ? `/ ${days} days` : 'total';
 export const periodMeanLabel = days => days === 1 ? 'mean over 24 h' : Number.isInteger(days) && days > 1 ? `mean over ${days} days` : 'mean';
 const PeakGlyph = () => h('svg', { className: 'su-peak-glyph', viewBox: '0 0 16 10', 'aria-hidden': true }, h('path', { d: 'M1,8 C4,8 5,2 8,2 S12,6 15,4' }));
-const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHover, range, togglePeaks, pinned, focusSeries }) {
+const UsageChart = memo(function UsageChart({ chart, model, mode, inspection, setHover, range, togglePeaks, pinned, focusSeries }) {
   const { metric, series, layers, scale, peaks } = chart, count = model.buckets.length, withPeaks = !!(peaks?.shown && peaks.lines.length);
-  const hovered = hover !== null && hover < count ? hover : null;
-  const pct = hovered === null ? null : bucketX(hovered, count) / VIEW_W * 100;
+  const { index: hovered, pct } = inspection ?? {};
   const move = event => {
     const box = event.currentTarget.getBoundingClientRect();
     if (!(box.width > 0) || !count) return;
@@ -4427,11 +4430,11 @@ const UsageChart = memo(function UsageChart({ chart, model, mode, hover, setHove
       h('div', { className: 'su-plot', tabIndex: 0, 'aria-label': `${metric.title} per ${model.unit}; use arrow keys to inspect buckets`,
         onPointerMove: move, onPointerLeave: () => setHover(null), onBlur: () => setHover(null), onKeyDown: event => plotKeys(event, count, setHover) },
         parts.svg,
-        hovered === null ? null : h(Fragment, null,
+        inspection === null ? null : h(Fragment, null,
           h('div', { className: 'su-cross', style: { left: `${pct}%` } }),
           layers.map(layer => h('span', { key: layer.key, className: 'su-dot', 'data-series': layer.key, style: { left: `${pct}%`, bottom: `${layer.upper[hovered] / scale.max * 100}%`, background: model.colors.get(layer.key) } })),
           h('div', { className: withPeaks ? 'su-tip su-tip-peaks' : 'su-tip', 'data-side': pct > 60 ? 'left' : 'right', style: pct > 60 ? { right: `calc(${100 - pct}% + 10px)` } : { left: `calc(${pct}% + 10px)` } },
-            h('div', { className: 'su-tip-head' }, bucketLabel(model, hovered)),
+            h('div', { className: 'su-tip-head' }, inspection.label),
             withPeaks ? h('div', { className: 'su-tip-cols' }, h('span'), h('span'), h('b', null, 'mean'), h('i', null, 'peak')) : null,
             series.map(item => h('div', { key: item.key, className: 'su-tip-row', 'data-series': item.key }, h('span', { className: 'su-swatch', style: { background: model.colors.get(item.key) } }), h('span', null, item.label), h('b', null, metric.format(item.values[hovered])),
               withPeaks ? h('i', null, item.peaks ? integerNumber.format(item.peaks[hovered]) : '–') : null)),
