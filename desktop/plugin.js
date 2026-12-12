@@ -821,24 +821,27 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   function updateRows(scope, ids, patch, archived) {
     check(scope);
     if (typeof client.getQueriesData !== 'function') return;
-    const matches = row => aliases(row).some(id => ids.has(id)) || ids.has(row.session_key);
+    const matches = row => ids.has(row.id) || ids.has(row.resolved_id) || ids.has(row._lineage_root_id) || ids.has(row.session_key) || row._lineage_ids?.some(id => ids.has(id));
     const queries = client.getQueriesData({ queryKey: scopeKey(scope) })
       .filter(([key, data]) => ROW_FEEDS.includes(key[4]) && Array.isArray(data?.sessions));
     // A runtime or metadata record is not a substitute for the native listing's history and project fields.
     let known;
-    for (const [key, data] of queries) {
+    if (archived !== undefined) for (const [key, data] of queries) {
       if (key[4] !== 'runtime') known = data.sessions.find(matches);
       if (known) break;
     }
     for (const [key, data] of queries) {
       const destination = archived === undefined || key[4] === 'runtime' ? null : archived ? 'archives' : 'sessions';
-      let sessions = data.sessions.flatMap(row => {
-        if (!matches(row)) return [row];
-        if (patch === null || destination && key[4] !== destination) return [];
-        return [{ ...row, ...patch }];
-      });
-      if (destination === key[4] && known && !sessions.some(matches)) sessions = [...sessions, { ...known, ...patch }];
-      if (sessions.length !== data.sessions.length || sessions.some((row, i) => row !== data.sessions[i])) client.setQueryData(key, { ...data, sessions });
+      let sessions;
+      if (!data.sessions.some(matches)) {
+        if (destination !== key[4] || !known) continue;
+        sessions = [...data.sessions, { ...known, ...patch }];
+      } else if (patch === null || destination && key[4] !== destination) {
+        sessions = data.sessions.filter(row => !matches(row));
+      } else {
+        sessions = data.sessions.map(row => matches(row) ? { ...row, ...patch } : row);
+      }
+      client.setQueryData(key, { ...data, sessions });
     }
   }
   return {
