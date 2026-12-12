@@ -1939,6 +1939,19 @@ test('clipboard failure stays visible without falsely closing context; stale cop
   assert.equal(mock.calls.filter(call => call[0] === 'clipboard').length, count);
 });
 
+test('an unsaved card only requests AutoTitler availability once it becomes stored', async () => {
+  mock.control.autotitler = true;
+  mock.control.live = [{ id: 'run', session_key: 'writing', title: 'Writing', status: 'idle', stored: false, source: 'desktop' }];
+  const checks = () => mock.calls.filter(call => call[2] === 'commands.catalog').length;
+  await mount(); await click(button('Actions for Writing'));
+  assert.equal(button('Rename with AutoTitler').disabled, true);
+  assert.equal(checks(), 0);
+  mock.control.rows.push({ id: 'writing', title: 'Writing', source: 'desktop', message_count: 1 });
+  await refresh(); await tick();
+  assert.equal(checks(), 1);
+  assert.equal(button('Rename with AutoTitler').disabled, false);
+});
+
 test('Rename with AutoTitler stays visible but disabled unless the backend registers the autotitler command', async () => {
   await mount(); await click(button('Actions for Sidebar layout'));
   const action = button('Rename with AutoTitler');

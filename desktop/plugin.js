@@ -2460,7 +2460,7 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
   const [error, setError] = useState(''), [renaming, setRenaming] = useState(false), [title, setTitle] = useState(row.title || ''), [busy, setBusy] = useState(false);
   const [projectOpen, setProjectOpen] = useState(false), [moveOpen, setMoveOpen] = useState(false);
   const [copied, flashCopied] = useCopied(), glide = useMenuGlide(`${row.key}:actions`);
-  const autotitler = useQuery({ queryKey: [...scopeKey(scope), 'autotitler'], queryFn: () => controller.autotitlerAvailable(scope), retry: false, staleTime: 60_000 });
+  const autotitler = useQuery({ queryKey: [...scopeKey(scope), 'autotitler'], queryFn: () => controller.autotitlerAvailable(scope), enabled: !row._liveOnly, retry: false, staleTime: 60_000 });
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const autotitlerReason = autotitler.data === true ? null : autotitler.isLoading ? 'Checking for the AutoTitler plugin…' : 'The AutoTitler plugin is not available on this backend.';
