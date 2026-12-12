@@ -35,16 +35,58 @@ async function key(node, name) { await act(async () => node.dispatchEvent(new wi
 const staticMarkup = () => $$('.su-chart[data-metric]').map(chart => { const copy = chart.cloneNode(true); copy.querySelectorAll('.su-cross, .su-dot, .su-tip').forEach(node => node.remove()); return copy.outerHTML; }).join('');
 const crosses = () => $$('.su-chart[data-metric]').map(chart => chart.querySelector('.su-cross')?.style.left ?? '').join();
 
+async function renderUsage() {
+  plugin.register(mock.ctx);
+  root = createRoot($('#app'));
+  await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, mock.control.contributions.find(item => item.id === 'usage').render())));
+  await tick(); await tick();
+}
+
+test('a later poll and peak changes redraw only agents, keeping elapsed means and the inspected bucket current', async t => {
+  // The six-hour bucket across the Paris fall-back contains seven hours of work.
+  const end = Date.parse('2026-10-25T06:00:00+01:00') / 1000;
+  const row = { key: 'p', tokens: [4, 1], cost_usd: [1, 0], user_messages: [1, 0], agents: [0.6, 0], agents_peak: [2, 0] };
+  const other = { key: 'q', agents: [0.4, 0], agents_peak: [1, 0] };
+  mock.control.usageHistory = { days: 30, tz: 'Europe/Paris', bucket_minutes: 360, buckets: [end - 7 * 3600, end], window_end: end + 6 * 3600, generated_at: end, by_provider: [row, other], agents_peak: [2, 0] };
+  mock.ctx.storage.set('usage-preferences', { days: 30 });
+  const poll = async patch => {
+    mock.control.usageHistory = { ...mock.control.usageHistory, ...patch };
+    await act(async () => mock.queryClient.refetchQueries({ predicate: query => !!query.state.data?.buckets })); await tick();
+  };
+  // The token line ends at one quarter of its scale. React can skip a DOM write even when the path was rebuilt.
+  const fixed = t.mock.method(Number.prototype, 'toFixed');
+  const tokenPoints = () => fixed.mock.calls.filter(call => call.this === 75 && call.arguments[0] === 2).length;
+  const means = () => $$('.su-chart[data-metric=agents] .su-total, .su-chart[data-metric=agents] .su-legend-item b').map(node => node.textContent);
+  const tokens = () => $('.su-chart[data-metric=tokens] .su-tip-total b').textContent;
+  await renderUsage();
+  await key($('.su-plot'), 'End');
+  assert.deepEqual(means(), ['1 mean over 30 days', '0.6', '0.4']);
+  assert.ok(tokenPoints() > 0);
+  assert.equal(tokens(), '1');
+  reset(); fixed.mock.resetCalls();
+  await poll({ generated_at: end + 300 });
+  assert.deepEqual(means(), ['0.99 mean over 30 days', '0.59', '0.4']);
+  assert.deepEqual([count('UsageChart'), tokenPoints()], [1, 0], 'the clock changes only the agent means');
+  reset();
+  await poll({ agents_peak: [3, 0] });
+  assert.equal($('.su-peak-toggle b').textContent, '3');
+  assert.deepEqual([count('UsageChart'), tokenPoints()], [1, 0], 'new peaks only affect agents');
+  reset();
+  await act(async () => $('.su-peak-toggle').click()); await tick();
+  assert.equal($('.su-peak-line').dataset.shown, 'false');
+  assert.deepEqual([count('UsageChart'), tokenPoints()], [1, 0], 'hiding peaks only affects agents');
+  await poll({ by_provider: [{ ...row, tokens: [1, 4] }, other] });
+  assert.equal(tokens(), '4', 'the same period total does not mask a changed bucket');
+  assert.ok(tokenPoints() > 0);
+});
+
 test('inspecting a usage bucket redraws only the four overlays, and a fetch with unchanged data redraws no chart', async t => {
   // The legend, axes, and tooltip share the metric formatter, so formatter calls distinguish chart work from overlay work.
   let formatted = 0;
   for (const metric of USAGE_METRICS) { const format = metric.format; metric.format = value => { formatted++; return format(value); }; t.after(() => { metric.format = format; }); }
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   mock.control.usageHistory = mock.syntheticUsageHistory(7, tz);
-  plugin.register(mock.ctx);
-  root = createRoot($('#app'));
-  await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, mock.control.contributions.find(item => item.id === 'usage').render())));
-  await tick(); await tick();
+  await renderUsage();
   assert.equal($$('.su-chart[data-metric]').length, 4);
   assert.ok(count('UsageChart') >= 4, 'the charts rendered');
   const before = staticMarkup();

@@ -3638,32 +3638,50 @@ function peakLines(history, series, metric, mode) {
   for (const line of lines) for (const value of line.values) if (value > max) max = value;
   return { total: all, value: Math.max(0, ...all), max, lines };
 }
-export function buildUsageCharts(history, split, mode, showPeaks = true) {
+function drawUsageChart(metric, items, mode, history, showPeaks) {
+  // Put the largest series on top so a negligible band cannot set the outline color of the whole stack.
+  const series = [...items].sort((a, b) => b.total - a.total || a.key.localeCompare(b.key));
+  const { layers, max } = chartLayers([...series].reverse(), mode), peaks = metric.peak ? peakLines(history, series, metric.key, mode) : null;
+  const scale = niceScale(Math.max(max, showPeaks && peaks ? peaks.max : 0), 4, metric.integer);
+  const drawn = layers.map((layer, index) => {
+    const line = usagePath(layer.upper, layer.upperSlope, scale.max);
+    // Only a band above another needs a reverse curve. Even a single bucket spans the full width.
+    const lower = mode === 'stacked' && index > 0 ? usagePath(layer.lower, layer.lowerSlope, scale.max, true) : `V${VIEW_H} H0`;
+    return { ...layer, line, area: `${line} ${lower} Z` };
+  });
+  // Hidden peaks are still drawn so that hiding can fade them out during the zoom.
+  const peakDrawn = peaks && { shown: showPeaks, total: peaks.total, value: peaks.value, lines: peaks.lines.map(item => ({ key: item.key, line: usagePath(item.values, curveSlopes(item.values), scale.max) })) };
+  return { metric, series, layers: drawn, scale, peaks: peakDrawn, total: series.reduce((sum, item) => sum + item.total, 0) };
+}
+function prepareUsageCharts(history, split, mode) {
   const bucketMinutes = historyBucketMinutes(history), tz = typeof history.tz === 'string' && history.tz ? history.tz : undefined;
   const lengths = bucketLengths(history.buckets, history.window_end, bucketMinutes);
   // Hour labels fit only about a day, even when a longer period still uses sub-day buckets.
   const span = history.buckets.length ? history.buckets.at(-1) + lengths.at(-1) - history.buckets[0] : 0;
   const axis = bucketMinutes < 1440 && span <= 1.5 * DAY_S ? 'hour' : 'day';
-  // Bucket means use full bucket lengths; divide by elapsed time for the period mean so an unfinished bucket does not dilute it.
-  const generated = Number(history.generated_at), elapsed = Number.isFinite(generated) && generated > history.buckets[0] ? Math.min(span, generated - history.buckets[0]) : span;
-  const periodMean = values => elapsed > 0 ? values.reduce((sum, value, index) => sum + value * lengths[index], 0) / elapsed : 0;
-  // Put the largest series on top so a negligible band cannot set the outline color of the whole stack.
-  const all = USAGE_METRICS.map(metric => ({ metric, series: usageSeries(history, split, metric.key).map(item => metric.mean ? { ...item, total: periodMean(item.values) } : item).sort((a, b) => b.total - a.total || a.key.localeCompare(b.key)) }));
+  const all = USAGE_METRICS.map(metric => {
+    const series = usageSeries(history, split, metric.key);
+    const fixed = metric.mean || metric.peak ? null : drawUsageChart(metric, series, mode);
+    return { metric, series, fixed };
+  });
   // Share colors across metrics so an absent series does not shift the colors of the others.
   const colors = seriesColors(all.flatMap(chart => chart.series), split);
-  return { buckets: history.buckets, days: history.days, bucketMinutes, unit: bucketUnit(bucketMinutes), lengths, tz, colors, ...usageAxis(history.buckets, axis, tz), charts: all.map(({ metric, series }) => {
-    const { layers, max } = chartLayers([...series].reverse(), mode), peaks = metric.peak ? peakLines(history, series, metric.key, mode) : null;
-    const scale = niceScale(Math.max(max, showPeaks && peaks ? peaks.max : 0), 4, metric.integer);
-    const drawn = layers.map((layer, index) => {
-      const line = usagePath(layer.upper, layer.upperSlope, scale.max);
-      // Only a band above another needs a reverse curve. Even a single bucket spans the full width.
-      const lower = mode === 'stacked' && index > 0 ? usagePath(layer.lower, layer.lowerSlope, scale.max, true) : `V${VIEW_H} H0`;
-      return { ...layer, line, area: `${line} ${lower} Z` };
-    });
-    // Hidden peaks are still drawn so that hiding can fade them out during the zoom.
-    const peakDrawn = peaks && { shown: showPeaks, total: peaks.total, value: peaks.value, lines: peaks.lines.map(item => ({ key: item.key, line: usagePath(item.values, curveSlopes(item.values), scale.max) })) };
-    return { metric, series, layers: drawn, scale, peaks: peakDrawn, total: series.reduce((sum, item) => sum + item.total, 0) };
-  }) };
+  const model = { buckets: history.buckets, days: history.days, bucketMinutes, unit: bucketUnit(bucketMinutes), lengths, tz, colors, ...usageAxis(history.buckets, axis, tz) };
+  return { model, all, span, mode };
+}
+function usageChartsAt({ model, all, span, mode }, history, showPeaks) {
+  // Bucket means use full bucket lengths; divide by elapsed time for the period mean so an unfinished bucket does not dilute it.
+  const generated = Number(history.generated_at), elapsed = Number.isFinite(generated) && generated > history.buckets[0] ? Math.min(span, generated - history.buckets[0]) : span;
+  const periodMean = values => elapsed > 0 ? values.reduce((sum, value, index) => sum + value * model.lengths[index], 0) / elapsed : 0;
+  return all.map(({ metric, series, fixed }) => {
+    if (fixed) return fixed;
+    const current = metric.mean ? series.map(item => ({ ...item, total: periodMean(item.values) })) : series;
+    return drawUsageChart(metric, current, mode, history, showPeaks);
+  });
+}
+export function buildUsageCharts(history, split, mode, showPeaks = true) {
+  const base = prepareUsageCharts(history, split, mode);
+  return { ...base.model, charts: usageChartsAt(base, history, showPeaks) };
 }
 const formatterCache = new Map();
 function dateFormat(options, timeZone, locale) {
@@ -4313,7 +4331,11 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   let view = drawn;
   if (data !== drawn && !(data && drawn && data.days < drawn.days && usageSpan(data) && usageSpan(drawn) && canGlide())) { view = data; setDrawn(data); }
   const [hover, setHover] = useState(null);
-  const model = useMemo(() => view ? buildUsageCharts(view, prefs.split, prefs.mode, prefs.peaks) : null, [view, prefs.split, prefs.mode, prefs.peaks]);
+  // Query shares unchanged buckets and series across polls. Only the agents chart needs the new generation time or peak setting.
+  const base = useMemo(() => view ? prepareUsageCharts(view, prefs.split, prefs.mode) : null,
+    [view?.buckets, view?.window_end, view?.bucket_minutes, view?.resolution, view?.days, view?.tz, view?.by_provider, view?.by_model, prefs.split, prefs.mode]);
+  const model = base?.model;
+  const plots = useMemo(() => base ? usageChartsAt(base, view, prefs.peaks) : [], [base, view, prefs.peaks]);
   const inspection = useMemo(() => {
     if (!model || !Number.isInteger(hover) || hover < 0 || hover >= model.buckets.length) return null;
     return { index: hover, pct: bucketX(hover, model.buckets.length) / VIEW_W * 100, label: bucketLabel(model, hover) };
@@ -4335,11 +4357,11 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
     },
     release: () => setPins(null),
   }), [prefs.split]);
-  const seriesKeys = useMemo(() => new Set(model ? model.charts.flatMap(chart => chart.series.map(item => item.key)) : []), [model]);
+  const seriesKeys = model?.colors;
   // Memoised so hovering keeps the same array and the memoised charts skip rendering.
-  const pinned = useMemo(() => pins?.split === prefs.split ? pins.keys.filter(key => seriesKeys.has(key)) : [], [pins, prefs.split, seriesKeys]);
+  const pinned = useMemo(() => pins?.split === prefs.split ? pins.keys.filter(key => seriesKeys?.has(key)) : [], [pins, prefs.split, seriesKeys]);
   // A legend item removed under the pointer never reports leaving, so a stale hover must not dim every series.
-  const focused = hoveredSeries !== null && seriesKeys.has(hoveredSeries) ? [hoveredSeries] : pinned;
+  const focused = hoveredSeries !== null && seriesKeys?.has(hoveredSeries) ? [hoveredSeries] : pinned;
   const target = usageSpan(data), shown = usageSpan(view), held = view !== data;
   const targetKey = target ? `${data.days}|${target.start}|${target.end}` : '', shownKey = shown ? `${shown.start}|${shown.end}` : '';
   useLayoutEffect(() => {
@@ -4354,7 +4376,7 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   // Showing or hiding peaks changes only the y scale, so zoom vertically from the previous scale; a range glide already in flight keeps its own drawing.
   const zoom = useRef({ peaks: prefs.peaks, scales: null, run: null });
   useLayoutEffect(() => {
-    const record = zoom.current, before = record.scales, scales = new Map(model ? model.charts.map(chart => [chart.metric.key, chart.scale.max]) : []);
+    const record = zoom.current, before = record.scales, scales = new Map(plots.map(chart => [chart.metric.key, chart.scale.max]));
     record.scales = scales;
     if (record.peaks === prefs.peaks) {
       // Another redraw (mode, split, new data) moved the scale: a running zoom would ease toward a stale drawing, and a finished one would open the next zoom from it.
@@ -4375,12 +4397,12 @@ function UsageHistoryView({ query, prefs, setDays, togglePeaks }) {
   useEffect(() => () => zoom.current.run?.cancel(), []);
   const range = useMemo(() => ({ hours: prefs.days * 24, onChange: hours => setDays(hours / 24) }), [prefs.days, setDays]);
   if (!view) return query.isError ? h(QueryProblem, { query, what: 'Usage history' }) : h(UsageState, null, 'Loading usage…');
-  const empty = !model.charts.some(chart => chart.series.length);
+  const empty = !plots.some(chart => chart.series.length);
   return h(Fragment, null,
     query.isError ? h(QueryProblem, { query, what: 'Latest usage' }) : null,
     empty ? h(Fragment, null, h(UsageState, null, 'No usage recorded in this period.'), h('div', { className: 'su-axis-row' }, h(AxisRangeControl, { side: 'past', stops: USAGE_RANGE_STOPS, ...range })))
       : h(Fragment, null, focused.length ? h('style', null, seriesFocusCss(focused)) : null,
-        h('div', { className: 'su-charts', ref: charts }, model.charts.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, inspection, setHover, range, togglePeaks, pinned, focusSeries })))),
+        h('div', { className: 'su-charts', ref: charts }, plots.map(chart => h(UsageChart, { key: chart.metric.key, chart, model, mode: prefs.mode, inspection, setHover, range, togglePeaks, pinned, focusSeries })))),
     h('p', { className: 'su-footnote' }, 'Per-call timing is reconstructed from message timestamps, so placement within a bucket is approximate. Cost is the API-equivalent price of the same usage, not what a subscription bills. Parallel agents count subagents, not a parent waiting for them or for your answer.',
       view.pricing_missing.length ? ` No price available for: ${view.pricing_missing.join(', ')} (counted as $0).` : ''));
 }
