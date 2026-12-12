@@ -353,15 +353,16 @@ def _compute(conn, tables, days, tz, now, buckets, window_end, price, db_key):
 		return series[key]
 
 	def add_row(row, times, in_shares, out_shares):
-		in_window = [(bucket_of(timestamp), index) for index, timestamp in enumerate(times)]
-		in_window = [(bucket, index) for bucket, index in in_window if bucket is not None]
-		if not in_window:
-			return
-		costs, priced = row_class_costs(price, api_provider(row.provider), row, rates)
-		if not priced and row.tokens:
-			missing.add(f"{row.provider or 'unknown'}/{row.model}")
-		target = series_for(row).values
-		for bucket, index in in_window:
+		target = None
+		for index, timestamp in enumerate(times):
+			bucket = bucket_of(timestamp)
+			if bucket is None:
+				continue
+			if target is None:
+				costs, priced = row_class_costs(price, api_provider(row.provider), row, rates)
+				if not priced and row.tokens:
+					missing.add(f"{row.provider or 'unknown'}/{row.model}")
+				target = series_for(row).values
 			share = in_shares[index]
 			for name in INPUT_SIDE:
 				target[name][bucket] += getattr(row, name) * share
