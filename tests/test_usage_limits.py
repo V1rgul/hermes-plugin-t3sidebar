@@ -168,6 +168,22 @@ class StoreTests(unittest.TestCase):
 		weekly = next(w for w in provider["accounts"][0]["windows"] if w["key"] == "weekly")
 		self.assertEqual(weekly["remaining_percent"], 100.0 - 33.333)
 
+	def test_interleaved_history_keeps_reset_only_changes_and_equal_time_endpoints(self):
+		reset = NOW + 1000
+		seats = [account("7ad3ca", NOW - offset, [window("weekly", 12.31), window("five_hour", None)]) for offset in (3, 2, 1)]
+		seats.append(account("7ad3ca", NOW, [window("weekly", 12.32, reset + .1), window("five_hour", None), window("weekly", 12.34, reset + .2)],
+			plan="team", banked=1, error="refresh_failed"))
+		self.store.record(codex(*seats), checked_at=NOW)
+		(provider,) = limits.limits_payload(self.store, hours=1, now=NOW)["providers"]
+		self.assertEqual(provider["history"], [
+			{"account": "7ad3ca", "window": "five_hour", "t": [NOW - 3, NOW], "remaining_percent": [None, None], "resets_at": [None, None]},
+			{"account": "7ad3ca", "window": "weekly", "t": [NOW - 3, NOW - 1, NOW, NOW], "remaining_percent": [87.7] * 4, "resets_at": [None, None, reset, reset]},
+		])
+		(acct,) = provider["accounts"]
+		self.assertEqual((acct["plan"], acct["banked_resets"], acct["error"]), ("team", 1, "refresh_failed"))
+		self.assertEqual([(w["key"], w["used_percent"], w["resets_at"]) for w in acct["windows"]],
+			[("weekly", 12.32, reset + .1), ("five_hour", None, None), ("weekly", 12.34, reset + .2)])
+
 	def test_retention_prunes_on_write(self):
 		self.store.record(codex(account("7ad3ca", NOW - 36 * 86400, [window("weekly", 1.0)])), checked_at=NOW - 36 * 86400)
 		self.store.record(codex(account("7ad3ca", NOW - 34 * 86400, [window("weekly", 2.0)])), checked_at=NOW - 34 * 86400)

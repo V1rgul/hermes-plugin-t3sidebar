@@ -1,5 +1,6 @@
 """Hermes keeps only the latest quota snapshots in memory and fetches them on demand, so the sampler builds history even when Desktop is closed."""
 
+from collections import defaultdict
 from contextlib import closing, contextmanager
 import contextvars
 import hashlib
@@ -1268,11 +1269,22 @@ def _history_number(value, digits=0):
 	return int(rounded) if rounded == int(rounded) else rounded
 
 
-def _compact_series(account_id, key, samples):
-	"""The chart treats omitted readings as unchanged; the drain average needs the sample just before each change."""
-	kept = [sample for index, sample in enumerate(samples)
-		if index == 0 or index == len(samples) - 1 or sample[1:] != samples[index - 1][1:] or sample[1:] != samples[index + 1][1:]]
-	return {"account": account_id, "window": key, "t": [s[0] for s in kept], "remaining_percent": [s[1] for s in kept], "resets_at": [s[2] for s in kept]}
+def _append_history(series, t, remaining, resets_at):
+	"""Keep both ends of each unchanged run: the drain average needs the sample just before a change."""
+	times, values, resets = series["t"], series["remaining_percent"], series["resets_at"]
+	if len(times) >= 2 and remaining == values[-1] == values[-2] and resets_at == resets[-1] == resets[-2]:
+		times[-1], values[-1], resets[-1] = t, remaining, resets_at
+	else:
+		times.append(t)
+		values.append(remaining)
+		resets.append(resets_at)
+
+
+def _compact_series(account_id, key, samples=()):
+	series = {"account": account_id, "window": key, "t": [], "remaining_percent": [], "resets_at": []}
+	for t, remaining, resets_at in samples:
+		_append_history(series, t, remaining, resets_at)
+	return series
 
 
 def _remaining(used):
@@ -1293,28 +1305,33 @@ def limits_payload(store, *, hours, now, sampler_status=None):
 		if slug not in providers:
 			providers[slug] = {
 				"provider": slug, "label": PROVIDER_LABELS.get(slug, slug), "error": _safe_error(statuses.get(slug)),
-				"accounts": {}, "series": {},
+				"accounts": defaultdict(lambda: {"fetched_at": None, "sample": None, "windows": [], "series": {}}),
 			}
 		return providers[slug]
 
 	for slug in statuses:
 		provider_block(slug)
 	for t, slug, account_id, label, priority, plan, banked, key, window_label, seconds, scope, model, used, resets_at, error in rows:
-		block = provider_block(slug)
-		account = block["accounts"].setdefault(account_id, {"last": None, "fetched_at": None, "sample": None, "windows": []})
+		account = provider_block(slug)["accounts"][account_id]
 		account["last"] = (label, priority, error if key is None else None)
 		if key is None:
 			continue
 		if account["fetched_at"] != t:
-			account["fetched_at"], account["sample"], account["windows"] = t, (plan, banked), []
+			account["fetched_at"], account["sample"] = t, (plan, banked)
+			account["windows"].clear()
 		account["windows"].append((key, window_label, seconds, scope, model, used, resets_at))
 		if since <= t <= now:
-			block["series"].setdefault((account_id, key), []).append((_history_number(t), _history_number(_remaining(used), 1), _history_number(resets_at)))
+			series = account["series"].get(key)
+			if series is None:
+				series = account["series"][key] = _compact_series(account_id, key)
+			_append_history(series, _history_number(t), _history_number(_remaining(used), 1), _history_number(resets_at))
 	result = []
 	for slug in sorted(providers):
 		block = providers[slug]
 		accounts = []
+		history = []
 		for account_id, account in block["accounts"].items():
+			history.extend(account["series"].values())
 			label, priority, error = account["last"]
 			fetched_at = account["fetched_at"]
 			plan, banked = account["sample"] or (None, None)
@@ -1331,7 +1348,7 @@ def limits_payload(store, *, hours, now, sampler_status=None):
 				} for key, window_label, seconds, scope, model, used, resets_at in account["windows"]],
 			})
 		accounts.sort(key=lambda a: (a["priority"] is None, a["priority"] or 0, a["label"] or "", a["id"]))
-		history = [_compact_series(account_id, key, samples) for (account_id, key), samples in sorted(block.pop("series").items())]
+		history.sort(key=lambda series: (series["account"], series["window"]))
 		logged_out = block["error"] == "logged_out"
 		result.append({**block, "error": None if logged_out else block["error"], "auth": "logged_out" if logged_out else "ok", "auth_reason": None, "accounts": accounts, "history": history})
 	if sampler_status is None:
