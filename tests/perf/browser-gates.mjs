@@ -8,6 +8,35 @@ export function selectSuites(suites, only) {
   return suites.filter(suite => names.includes(suite.name));
 }
 
+export const COUNT_ROUNDS = 3;
+const countMetrics = ['cardRenders', 'mounted', 'componentRenders'];
+
+export function measurementFailures({ results, steady, suites, rounds, compare, errors = [] }) {
+  const failures = errors.map(error => `page error ${error}`);
+  for (const variant of compare ? ['candidate', 'baseline'] : ['candidate']) {
+    const totals = {};
+    // A failure before the label is known lives under a key absent from the candidate.
+    for (const [key, entry] of Object.entries(results[variant] || {})) {
+      const [suite] = key.split('/'), n = entry.samples?.length || 0;
+      totals[suite] = (totals[suite] || 0) + n;
+      if (entry.error !== undefined) failures.push(`${key}: ${variant} error (${entry.error})`);
+      else if (!n || n % rounds || entry.gaps?.length !== n || !entry.samples.every(Number.isFinite) || !entry.gaps.every(Number.isFinite)) failures.push(`${key}: ${variant} incomplete timings`);
+      else if (Object.keys(entry.countRounds || {}).length !== COUNT_ROUNDS || !countMetrics.every(metric => Number.isFinite(entry.counts?.[metric]))) failures.push(`${key}: ${variant} incomplete counts`);
+    }
+    // Repeated actions can share one key (focus) or split into separate keys (fold open/close).
+    for (const { name, ops } of suites) {
+      if (!Number.isFinite(steady[variant]?.[name])) failures.push(`${name}: ${variant} missing cards mounted at rest`);
+      if (totals[name] !== ops.length * rounds) failures.push(`${name}: ${variant} has ${totals[name] || 0} samples, expected ${ops.length * rounds}`);
+    }
+  }
+  if (compare) for (const [key, candidate] of Object.entries(results.candidate)) {
+    const base = results.baseline?.[key], expected = candidate.samples?.length || 0;
+    if (!base) failures.push(`${key}: baseline missing operation`);
+    else if (base.samples?.length !== expected) failures.push(`${key}: baseline has ${base.samples?.length || 0} samples, expected ${expected}`);
+  }
+  return failures;
+}
+
 export function parseBudgets(text, { path, recording }) {
   if (text === null) {
     if (recording) return { ops: {}, steady: {} };

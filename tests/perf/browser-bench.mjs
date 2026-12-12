@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { build } from 'esbuild';
 import { chromium } from 'playwright';
-import { mergeBudgets, missingBudgets, parseBudgets, selectSuites } from './browser-gates.mjs';
+import { COUNT_ROUNDS, measurementFailures, mergeBudgets, missingBudgets, parseBudgets, selectSuites } from './browser-gates.mjs';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const work = join(process.env.TMPDIR || join(homedir(), '.hermes/cache/scratch'), 't3sidebar-perf');
@@ -274,7 +274,7 @@ try {
       }
     };
     for (let round = 0; round < warmup; round++) for (const variant of Object.keys(variants)) await sequence(variant, 'warmup');
-    for (let round = 0; round < 3; round++) for (const variant of Object.keys(variants)) await sequence(variant, `count${round}`);
+    for (let round = 0; round < COUNT_ROUNDS; round++) for (const variant of Object.keys(variants)) await sequence(variant, `count${round}`);
     for (let round = 0; round < rounds; round++) {
       // Alternating run order reduces bias from thermal drift and competing jobs.
       const order = Object.keys(variants); if (round % 2) order.reverse();
@@ -286,11 +286,12 @@ try {
 
 
 const tolerance = { ratio: 1.25, floorMs: 3, renderRatio: 1.25, ...budgets.tolerance };
-const failures = [], warnings = [], rows = [];
-const summarize = entry => entry && entry.samples.length ? { median: median(entry.samples), p95: quantile(entry.samples, 0.95), maxGap: quantile(entry.gaps, 0.95), longTasks: entry.longTasks / entry.samples.length } : null;
+const failures = [], rows = [];
+const summarize = entry => entry?.samples?.length && entry.gaps?.length ? { median: median(entry.samples), p95: quantile(entry.samples, 0.95), maxGap: quantile(entry.gaps, 0.95), longTasks: entry.longTasks / entry.samples.length } : null;
 const countsGated = key => SUITES.find(suite => key.startsWith(`${suite.name}/`))?.countsGated !== false;
 for (const key of Object.keys(results.candidate)) {
   const gated = countsGated(key), cand = results.candidate[key], base = results.baseline?.[key], c = summarize(cand), b = summarize(base), budget = budgets.ops?.[key];
+  if (!c) continue;
   const status = [];
   if (budget) {
     if (budget.ms !== undefined && c.median > budget.ms) status.push(`median ${c.median.toFixed(1)} ms > budget ${budget.ms} ms`);
@@ -301,7 +302,7 @@ for (const key of Object.keys(results.candidate)) {
     if (c.median > b.median * tolerance.ratio && c.median - b.median > tolerance.floorMs) status.push(`median ${c.median.toFixed(1)} ms vs baseline ${b.median.toFixed(1)} ms`);
     for (const metric of ['cardRenders', 'mounted']) if (gated && cand.counts?.[metric] > base.counts?.[metric]) status.push(`${metric} ${cand.counts[metric]} vs baseline ${base.counts[metric]}`);
     if (gated && cand.counts?.componentRenders > base.counts?.componentRenders * tolerance.renderRatio + 2) status.push(`componentRenders ${cand.counts.componentRenders} vs baseline ${base.counts.componentRenders}`);
-  } else if (base?.error) warnings.push(`${key}: baseline could not run it (${base.error})`);
+  }
   if (status.length) failures.push(`${key}: ${status.join('; ')}`);
   rows.push({ key, ...c, base: b?.median, delta: b ? (c.median / b.median - 1) * 100 : null, counts: cand.counts || {}, baseCounts: base?.counts, ok: !status.length });
 }
@@ -310,8 +311,9 @@ for (const [suite, count] of Object.entries(steady.candidate)) {
   if (budget !== undefined && count > budget) failures.push(`${suite}: ${count} cards mounted at rest > budget ${budget}`);
   if (base !== undefined && suite.startsWith('sidebar') && count > base) failures.push(`${suite}: ${count} cards mounted at rest vs baseline ${base}`);
 }
-if (errors.length) failures.push(...errors.map(error => `page error ${error}`));
-if (!rows.length) failures.push('no operation was measured');
+const invalid = measurementFailures({ results, steady, suites: SUITES, rounds, compare: !!baselineSha, errors });
+if (!rows.length) invalid.push('no operation was measured');
+failures.push(...invalid);
 if (!args['update-budgets']) failures.push(...missingBudgets(budgets, rows.map(row => row.key), Object.keys(steady.candidate)));
 
 const fmt = (value, digits = 1) => value === undefined || value === null ? '—' : value.toFixed(digits);
@@ -324,10 +326,10 @@ console.log(`\ncards mounted at rest: ${Object.entries(steady.candidate).map(([s
 
 await mkdir(work, { recursive: true });
 const output = join(work, `browser-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-await writeFile(output, JSON.stringify({ candidate: 'working tree', baseline: baselineSha && { ref: baselineRef, sha: baselineSha }, rounds, warmup, cpu, results, steady, failures, warnings }, null, 2));
+await writeFile(output, JSON.stringify({ candidate: 'working tree', baseline: baselineSha && { ref: baselineRef, sha: baselineSha }, rounds, warmup, cpu, results, steady, failures, warnings: [] }, null, 2));
 console.log(`raw results: ${output}`);
 
-if (args['update-budgets']) {
+if (args['update-budgets'] && !invalid.length) {
   const measured = { tolerance, ops: {}, steady: {} };
   for (const row of rows) {
     const entry = { ms: Math.ceil(Math.max(row.median * 3, row.median + 15)) };
@@ -340,6 +342,6 @@ if (args['update-budgets']) {
   await writeFile(budgetsPath, JSON.stringify(next, null, 2) + '\n');
   console.log(`budgets written: ${budgetsPath}`);
 }
-for (const warning of warnings) console.log(`WARN ${warning}`);
+
 if (failures.length) { for (const failure of failures) console.log(`FAIL ${failure}`); process.exitCode = 1; }
 else console.log('PASS browser performance gates');
