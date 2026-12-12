@@ -540,9 +540,10 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
     if (!visibleSource(row)) continue;
     const meta = metadata.sessions[durableId(row)] || DEFAULT_META;
     const ids = aliases(row);
-    const positions = new Set();
-    for (const id of ids) for (const index of runtimeIndex.get(id) || EMPTY_ROWS) positions.add(index);
-    const matches = [...positions].sort((a, b) => a - b).map(index => live[index]);
+    // Most history cards have no live session. Only matched cards need to deduplicate aliases and restore snapshot order.
+    let positions;
+    for (const id of ids) for (const index of runtimeIndex.get(id) || EMPTY_ROWS) (positions ??= new Set()).add(index);
+    const matches = positions ? [...positions].sort((a, b) => a - b).map(index => live[index]) : EMPTY_ROWS;
     const observed = !runtimeKnown ? 'unknown' : matches.some(i => i.status === 'waiting') ? 'waiting'
       : matches.some(i => ownTurn(i) || Number.isInteger(i.running_subagents) && i.running_subagents > 0 || i.awaiting_processes === true) ? 'working'
       : matches.some(i => !['idle', 'working', 'starting', 'waiting'].includes(i.status)) ? 'unknown' : matches.some(i => i.status === 'starting') ? 'starting' : 'idle';
