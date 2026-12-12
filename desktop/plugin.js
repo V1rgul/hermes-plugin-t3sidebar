@@ -236,13 +236,18 @@ export function createSoundPlayer(win = globalThis.window, data = T3_COMPLETION_
 // A completion marker can arrive before the list or runtime snapshot catches up; hold it even if the open session acknowledges it in the meantime.
 const HELD_MARKER_LIMIT = 200;
 export function attentionCue(state, sections, completions) {
-  const rows = new Map(SECTIONS.flatMap(section => sections[section] || EMPTY_ROWS).map(row => [row.key, row]));
-  const status = new Map([...rows].map(([key, row]) => [key, cardStatus(row, false)]));
-  const input = new Set([...status].filter(([, value]) => value === 'input').map(([key]) => key));
+  const status = new Map(), input = new Set(), unread = new Set();
+  for (const section of SECTIONS) for (const row of sections[section] || EMPTY_ROWS) {
+    const value = cardStatus(row, false);
+    // Desktop's native unread flag has no completion identity.
+    status.set(row.key, value === 'done' && !row.completion?.done_token ? 'unread' : value);
+  }
+  for (const [key, value] of status) {
+    if (value === 'input') input.add(key);
+    if (value === 'unread') unread.add(`${key}\nunread`);
+  }
   const markers = new Map(Object.entries(completions || {}).filter(([, marker]) => marker?.done_token).map(([key, marker]) => [`${key}\n${marker.done_token}`, key]));
-  // Desktop's native unread flag has no completion identity.
-  const unread = new Set([...rows.values()].filter(row => status.get(row.key) === 'done' && !row.completion?.done_token).map(row => `${row.key}\nunread`));
-  if (!state.seen) { Object.assign(state, { seen: new Set([...markers.keys(), ...unread]), held: new Map(), input, keys: new Set(rows.keys()) }); return 0; }
+  if (!state.seen) { Object.assign(state, { seen: new Set([...markers.keys(), ...unread]), held: new Map(), input, keys: new Set(status.keys()) }); return 0; }
   const cues = new Set([...input].filter(key => state.keys.has(key) && !state.input.has(key)));
   for (const id of unread) { const key = id.slice(0, id.lastIndexOf('\n')); if (!state.seen.has(id) && state.keys.has(key)) cues.add(key); }
   for (const [id, key] of markers) if (!state.seen.has(id)) { state.held.delete(key); state.held.set(key, id); }
@@ -254,7 +259,7 @@ export function attentionCue(state, sections, completions) {
   }
   while (state.held.size > HELD_MARKER_LIMIT) state.held.delete(state.held.keys().next().value);
   state.seen = new Set([...markers.keys(), ...unread]);
-  state.input = input; state.keys = new Set(rows.keys());
+  state.input = input; state.keys = new Set(status.keys());
   return cues.size;
 }
 const activationEpoch = sdk.atom(gatewayActivationEpoch());
