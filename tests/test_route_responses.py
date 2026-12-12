@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import inspect
 import json
 from pathlib import Path
@@ -30,7 +31,7 @@ class RouteResponses(unittest.TestCase):
 		self.addCleanup(self.temp.cleanup)
 		self.root = Path(self.temp.name)
 		self.mode = "ok"
-		self.cards = []
+		self.cards: list[dict] = []
 		self.collect_answer = {"status": "collected", "error": None, "generated_at": 1.0, "last_collect_at": 1.0, "next_collect_at": 2.0}
 
 		def outcome(value):
@@ -122,6 +123,46 @@ class RouteResponses(unittest.TestCase):
 				self.assertEqual(response.headers["cache-control"], "no-store")
 				self.assertEqual(response.content, expected)
 				encode.assert_not_called()
+
+	def test_only_a_freshly_read_identical_head_can_replace_the_listing_with_a_receipt(self):
+		self.assertIs(self.client.get("/state").json()["listing_tags"], True)
+		for path in ("/sessions", "/archives"):
+			with self.subTest(path):
+				self.cards = [{"id": "a", "project": {"name": "Été"}, "total_tokens": 9}, {"id": "b"}]
+				original = self.client.get(path)
+				plain = original.json()
+				with patch.object(backend.JSONResponse, "render", autospec=True, side_effect=backend.JSONResponse.render) as render:
+					response = self.client.get(path, params={"poll": "first"})
+					self.assertEqual(sum("sessions" in args[1] for args, _ in render.call_args_list), 1)
+				self.assertEqual(response.headers["content-type"], "application/json")
+				self.assertEqual(response.headers["cache-control"], "no-store")
+				self.assertEqual(int(response.headers["content-length"]), len(response.content))
+				full = response.json()
+				tag = full.pop("page_tag")
+				self.assertEqual(full, plain)
+				self.assertEqual(tag, hashlib.sha256(original.content).hexdigest())
+				query = {"poll": "second", "if_page": tag}
+				hit = self.client.get(path, params=query)
+				self.assertEqual(hit.json(), {"profile": "fixture", "unchanged": tag})
+				self.assertEqual(hit.headers["cache-control"], "no-store")
+				for extra in ({"limit": 100}, {"if_page": "0" * 64}):
+					self.assertEqual(self.client.get(path, params={**query, **extra}).json()["sessions"], self.cards)
+				for extra in ({"profile": "foreign"}, {"if_page": "bad"}, {"offset": 500}):
+					self.assertEqual(self.client.get(path, params={**query, **extra}).status_code, 422)
+				self.mode = "failed"
+				self.assertEqual(self.client.get(path, params=query).status_code, 503)
+				self.mode = "ok"
+				for change in ({"total_tokens": 10}, {"total_tokens": 9, "project": {"name": "Winter"}}):
+					self.cards[0].update(change)
+					fresh = self.client.get(path, params=query).json()
+					self.assertEqual(fresh["sessions"], self.cards)
+					self.assertNotEqual(fresh["page_tag"], tag)
+				self.cards = list(reversed(plain["sessions"]))
+				self.assertEqual(self.client.get(path, params=query).json()["sessions"], self.cards)
+				self.cards = [{"id": "x", "_sa_private": "hidden"}]
+				fallback = self.client.get(path, params=query).json()
+				self.assertEqual(fallback["sessions"], [{"id": "x"}])
+				self.assertNotIn("page_tag", fallback)
 
 	def test_stored_listings_keep_fastapi_filtering_and_serialization_errors(self):
 		self.cards = [{"id": "s1", "project": {"name": "P", "_sa_private": "hidden"}}]

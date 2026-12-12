@@ -110,7 +110,7 @@ class BackendTests(unittest.TestCase):
 		self.assertEqual(backend.ui_build(artifact), blob_id, "the working-tree UI must keep a usable build marker")
 
 	def test_empty_and_full_response_shape(self):
-		self.assertEqual(self.state(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD, "minimal_writes": True})
+		self.assertEqual(self.state(), {"version": 1, "sessions": {}, "completions": {}, "runs": {}, "build": backend.UI_BUILD, "minimal_writes": True, "listing_tags": True})
 		self.assertEqual(self.act("pin"), {
 			"state": "active", "settled_at": None, "wake_at": None,
 			"woke_at": None, "parked_at": None, "pinned": True, "updated_at": self.now,
@@ -356,7 +356,7 @@ class BackendTests(unittest.TestCase):
 		expected = self.state()
 		with TestClient(self.make_app()) as reopened:
 			self.assertEqual(reopened.get("/api/plugins/hermes-t3sidebar/state").json(), expected)
-		self.assertEqual({**backend.HermesT3SidebarStore(self.path, lambda: self.now).state(), "build": backend.UI_BUILD, "minimal_writes": True}, expected)
+		self.assertEqual({**backend.HermesT3SidebarStore(self.path, lambda: self.now).state(), "build": backend.UI_BUILD, "minimal_writes": True, "listing_tags": True}, expected)
 		with closing(sqlite3.connect(self.path)) as connection:
 			self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 

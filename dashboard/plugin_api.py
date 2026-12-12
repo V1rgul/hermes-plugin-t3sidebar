@@ -1,5 +1,6 @@
 import asyncio
 import dataclasses
+import hashlib
 import importlib.util
 import json
 import logging
@@ -250,6 +251,7 @@ class FlowState(BaseModel):
 class StateRead(FlowState):
 	# Older companions reject unknown action fields. Advertise the smaller reply on the existing read, not a separate probe.
 	minimal_writes: Literal[True] = True
+	listing_tags: Literal[True] = True
 
 
 def default_state_path() -> Path:
@@ -1417,7 +1419,7 @@ async def no_store(response: Response):
 	response.headers["Cache-Control"] = "no-store"
 
 
-def listing_response(value, profile):
+def listing_response(value, profile, previous=None):
 	# card_rows already projects plain JSON. Render in the reader's worker instead of copying the whole page on the event loop.
 	payload = {**value, "profile": profile}
 	try:
@@ -1428,6 +1430,15 @@ def listing_response(value, profile):
 	# FastAPI filters _sa* keys at any depth. A match in a string value only costs a fallback.
 	if b'"_sa' in response.body:
 		return payload
+	if previous is not None:
+		# The SDK has no conditional headers. Compare the fully authorized page, including order, enrichment, pagination and profile, without keeping any server-side snapshots.
+		tag = hashlib.sha256(response.body).hexdigest()
+		if previous == tag:
+			response = JSONResponse({"profile": profile, "unchanged": tag})
+		else:
+			# The rendered object always contains profile. Append the hex digest before its closing brace without encoding all the cards again.
+			body = b"".join((memoryview(response.body)[:-1], b',"page_tag":"', tag.encode("ascii"), b'"}'))
+			response = Response(body, media_type="application/json")
 	response.headers["Cache-Control"] = "no-store"
 	return response
 
@@ -1475,6 +1486,17 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			raise HTTPException(422, "Only current-profile listing parameters are accepted")
 		return profile
 
+	def listing_head(request, offset):
+		profile = listing_profile(request, ("offset", "limit", "poll", "if_page"))
+		polls, tags = request.query_params.getlist("poll"), request.query_params.getlist("if_page")
+		if not polls and not tags:
+			return profile, None
+		if offset or len(polls) != 1 or not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", polls[0]):
+			raise HTTPException(422, "Invalid listing poll")
+		if len(tags) > 1 or tags and not re.fullmatch(r"[0-9a-f]{64}", tags[0]):
+			raise HTTPException(422, "Invalid listing tag")
+		return profile, tags[0] if tags else ""
+
 	@api.get("/environment")
 	def get_environment(request: Request):
 		return {"profile": listing_profile(request), "home": str(Path.home())}
@@ -1491,20 +1513,20 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	@api.get("/sessions")
 	def get_sessions(request: Request, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
 		with unavailable("native_session_listing_unavailable"):
-			profile = listing_profile(request, ("offset", "limit"))
+			profile, previous = listing_head(request, offset)
 			if offset == 0:
 				ids = store().organized_ids()
 			else:
 				ids = ()
 			value = (sessions_reader or native_sessions)(profile, offset, limit, ids)
-			return listing_response(value, profile)
+			return listing_response(value, profile, previous)
 
 	@api.get("/archives")
 	def get_archives(request: Request, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
 		with unavailable("native_archive_listing_unavailable"):
-			profile = listing_profile(request, ("offset", "limit"))
+			profile, previous = listing_head(request, offset)
 			value = (archives_reader or native_archives)(profile, offset, limit)
-			return listing_response(value, profile)
+			return listing_response(value, profile, previous)
 
 	@api.get("/cards")
 	def get_cards(request: Request, id: list[str] = Query(..., min_length=1, max_length=CARD_IDS_MAX)):

@@ -434,6 +434,177 @@ test('stats waits for its route and refuses an answer naming the scope\'s own pr
 
 const page = (sessions, has_more = false) => ({ profile: 'default', sessions, has_more });
 
+function conditionalFixture(t, respond) {
+  const heads = [], tags = { '/sessions': 'a'.repeat(64), '/archives': 'b'.repeat(64) };
+  const f = readFixture(t, { routes: mock.host.profileRoutes, rest: async (path, options) => {
+    const value = await mock.ctx.rest(path, options);
+    if (value?.offset !== 0) return value;
+    const [feed, query] = path.split('?'), { poll, if_page } = Object.fromEntries(new URLSearchParams(query));
+    heads.push({ path, poll, if_page });
+    const page_tag = tags[feed];
+    const answer = !poll ? value : if_page === page_tag ? { profile: value.profile, unchanged: page_tag } : { ...value, page_tag };
+    return respond ? respond(answer, heads.length) : answer;
+  } });
+  mock.control.metadata.listing_tags = true;
+  f.client.setQueryData([...scopeKey(f.scope), 'metadata'], structuredClone(mock.control.metadata));
+  return { ...f, heads, tags };
+}
+
+test('conditional polls keep separate heads, rotate valid tags and never share an SDK URL', async t => {
+  t.mock.method(Date, 'now', () => 1_800_000_000_000);
+  const { client, controller, scope, heads, tags } = conditionalFixture(t);
+  const read = () => client.fetchQuery({ queryKey: [...scopeKey(scope), 'sessions'], queryFn: () => controller.list(scope) });
+  const first = await read(), old = tags['/sessions'];
+  await controller.archives(scope);
+  const older = track(controller.list(scope));
+  assert.deepEqual((await controller.list(scope)).sessions, first.sessions);
+  await older.done;
+  if (older.error) assert.match(older.error.message, /Superseded/);
+  else assert.deepEqual(older.value.sessions, first.sessions);
+  mock.control.rows[0].title = 'Changed outside Desktop'; tags['/sessions'] = 'c'.repeat(64);
+  assert.equal((await read()).sessions[0].title, 'Changed outside Desktop');
+  assert.equal((await read()).sessions[0].title, 'Changed outside Desktop');
+  const changed = tags['/sessions'];
+  tags['/sessions'] = 'A'.repeat(64); await read(); await read();
+  assert.deepEqual(heads.map(h => h.if_page), [undefined, undefined, old, old, old, changed, changed, undefined]);
+  assert.equal(new Set(heads.map(h => h.poll).filter(Boolean)).size, heads.length);
+  client.setQueryData([...scopeKey(scope), 'metadata'], { ...mock.control.metadata, listing_tags: 'true' });
+  await read();
+  assert.equal(heads.at(-1).path, '/sessions?offset=0&limit=500');
+});
+
+test('conditional archive polls still refresh a stale tail behind an unchanged head and shift it behind a new head', async t => {
+  let now = Date.UTC(2026, 0, 1);
+  t.mock.method(Date, 'now', () => now);
+  const { client, controller, scope, heads, tags } = conditionalFixture(t);
+  mock.control.rows = Array.from({ length: 101 }, (_, index) => ({ id: `archive-${index}`, archived: true }));
+  const read = () => client.fetchQuery({ queryKey: [...scopeKey(scope), 'archives'], queryFn: () => controller.archives(scope, 1) });
+  const old = tags['/archives']; await read(); await read();
+  now += 31_000; mock.control.rows[100].title = 'Changed tail';
+  assert.equal((await read()).sessions[100].title, 'Changed tail');
+  mock.control.rows.unshift({ id: 'new', archived: true }); tags['/archives'] = 'd'.repeat(64);
+  assert.deepEqual((await read()).sessions.map(row => row.id), mock.control.rows.map(row => row.id));
+  assert.deepEqual(heads.map(h => h.if_page), [undefined, old, old, old]);
+  const tails = mock.calls.filter(([kind, path]) => kind === 'rest' && path.startsWith('/archives?offset=100'));
+  assert.deepEqual(tails.map(([, path]) => path), Array(3).fill('/archives?offset=100&limit=500'));
+});
+
+for (const cut of ['rename', 'ABA', 'dispose']) test(`conditional reads cannot reuse a head across ${cut}`, async t => {
+  const pending = gate(); t.after(pending.release);
+  const { client, controller, scope, heads, tags } = conditionalFixture(t, async (answer, call) => {
+    if (call === 2) await pending.wait();
+    return answer;
+  });
+  const first = await controller.list(scope);
+  client.setQueryData([...scopeKey(scope), 'sessions'], first);
+  const stale = controller.list(scope); await pending.started;
+  if (cut === 'rename') await controller.rename(scope, first.sessions[0], 'Verified edit');
+  if (cut === 'ABA') { mock.switchScope(); mock.switchScope('source-a'); }
+  if (cut === 'dispose') controller.dispose();
+  pending.release();
+  await assert.rejects(stale, cut === 'rename' ? /Superseded/ : /Source\/profile changed/);
+  assert.equal(heads[1].if_page, tags['/sessions']);
+  if (cut === 'dispose') return;
+  const current = captureScope();
+  if (cut === 'ABA') client.setQueryData([...scopeKey(current), 'metadata'], structuredClone(mock.control.metadata));
+  mock.control.rows[0].title = 'Fresh read'; tags['/sessions'] = 'e'.repeat(64);
+  assert.equal((await controller.list(current)).sessions[0].title, 'Fresh read');
+  assert.ok(heads[2].poll); assert.equal(heads[2].if_page, undefined);
+});
+
+for (const fault of ['422', 'no base', 'wrong tag', 'extra field']) test(`conditional listing requests a full page once on ${fault}`, async t => {
+  const warm = fault !== 'no base';
+  const { client, controller, scope, heads, tags } = conditionalFixture(t, (answer, call) => {
+    if (call !== (warm ? 2 : 1)) return answer;
+    if (fault === '422') throw new Error('422: {"detail":"Only current-profile listing parameters are accepted"}');
+    if (fault === 'extra field') return { profile: 'default', unchanged: tags['/sessions'], extra: true };
+    return { profile: 'default', unchanged: 'f'.repeat(64) };
+  });
+  if (warm) client.setQueryData([...scopeKey(scope), 'sessions'], await controller.list(scope));
+  mock.control.rows[0].title = 'Full response';
+  const result = await controller.list(scope);
+  assert.equal(heads.length, warm ? 3 : 2);
+  assert.ok(heads.at(-2).poll); assert.equal(heads.at(-2).if_page, warm ? tags['/sessions'] : undefined);
+  assert.equal(heads.at(-1).if_page, undefined);
+  if (fault === '422') assert.equal(heads.at(-1).path, '/sessions?offset=0&limit=500');
+  else assert.ok(heads.at(-1).poll && heads.at(-1).poll !== heads.at(-2).poll);
+  assert.notEqual(result.capped, true); assert.equal(result.sessions[0].title, 'Full response');
+});
+
+for (const reload of [false, true]) test(`a downgrade cannot join the legacy GET still in flight before a verified rename${reload ? ' across a plugin reload' : ''}`, async t => {
+  const held = gate(), rejected = gate(), inFlight = new Map();
+  t.after(() => { held.release(); rejected.release(); });
+  let reads = 0;
+  const rest = (path, options) => {
+    if (!path.startsWith('/sessions?')) return mock.ctx.rest(path, options);
+    // Desktop shares the wire promise by URL even after Query cancellation.
+    if (inFlight.has(path)) return inFlight.get(path);
+    const request = (async () => {
+      if (path.includes('&poll=')) { await rejected.wait(); throw new Error('422: unsupported poll'); }
+      const value = await mock.ctx.rest(path);
+      if (++reads === 1) await held.wait();
+      return value;
+    })().finally(() => inFlight.delete(path));
+    inFlight.set(path, request);
+    return request;
+  };
+  const f = readFixture(t, { routes: mock.host.profileRoutes, rest });
+  const before = track(f.controller.list(f.scope)); await held.started;
+  await f.controller.rename(f.scope, { id: 'design' }, 'Verified edit');
+  let current = f.controller;
+  if (reload) {
+    const replacement = await import('../desktop/plugin.js?reload-with-pending-get');
+    f.controller.dispose();
+    current = replacement.createController({ ...mock.ctx, rest }, f.client, { capture: captureScope, routes: mock.host.profileRoutes, host: mock.host });
+    t.after(() => current.dispose());
+  }
+  f.client.setQueryData([...scopeKey(f.scope), 'metadata'], { listing_tags: true });
+  const after = current.list(f.scope); await rejected.started;
+  rejected.release(); await turn(); held.release(); await before.done;
+  assert.match(before.error.message, reload ? /Source\/profile changed/ : /Superseded/);
+  assert.equal((await after).sessions.find(row => row.id === 'design').title, 'Verified edit');
+  assert.equal(reads, 2);
+});
+
+test('a failed archive recovery after a write reports supersession, not an obsolete transport error', async t => {
+  const pending = gate(); t.after(pending.release);
+  const f = conditionalFixture(t, async (answer, call) => {
+    if (call === 1) throw new Error('422: unsupported poll');
+    await pending.wait(); throw new Error('old network failure');
+  });
+  const result = track(f.controller.archives(f.scope)); await pending.started;
+  await f.controller.rename(f.scope, { id: 'design' }, 'Verified edit');
+  pending.release(); await result.done;
+  assert.match(result.error.message, /Superseded/);
+});
+
+for (const fault of ['matching', 'different', 'mixed']) test(`conditional archive downgrade must stop if the full retry returns a ${fault} marker`, async t => {
+  const { client, controller, scope, heads, tags } = conditionalFixture(t, (answer, call) => {
+    if (call === 1) return answer;
+    if (call === 2) throw new Error('422: {"detail":"Only current-profile listing parameters are accepted"}');
+    return { profile: 'default', unchanged: fault === 'different' ? 'f'.repeat(64) : tags['/archives'], ...(fault === 'mixed' ? { sessions: [], has_more: false } : {}) };
+  });
+  client.setQueryData([...scopeKey(scope), 'archives'], await controller.archives(scope));
+  await assert.rejects(controller.archives(scope), /listing|marker|page/i);
+  assert.equal(heads[1].if_page, tags['/archives']);
+  assert.deepEqual(heads.slice(2).map(h => h.path), ['/archives?offset=0&limit=100']);
+});
+
+test('conditional reads never substitute cached rows for a denial or a foreign marker', async t => {
+  const { client, controller, scope, heads, tags } = conditionalFixture(t, (answer, call) => {
+    if (call <= 2) return answer;
+    if (call === 3) throw new Error('403: {"detail":"Forbidden"}');
+    return { profile: 'other', unchanged: tags['/archives'] };
+  });
+  client.setQueryData([...scopeKey(scope), 'sessions'], await controller.list(scope));
+  client.setQueryData([...scopeKey(scope), 'archives'], await controller.archives(scope));
+  mock.control.rows = [{ id: 'sdk-only' }];
+  const fallback = await controller.list(scope);
+  assert.equal(fallback.capped, true); assert.deepEqual(fallback.sessions, [{ id: 'sdk-only' }]);
+  await assert.rejects(controller.archives(scope), /profile/i);
+  assert.deepEqual(heads.slice(2, 4).map(h => h.if_page), [tags['/sessions'], tags['/archives']]);
+});
+
 test('an expanded page is read only once its route is known, so a failed discovery leaves no page and no cached error', async t => {
   let fail, gets = 0;
   const f = readFixture(t, { routes: () => new Promise((_, reject) => { fail = reject; }), rest: async () => { gets++; throw new Error('fixture GET failed'); } });

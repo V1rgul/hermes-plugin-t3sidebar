@@ -634,9 +634,12 @@ class SupersededRead extends Error {}
 class WriterBusy extends Error {}
 const retrySuperseded = (failures, error) => error instanceof SupersededRead && failures < 6;
 const retrySupersededDelay = failures => Math.min(250 * 2 ** failures, 4000);
+// Desktop coalesces identical GETs even across plugin reloads. Share only completion signals, never listing contents, for as long as those requests are pending.
+const legacyHeads = Symbol.for('hermes-t3sidebar.pendingLegacyHeads');
 export function createController(ctx, client = queryClient, env = { capture: captureScope, routes: () => host.profileRoutes(), host }) {
   let disposed = false, writing = false, generation = 0;
   let pendingRoutes = null, archiveHead = null;
+  const listingHeads = new Map();
   const wakeAcks = new Map(), doneAcks = new Map(), deleteRequests = new Map(), draftStates = new Map();
   // Persist pending edits so they survive Desktop's composer pruning or shutdown before the next sync.
   function draftState(scope) {
@@ -787,12 +790,66 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     return { projects: [home, ...projects] };
   }
   function qualified(value, scope, route) {
-    if (value?.profile !== servedProfile(scope, route) || !Array.isArray(value?.sessions)) throw new Error('Invalid current-profile listing response.');
+    if (value?.profile !== servedProfile(scope, route) || value?.unchanged !== undefined || !Array.isArray(value?.sessions)) throw new Error('Invalid current-profile listing response.');
     return value;
   }
   function readTicket(scope, ticket) {
     check(scope);
     if (writing || ticket !== generation) throw new SupersededRead('Superseded session listing.');
+  }
+  // Keep only the two original heads. Query data may include local edits or later archive pages that the server never tagged.
+  async function listingHead(scope, ticket, feed, limit) {
+    const path = `/${feed}?offset=0&limit=${limit}`;
+    const tagged = client.getQueryData?.([...scopeKey(scope), 'metadata'])?.listing_tags === true && typeof globalThis.crypto?.randomUUID === 'function';
+    const last = listingHeads.get(feed);
+    const base = tagged && last?.ticket === ticket && sameScope(scope, last.scope) ? last.value : null;
+    const pending = { scope, ticket, value: base };
+    listingHeads.set(feed, pending);
+    const current = () => {
+      readTicket(scope, ticket);
+      if (listingHeads.get(feed) !== pending) throw new SupersededRead('Superseded session listing.');
+    };
+    const get = url => fenced(scope, () => ctx.rest(url));
+    const poll = () => `${path}&poll=${globalThis.crypto.randomUUID()}`;
+    // Older companions reject a nonce. Drain the previous wire request rather than reusing a snapshot from before a write.
+    const plain = async () => {
+      const key = JSON.stringify([scope.connectionId, scope.profile, path]);
+      while (globalThis[legacyHeads]?.has(key)) {
+        await globalThis[legacyHeads].get(key);
+        current();
+      }
+      const work = get(path);
+      const active = globalThis[legacyHeads] ??= new Map();
+      active.set(key, work.then(() => {}, () => {}));
+      try { return await work; }
+      finally {
+        active.delete(key);
+        if (!active.size) delete globalThis[legacyHeads];
+      }
+    };
+    const [route, answer] = await withRoute(scope, tagged ? () => get(poll() + (base ? `&if_page=${base.page_tag}` : '')) : plain);
+    return [route, async () => {
+      current();
+      let value, retry;
+      try { value = answer(); }
+      catch (error) {
+        // A downgraded companion can reject the new parameters before the next metadata refresh.
+        if (!tagged || !/(?:^|error:\s*)422\s*:/i.test(String(error?.message ?? error))) throw error;
+        retry = plain;
+      }
+      if (tagged && value?.unchanged !== undefined) {
+        if (base && value.unchanged === base.page_tag && value.profile === base.profile && value.profile === servedProfile(scope, route) && Object.keys(value).length === 2) return base;
+        retry = () => get(poll());
+      }
+      if (retry) {
+        const recovered = await handOver(scope, retry());
+        current();
+        value = recovered();
+      }
+      qualified(value, scope, route);
+      pending.value = tagged && !retry && typeof value.page_tag === 'string' && /^[a-f0-9]{64}$/.test(value.page_tag) ? value : null;
+      return value;
+    }];
   }
   async function archiveFlag(scope, route, id) {
     const value = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/archive`));
@@ -845,7 +902,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     }
   }
   return {
-    dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; deleteRequests.clear(); doneAcks.clear(); }, check,
+    dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); }, check,
     async hasDraft(scope, row) {
       check(scope);
       // Desktop's draft getter takes an ID without a source or profile; guard against reading another owner's focused composer.
@@ -881,12 +938,13 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async list(scope) {
       const ticket = generation;
       readTicket(scope, ticket);
-      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/sessions?offset=0&limit=${HISTORY_PAGE_SIZE}`)));
+      const [route, answer] = await listingHead(scope, ticket, 'sessions', HISTORY_PAGE_SIZE);
       try {
-        const value = qualified(answer(), scope, route);
+        const value = await answer();
         readTicket(scope, ticket); return value;
       } catch (error) {
         readTicket(scope, ticket);
+        if (error instanceof SupersededRead) throw error;
         const value = await fenced(scope, () => env.host.listPersistedSessions(route, { profile: servedProfile(scope, route), limit: HISTORY_PAGE_SIZE }));
         readTicket(scope, ticket);
         return { ...value, capped: true, companionError: error.message };
@@ -896,7 +954,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       const ticket = generation;
       readTicket(scope, ticket);
       const request = (offset, limit) => fenced(scope, () => ctx.rest(`/archives?offset=${offset}&limit=${limit}`));
-      const [route, head] = await withRoute(scope, () => request(0, ARCHIVE_FIRST_PAGE_SIZE)), sessions = [];
+      const [route, head] = await listingHead(scope, ticket, 'archives', ARCHIVE_FIRST_PAGE_SIZE), sessions = [];
       let has_more = true;
       for (let page = 0; page <= pages && has_more; page++) {
         const offset = page ? ARCHIVE_FIRST_PAGE_SIZE + (page - 1) * HISTORY_PAGE_SIZE : 0;
@@ -904,7 +962,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         const pageKey = [...scopeKey(scope), 'archive-page', offset];
         const previous = page ? client.getQueryData?.(pageKey) : null;
         const read = async () => {
-          const value = qualified(page ? await request(offset, limit) : head(), scope, route);
+          const value = page ? qualified(await request(offset, limit), scope, route) : await head();
           readTicket(scope, ticket);
           if (typeof value.has_more !== 'boolean' || value.sessions.some(row => row.archived !== true)) throw new Error('Invalid native archive listing response.');
           return value;

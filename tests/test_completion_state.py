@@ -66,7 +66,7 @@ class CompletionTests(unittest.TestCase):
 			self.assertNotIn("session_metadata", tables)
 		self.assertFalse((Path(self.temp.name) / "profile" / "state.db").exists())
 		self.assertEqual(self.state(self.client()), {
-			"version": 1, "sessions": {}, "completions": {"same": self.marker()}, "runs": {}, "build": backend.UI_BUILD, "minimal_writes": True,
+			"version": 1, "sessions": {}, "completions": {"same": self.marker()}, "runs": {}, "build": backend.UI_BUILD, "minimal_writes": True, "listing_tags": True,
 		})
 		self.assertEqual(self.state(self.client())["completions"], {"same": self.marker()})
 
@@ -199,7 +199,7 @@ class CompletionTests(unittest.TestCase):
 			connection.execute("DROP TABLE completion_receipts")
 			connection.commit()
 		value = self.state(client)
-		self.assertEqual(value, {"version": 1, "sessions": before, "completions": {}, "runs": {}, "build": backend.UI_BUILD, "minimal_writes": True})
+		self.assertEqual(value, {"version": 1, "sessions": before, "completions": {}, "runs": {}, "build": backend.UI_BUILD, "minimal_writes": True, "listing_tags": True})
 		self.producer.record("same", "turn-1")
 		self.assertEqual(self.state(client)["sessions"], before)
 

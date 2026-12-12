@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { QueryClient } from '@tanstack/react-query';
-import plugin, { createController, buildSections } from '../desktop/plugin.js';
+import plugin, { createController, buildSections, scopeKey } from '../desktop/plugin.js';
 import { startFixture } from './child-fixture.mjs';
 
 // These deadlines only catch a hung fixture: a loaded machine can be many times slower than an idle one, and no assertion may depend on that.
@@ -14,31 +14,54 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 	try {
 		const line = await fixture.ready;
 		const base = `http://127.0.0.1:${Number(line)}/api/plugins/${plugin.id}`;
+		const heads = [];
 		const rest = async (path, options = {}) => {
 			const url = new URL(base + path);
 			// Desktop's profileScoped adds the profile query parameter even when a plugin supplies only a bare path.
 			url.searchParams.set('profile', 'default');
 			const response = await fetch(url, { method: options.method || 'GET', headers: { 'content-type': 'application/json' }, ...(options.body ? { body: JSON.stringify(options.body) } : {}) });
-			const body = await response.json();
+			const bytes = Buffer.from(await response.arrayBuffer()), body = JSON.parse(bytes.toString());
 			if (!response.ok) throw new Error(`${response.status}: ${JSON.stringify(body)}`);
+			if (url.searchParams.get('offset') === '0') heads.push({ params: url.searchParams, body, bytes: bytes.length });
 			return body;
 		};
 		const scope = { connectionId: 'fixture', profile: 'default', epoch: 1 };
-		let cached;
-		const pageCache = new QueryClient();
-		const client = {
-			fetchQuery: options => pageCache.fetchQuery(options), cancelQueries: async () => {},
-			setQueryData: (key, data) => { if (key.at(-1) === 'metadata') cached = data; pageCache.setQueryData(key, data); },
-			removeQueries: options => pageCache.removeQueries(options), invalidateQueries: async () => {}
-		};
+		const client = new QueryClient(), key = scopeKey(scope);
+		const cached = () => client.getQueryData([...key, 'metadata']);
 		const route = { connectionId: 'fixture', profile: 'default', targetProfile: 'default' };
 		const env = { capture: () => scope, routes: async () => [route], host: {} };
 		const controller = createController({ rest }, client, env);
-		const offline = await controller.metadata(scope);
+		const list = () => client.fetchQuery({ queryKey: [...key, 'sessions'], queryFn: () => controller.list(scope) });
+		const archives = () => client.fetchQuery({ queryKey: [...key, 'archives'], queryFn: () => controller.archives(scope) });
+		// Both listings can run before the first /state response advertises tag support.
+		await list(); await archives();
+		const [plainList, plainArchives] = heads;
+		const offline = await client.fetchQuery({ queryKey: [...key, 'metadata'], queryFn: () => controller.metadata(scope) });
+		assert.equal(offline.listing_tags, true);
 		assert.deepEqual(offline.sessions, {});
 		assert.equal(offline.completions.durable.done_token, 'fixture-offline-turn');
 		assert.ok(offline.completions.durable.done_at > 0);
-		assert.equal((await controller.list(scope)).sessions.some(row => row.id === 'durable'), true, 'completion-only old history is recovered before any organization action');
+		async function checkPoll(read, plain) {
+			assert.equal(plain.params.has('poll') || plain.params.has('if_page'), false);
+			const start = heads.length, page = await read();
+			assert.deepEqual(await read(), page, 'an unchanged reply delivers the same assembled listing');
+			assert.equal(heads.length - start, 2, 'one HTTP request per poll');
+			const [full, hit] = heads.slice(start);
+			assert.ok(full.params.get('poll'));
+			assert.equal(full.params.has('if_page'), false);
+			assert.match(full.body.page_tag, /^[0-9a-f]{64}$/);
+			assert.deepEqual(full.body.sessions, plain.body.sessions);
+			assert.deepEqual(page.sessions, plain.body.sessions);
+			assert.equal(page.has_more, plain.body.has_more);
+			assert.ok(hit.params.get('poll'));
+			assert.notEqual(hit.params.get('poll'), full.params.get('poll'));
+			assert.equal(hit.params.get('if_page'), full.body.page_tag);
+			assert.deepEqual(hit.body, { profile: scope.profile, unchanged: full.body.page_tag });
+			assert.ok(hit.bytes < plain.bytes, 'an unchanged poll transfers fewer bytes than the ordinary page');
+			return { page, tag: full.body.page_tag };
+		}
+		const { page, tag } = await checkPoll(list, plainList);
+		assert.equal(page.sessions.some(row => row.id === 'durable'), true, 'completion-only old history is recovered before any organization action');
 		const secondCache = new QueryClient();
 		const secondClient = createController({ rest }, secondCache, env);
 		try {
@@ -46,20 +69,24 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 			await secondClient.ackDone(scope, { id: 'durable', completion: offline.completions.durable });
 			assert.deepEqual((await controller.metadata(scope)).completions, {}, 'one client acknowledgment clears the shared backend flag');
 		} finally { secondClient.dispose(); secondCache.clear(); }
-		const first = await controller.list(scope);
+		const first = await list(), changed = heads.at(-1);
+		assert.equal(changed.params.get('if_page'), tag);
+		assert.match(changed.body.page_tag, /^[0-9a-f]{64}$/);
+		assert.notEqual(changed.body.page_tag, tag);
+		assert.equal(first.sessions.some(row => row.id === 'durable'), false, 'acknowledging the completion removes its first-page backfill');
 		assert.equal(first.sessions.length, 500); assert.equal(first.has_more, true);
 		const live = await controller.runtime(scope);
 		assert.equal(live.profile, 'default'); assert.equal(live.sessions[0].status, 'waiting');
 		const older = await controller.expanded(scope, 1);
 		assert.equal(older.sessions[0].id, 'durable'); assert.equal(older.sessions[0].cwd, '/old-project');
 		await controller.mutate(scope, 'durable', { action: 'pin' });
-		assert.equal(cached.sessions.durable.pinned, true);
-		const existingArchives = await controller.archives(scope);
+		assert.equal(cached().sessions.durable.pinned, true);
+		const { page: existingArchives } = await checkPoll(archives, plainArchives);
 		assert.deepEqual(existingArchives.sessions.map(row => row.id), ['external-archived']);
 		assert.equal(existingArchives.sessions[0].archived, true);
 		await controller.mutate(scope, 'durable', { action: 'archive' });
 		assert.equal((await rest('/sessions/durable/archive')).archived, true);
-		assert.equal(cached.sessions.durable.pinned, true);
+		assert.equal(cached().sessions.durable.pinned, true);
 		assert.equal((await controller.list(scope)).sessions.some(row => row.id === 'durable'), false);
 		const reopened = createController({ rest }, client, env);
 		const recovered = await reopened.archives(scope);
@@ -74,7 +101,7 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 		reopened.dispose();
 		const wake_at = Date.now() / 1000 + 3600;
 		await controller.mutate(scope, 'durable', { action: 'snooze', wake_at });
-		assert.equal(cached.sessions.durable.wake_at, wake_at);
+		assert.equal(cached().sessions.durable.wake_at, wake_at);
 		await fetch(`http://127.0.0.1:${Number(line)}/fixture/advance`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ seconds: 3601 }) });
 		const woke = await controller.metadata(scope);
 		assert.equal(woke.sessions.durable.state, 'active');
@@ -91,11 +118,11 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 		assert.equal([...awakeSections.active, ...awakeSections.pinned][0].id, 'durable');
 		await controller.mutate(scope, 'durable', { action: 'restore' });
 		await controller.mutate(scope, 'durable', { action: 'unpin' });
-		assert.equal(cached.sessions.durable.pinned, false);
+		assert.equal(cached().sessions.durable.pinned, false);
 		await assert.rejects(() => controller.mutate(scope, 'durable', { action: 'snooze', wake_at: 1 }), /422/);
 		assert.equal((await controller.metadata(scope)).sessions.durable.state, 'active');
 		controller.dispose();
-		pageCache.clear();
+		client.clear();
 	} finally {
 		clearTimeout(timeout);
 		await fixture.stop();
