@@ -1,11 +1,13 @@
 import asyncio
 import inspect
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from fastapi import FastAPI, HTTPException, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
@@ -28,6 +30,7 @@ class RouteResponses(unittest.TestCase):
 		self.addCleanup(self.temp.cleanup)
 		self.root = Path(self.temp.name)
 		self.mode = "ok"
+		self.cards = []
 		self.collect_answer = {"status": "collected", "error": None, "generated_at": 1.0, "last_collect_at": 1.0, "next_collect_at": 2.0}
 
 		def outcome(value):
@@ -65,8 +68,9 @@ class RouteResponses(unittest.TestCase):
 		app = FastAPI()
 		app.include_router(backend.create_router(self.root / "state.sqlite3", lambda: 1_800_000_000.0, profile_reader=lambda: "fixture",
 			runtime_reader=lambda request, profile: async_outcome({"sessions": []}),
-			sessions_reader=lambda profile, offset, limit, ids: outcome({"sessions": [], "offset": offset, "limit": limit, "has_more": False}),
-			archives_reader=lambda profile, offset, limit: outcome({"sessions": [], "offset": offset, "limit": limit, "has_more": False}),
+			sessions_reader=lambda profile, offset, limit, ids: outcome({"sessions": self.cards, "offset": offset, "limit": limit, "has_more": False}),
+			archives_reader=lambda profile, offset, limit: outcome({"sessions": self.cards, "offset": offset, "limit": limit, "has_more": False}),
+			cards_reader=lambda profile, ids: outcome({"sessions": self.cards, "profile": "ignored"}),
 			archive_reader=lambda profile, sid: outcome({"id": sid, "archived": False}),
 			history_db_path=self.root / "history.db", limits_path=self.root / "limits.sqlite3", limits_sampler=Sampler,
 			limits_redeemer=lambda account: outcome({"status": "not_redeemed"})))
@@ -105,6 +109,28 @@ class RouteResponses(unittest.TestCase):
 		for name in self.ROUTES:
 			with self.subTest(name):
 				self.assertEqual(self.call(name), (200, None, "no-store"))
+
+	def test_stored_listings_render_compact_json_without_a_recursive_encoder_pass(self):
+		self.cards = [{"id": "tip", "_lineage_root_id": "root", "_lineage_ids": ["root", "tip"], "project": {"name": "Été", "icon": None}, "last_active": 1.25, "unread": False}]
+		page = {"offset": 0, "limit": 500, "has_more": False}
+		for path, fields in (("/sessions", page), ("/archives", page), ("/cards?id=tip", {})):
+			with self.subTest(path), patch("fastapi.encoders.jsonable_encoder", wraps=jsonable_encoder) as encode:
+				expected = json.dumps({"sessions": self.cards, **fields, "profile": "fixture"}, ensure_ascii=False, separators=(",", ":")).encode()
+				response = self.client.get(path)
+				self.assertEqual(response.status_code, 200, response.text)
+				self.assertEqual(response.headers["content-type"], "application/json")
+				self.assertEqual(response.headers["cache-control"], "no-store")
+				self.assertEqual(response.content, expected)
+				encode.assert_not_called()
+
+	def test_stored_listings_keep_fastapi_filtering_and_serialization_errors(self):
+		self.cards = [{"id": "s1", "project": {"name": "P", "_sa_private": "hidden"}}]
+		self.assertEqual(self.client.get("/cards?id=s1").json()["sessions"], [{"id": "s1", "project": {"name": "P"}}])
+		self.cards = [{"id": "s1", "title": b"legacy"}]
+		self.assertEqual(self.client.get("/cards?id=s1").json()["sessions"][0]["title"], "legacy")
+		self.cards = [{"id": "s1", "last_active": float("inf")}]
+		with self.assertRaises(ValueError):
+			self.client.get("/cards?id=s1")
 
 	def test_a_raised_refusal_keeps_its_status_and_code_without_the_header(self):
 		for name, (_method, _path, _body, code) in self.ROUTES.items():

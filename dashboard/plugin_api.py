@@ -16,6 +16,7 @@ from typing import Annotated, Callable, Literal
 from types import SimpleNamespace
 from fastapi import APIRouter, Depends, HTTPException, Path as PathParameter, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from starlette.responses import JSONResponse
 
 
 log = logging.getLogger(__name__)
@@ -1412,8 +1413,23 @@ async def native_rename(request, profile, session_id, body):
 
 
 async def no_store(response: Response):
-	"""FastAPI merges dependency headers on successful responses only; exceptions carry their own headers."""
+	"""FastAPI merges dependency headers only when it builds the response itself."""
 	response.headers["Cache-Control"] = "no-store"
+
+
+def listing_response(value, profile):
+	# card_rows already projects plain JSON. Render in the reader's worker instead of copying the whole page on the event loop.
+	payload = {**value, "profile": profile}
+	try:
+		response = JSONResponse(payload)
+	except (TypeError, ValueError, RecursionError):
+		# Leave non-JSON values and serialization errors to the original FastAPI path.
+		return payload
+	# FastAPI filters _sa* keys at any depth. A match in a string value only costs a fallback.
+	if b'"_sa' in response.body:
+		return payload
+	response.headers["Cache-Control"] = "no-store"
+	return response
 
 
 class unavailable:
@@ -1481,14 +1497,14 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			else:
 				ids = ()
 			value = (sessions_reader or native_sessions)(profile, offset, limit, ids)
-			return {**value, "profile": profile}
+			return listing_response(value, profile)
 
 	@api.get("/archives")
 	def get_archives(request: Request, offset: int = Query(0, ge=0), limit: int = Query(500, ge=1, le=500)):
 		with unavailable("native_archive_listing_unavailable"):
 			profile = listing_profile(request, ("offset", "limit"))
 			value = (archives_reader or native_archives)(profile, offset, limit)
-			return {**value, "profile": profile}
+			return listing_response(value, profile)
 
 	@api.get("/cards")
 	def get_cards(request: Request, id: list[str] = Query(..., min_length=1, max_length=CARD_IDS_MAX)):
@@ -1497,7 +1513,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			if not all(re.fullmatch(SESSION_ID_PATTERN, sid) for sid in id):
 				raise HTTPException(422, "invalid_session_id")
 			value = (cards_reader or native_cards)(profile, id)
-			return {**value, "profile": profile}
+			return listing_response(value, profile)
 
 	@api.get("/sessions/{session_id}/archive")
 	def get_archive(session_id: SessionId, request: Request):
