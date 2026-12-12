@@ -16,6 +16,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from weakref import ref
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -488,9 +489,13 @@ class CollectorTests(unittest.TestCase):
 		self.assertEqual(sorted(kwargs["base_url"] for _provider, kwargs in fetched), ["https://proxy-a.example.invalid/v1", "https://proxy-b.example.invalid/v1"])
 
 	def test_a_fetch_still_running_is_reported_as_a_timeout(self):
+		class RawUsage(dict):
+			pass
+
 		pool = {"openai-codex": [{"id": "7c202b", "priority": 0, "access_token": "tok-a"}, {"id": "slow01", "priority": 1, "access_token": "slow"}]}
 		entered, release = threading.Event(), threading.Event()
 		workers, timeouts = [], []
+		raw_refs = []
 		monotonic, budget = [100.0], 10.0
 		symbols = self.symbols(pool)
 		fetch = symbols["fetch_account_usage"]
@@ -500,7 +505,11 @@ class CollectorTests(unittest.TestCase):
 			if kwargs["api_key"] == "slow":
 				entered.set()
 				release.wait()
-			return fetch(provider, **kwargs)
+				return fetch(provider, **kwargs)
+			snapshot = fetch(provider, **kwargs)
+			snapshot.raw = RawUsage(plan_type="plus")
+			raw_refs.append(ref(snapshot.raw))
+			return snapshot
 
 		def join_at_deadline(thread, timeout=None):
 			if thread not in workers or release.is_set():
@@ -524,6 +533,8 @@ class CollectorTests(unittest.TestCase):
 		self.assertEqual(timeouts, [budget, 0])
 		self.assertTrue(workers[1].is_alive())
 		self.assertEqual([(a["id"], a["error"]) for a in reading["accounts"]], [("7c202b", None), ("slow01", "timeout")])
+		self.assertEqual(reading["accounts"][0]["snapshot"]["plan"], "plus")
+		self.assertIsNone(raw_refs[0](), "the slow fetch retained the healthy account's raw response")
 
 	def test_fetches_run_in_the_collections_profile_context(self):
 		# Hermes stores the active home in a context variable that a plain thread does not inherit.

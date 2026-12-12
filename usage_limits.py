@@ -664,25 +664,26 @@ _CREDITS_READ = {}
 
 
 def _fetch_accounts(fetch, requests, join_timeout):
-	results = [TIMEOUT] * len(requests)
-
-	def read(index, provider, base_url, token, identity_id):
+	def read(result, provider, base_url, token, identity_id):
 		try:
 			# Hermes's normal Codex path can refresh on expiry or 401; identity_id confines this read to the account cache slot, not the single-account gauge.
-			results[index] = fetch(provider, base_url=base_url, api_key=token, read_only=True, identity_id=identity_id)
+			result[0] = fetch(provider, base_url=base_url, api_key=token, read_only=True, identity_id=identity_id)
 		except Exception:
-			results[index] = None
+			result[0] = None
 
-	threads = []
-	for index, request in enumerate(requests):
+	cells, threads = [], []
+	for request in requests:
+		# A timed-out worker must not keep the other accounts' snapshots alive.
+		result = [TIMEOUT]
+		cells.append(result)
 		# Hermes keys its cache by the active profile, which a new thread does not inherit.
-		thread = threading.Thread(target=contextvars.copy_context().run, args=(read, index, *request), name="t3sidebar-limits-fetch", daemon=True)
+		thread = threading.Thread(target=contextvars.copy_context().run, args=(read, result, *request), name="t3sidebar-limits-fetch", daemon=True)
 		thread.start()
 		threads.append(thread)
 	deadline = time.monotonic() + max(0.0, float(join_timeout))
 	for thread in threads:
 		thread.join(max(0.0, deadline - time.monotonic()))
-	return results
+	return [result[0] for result in cells]
 
 
 def _token_fingerprint(token):
