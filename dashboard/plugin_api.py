@@ -1240,27 +1240,37 @@ def session_stats(db, session_id):
 	hermes = read("SELECT sum(input_tokens + output_tokens) AS total FROM session_model_usage WHERE task != '' AND session_id IN (SELECT value FROM json_each(?))", tree)[0]["total"]
 	# Hermes stores synthetic notices in user-role rows; role alone does not identify a human message.
 	human = f"role = 'user' AND (display_kind IS NULL OR display_kind IN ('steer', 'skill_invocation')) AND NOT {COMPACTION_SUMMARY_SQL}"
-	counts = read(f"""
-		SELECT sum({human}) AS messages, sum(role = 'assistant') AS model_calls, sum(role = 'tool') AS tool_calls,
-			count(DISTINCT CASE WHEN {COMPACTION_SUMMARY_SQL} THEN session_id || ':' || CAST(timestamp AS INTEGER) END) AS summaries
-		FROM messages WHERE session_id IN (SELECT value FROM json_each(?))
-	""", marks)[0]
-	# Message row IDs are not chronological across compaction.
+	# A single segment can stream in index order; across compactions row IDs break timestamp ties only.
+	scope, param = ("session_id = ?", chain[0]) if len(chain) == 1 else ("session_id IN (SELECT value FROM json_each(?))", marks)
+	transcript = connection.execute(f"""
+		SELECT timestamp, CASE WHEN {human} THEN 1 END, role = 'assistant', role = 'tool',
+			CASE WHEN {COMPACTION_SUMMARY_SQL} THEN session_id || ':' || CAST(timestamp AS INTEGER) END
+		FROM messages WHERE {scope} ORDER BY timestamp, id
+	""", (param,))
+	messages = model_calls = tool_calls = 0
+	summaries = set()
 	working = 0.0
 	start = last = None
-	for timestamp, is_human in read(f"SELECT timestamp, {human} FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) ORDER BY timestamp, id", marks):
+	for timestamp, is_human, is_assistant, is_tool, summary in transcript:
+		if summary is not None:
+			summaries.add(summary)
 		if is_human:
+			messages += 1
 			if start is not None:
 				working += last - start
 			start = timestamp
+		elif is_assistant:
+			model_calls += 1
+		elif is_tool:
+			tool_calls += 1
 		last = timestamp
 	if start is not None:
 		working += last - start
 	return {"tokens": {"main": tokens_sum(main), "subagents": tokens_sum(subagents), "hermes": hermes or 0},
 		"subagents": {"count": len(spans), "simultaneous": simultaneous},
-		"working_seconds": round(working), "messages": counts["messages"] or 0, "model_calls": counts["model_calls"] or 0, "tool_calls": counts["tool_calls"] or 0,
+		"working_seconds": round(working), "messages": messages, "model_calls": model_calls, "tool_calls": tool_calls,
 		# Legacy rotating compactions can leave a segment boundary without a summary row.
-		"compressions": max(counts["summaries"], len(chain) - 1)}
+		"compressions": max(len(summaries), len(chain) - 1)}
 
 
 def native_session_stats(profile, session_id):

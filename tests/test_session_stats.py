@@ -75,6 +75,27 @@ class SessionStats(unittest.TestCase):
 		self.assertEqual(self.db_path.read_bytes(), before)
 		self.assertEqual(self.stats("tip"), {**value, "id": "tip"})
 
+	def test_one_transcript_read_orders_tied_turns_and_groups_summaries_per_segment(self):
+		with closing(native_fixture(self.db_path)) as db:
+			db.create_session("root", "desktop")
+			db.create_session("tip", "desktop", parent_session_id="root")
+			db.append_message("root", "user", "first", timestamp=10)
+			db.append_message("root", "user", None, timestamp=12)
+			# The answer precedes the tied follow-up by row ID, not segment order.
+			db.append_message("tip", "assistant", "answer", timestamp=20.375)
+			db.append_message("root", "user", "next", display_kind="skill_invocation", timestamp=20.375)
+			db.append_message("root", "user", "[PRIOR CONTEXT older]", timestamp=20.5)
+			db.append_message("tip", "tool", None, _compressed_summary=True, timestamp=20.625)
+			db.append_message("root", "user", "[CONTEXT COMPACTION summary]", timestamp=20.75)
+			db.end_session("root", "compression")
+		with NativeStore(self.db_path) as db:
+			queries = []
+			db.connection.set_trace_callback(queries.append)
+			value = backend.session_stats(db, "root")
+		self.assertEqual((value["messages"], value["model_calls"], value["tool_calls"], value["compressions"]), (2, 1, 1, 2))
+		self.assertEqual(value["working_seconds"], 11)  # Round only after summing 10.375 and 0.375.
+		self.assertEqual(sum("FROM messages" in sql and "content" in sql for sql in queries), 1)
+
 	def test_unknown_tokens_stay_null_and_segment_boundaries_count_as_compressions(self):
 		with closing(native_fixture(self.db_path)) as db:
 			for sid, parent in [("one", None), ("two", "one"), ("three", "two")]:
