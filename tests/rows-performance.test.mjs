@@ -30,6 +30,7 @@ test('indexed lineage merge preserves baseline ordering, rich/archive precedence
 		assert.deepEqual(mergeRows(sets[0], sets[1], live, true, sets[2]), reference(sets[0], sets[1], live, true, sets[2]));
 		// Use a separate seed sequence so extra overlay passes do not change the lineage parity cases.
 		const base = mergeStored(sets[0], sets[1], true, sets[2]), frozen = structuredClone(base);
+		assert.deepEqual(base.known, new Set(base.rows.flatMap(aliases)), 'runtime coverage must track every alias after row replacements');
 		for (const snapshot of [live, ...Array.from({ length: 3 }, () => Array.from({ length: other(6) }, () => ({ session_key: `id${other(25)}`, source: other(8) ? 'desktop' : 'cron' })))]) {
 			assert.deepEqual(overlayLive(base, snapshot), reference(sets[0], sets[1], snapshot, true, sets[2]));
 		}

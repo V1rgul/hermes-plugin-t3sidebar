@@ -466,7 +466,7 @@ export function mergeStored(rich, extra = [], extraRich = false, archives = []) 
       if (!owners.size) aliasIndex.delete(alias);
     }
     if (previousKey && previousKey !== key) { rows.delete(previousKey); order.delete(previousKey); }
-    const lineage = [...new Set([...previousAliases, ...incoming])];
+    const lineage = previous ? [...new Set([...previousAliases, ...incoming])] : incoming;
     if (!rows.has(key)) order.set(key, sequence++);
     rows.set(key, { ...previous, ...row, _limited: limited, _lineage_ids: lineage });
     for (const alias of lineage) {
@@ -474,8 +474,7 @@ export function mergeStored(rich, extra = [], extraRich = false, archives = []) 
       aliasIndex.get(alias).add(key);
     }
   }
-  const stored = [...rows.values()];
-  return { rows: stored, known: new Set(stored.flatMap(aliases)) };
+  return { rows: [...rows.values()], known: new Set(aliasIndex.keys()) };
 }
 // Open sessions whose stored history no loaded page lists, such as an older archived conversation still open in a tab.
 export function unlistedRoots({ known }, live = []) {
