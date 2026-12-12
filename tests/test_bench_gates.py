@@ -1,8 +1,11 @@
 
+from contextlib import closing, ExitStack
 import importlib.util
 import io
 from pathlib import Path
+import sqlite3
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -75,6 +78,54 @@ class OutputDifference(unittest.TestCase):
 		self.assertEqual(bench.output_difference('{"a": 1, "b": 2}', '{"a": 1}'), "$.b: only in baseline")
 		self.assertEqual(bench.output_difference('{"a": 1}', '{"a": 1, "c": 3}'), "$.c: only in candidate")
 		self.assertEqual(bench.output_difference('{"a": 1}', '{"a": 1.0}'), "$.a: int in baseline, float in candidate")
+
+
+class NativeReaders(unittest.TestCase):
+	def setUp(self):
+		self.host = SimpleNamespace(_open_session_db_for_profile=None)
+		self.enterContext(patch.dict(sys.modules, {"hermes_cli.web_server_sessions": self.host}))
+		self.stack = self.enterContext(ExitStack())
+
+	def test_only_candidate_reader_adds_a_statement(self):
+		fx = bench.Fixtures(Path(self.enterContext(tempfile.TemporaryDirectory())))
+		fx.metadata_ids = ()
+		fx.native.touch()
+		opened = []
+
+		def implementation(label):
+			def reader(path):
+				opened.append((label, path))
+				db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+				if label == "candidate":
+					db.execute("SELECT 2")
+				return db
+
+			def sessions(profile, offset, limit, organized):
+				with closing(api.open_session_db(profile)) as db:
+					return db.execute("SELECT 1").fetchone()
+
+			api = SimpleNamespace(native_store=SimpleNamespace(NativeStore=reader), open_session_db=None, native_sessions=sessions)
+			return SimpleNamespace(label=label, api=api)
+
+		impls = [implementation("baseline"), implementation("candidate")]
+		bench.patch_native_readers(self.stack, fx, impls)
+		with patch.object(bench.sys, "stderr", io.StringIO()):
+			results = bench.run_scenarios(fx, impls, 0, 1, ["native_sessions_plain"])
+		self.assertEqual(gate(results, baseline="baseline", timing_gate=False), ["native_sessions_plain: 2 SQL statements vs baseline 1"])
+		self.assertEqual(set(opened), {("baseline", fx.native), ("candidate", fx.native)})
+		self.assertEqual(results["native_sessions_plain"]["status"], ["AB-STMT"])
+
+	def test_legacy_openers_are_guarded_and_use_the_scratch_fixture(self):
+		fx = SimpleNamespace(native=object())
+		legacy = SimpleNamespace(api=SimpleNamespace(open_session_db=None))
+		candidate = SimpleNamespace(api=SimpleNamespace(native_store=SimpleNamespace(NativeStore=lambda path: path), open_session_db=None))
+		bench.patch_native_readers(self.stack, fx, [legacy, candidate])
+		for opener in (legacy.api.open_session_db, candidate.api.open_session_db, self.host._open_session_db_for_profile):
+			self.assertIs(opener(bench.PROFILE, read_only=True), fx.native)
+			with self.assertRaisesRegex(AssertionError, "unexpected native open"):
+				opener("other")
+			with self.assertRaisesRegex(AssertionError, "unexpected native open"):
+				opener(bench.PROFILE, read_only=False)
 
 
 class RunScenarios(unittest.TestCase):

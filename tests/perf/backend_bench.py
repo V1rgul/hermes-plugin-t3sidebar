@@ -244,6 +244,26 @@ class Impl:
 		self.limits = getattr(module, "usage_limits", None)
 
 
+def patch_native_readers(stack, fx, impls):
+	def opener(reader):
+		def open_db(profile, *, read_only=True):
+			if profile != PROFILE or read_only is not True:
+				raise AssertionError(f"unexpected native open: {profile!r} read_only={read_only!r}")
+			return reader(fx.native)
+		return open_db
+
+	# SessionDB-era baselines have no adapter and may open via Hermes instead of the plugin helper.
+	fallback = impls[-1].api.native_store.NativeStore
+	host_open = opener(fallback)
+	for impl in impls:
+		reader = getattr(getattr(impl.api, "native_store", None), "NativeStore", fallback)
+		if hasattr(impl.api, "open_session_db"):
+			stack.enter_context(patch.object(impl.api, "open_session_db", opener(reader)))
+		else:
+			host_open = opener(reader)
+	stack.enter_context(patch("hermes_cli.web_server_sessions._open_session_db_for_profile", host_open))
+
+
 def scenarios(fx: Fixtures):
 
 	def metadata(impl):
@@ -617,24 +637,12 @@ def main(argv=None):
 			extract_ref(args.baseline, baseline_root)
 			baseline_label = "baseline"
 			impls.insert(0, Impl(baseline_label, baseline_root))
-		# A SessionDB-era baseline may not be able to read a storage-interface fixture.
-		NativeStore = impls[-1].api.native_store.NativeStore
 
 		sys.stderr.write("building fixtures...\n")
 		build_s = fx.build(impls[-1].api)
 		sys.stderr.write(f"  {fx.counts} + {fx.limit_rows} limit rows in {build_s:.1f} s\n")
 
-		def open_db(profile, *, read_only=True):
-			# Some baselines pass read_only explicitly; reject writable opens under either contract.
-			if profile != PROFILE or read_only is not True:
-				raise AssertionError(f"unexpected native open: {profile!r} read_only={read_only!r}")
-			return NativeStore(fx.native)
-
-		stack.enter_context(patch("hermes_cli.web_server_sessions._open_session_db_for_profile", open_db))
-		# Patch both seams because baselines can open via Hermes rather than the plugin helper.
-		for impl in impls:
-			if hasattr(impl.api, "open_session_db"):
-				stack.enter_context(patch.object(impl.api, "open_session_db", open_db))
+		patch_native_readers(stack, fx, impls)
 		try:
 			select_scenarios([item[0] for item in scenarios(fx)], args.only)
 		except ValueError as exc:
