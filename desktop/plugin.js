@@ -263,6 +263,8 @@ export function attentionCue(state, sections, completions) {
   return cues.size;
 }
 const activationEpoch = sdk.atom(gatewayActivationEpoch());
+const useActivation = sdk.useGatewayActivationEpoch ?? (() => { useValue(activationEpoch); return gatewayActivationEpoch(); });
+const focusEpoch = sdk.atom(0);
 // Desktop exposes no router state to plugins, so route pages report their own mounts.
 const shownPages = sdk.atom([]);
 const NO_SESSION = sdk.atom(null);
@@ -306,18 +308,36 @@ function readFolds(ctx, scope) {
   } catch (_) { return {}; }
 }
 export function sameScope(a, b) { return a.connectionId === b.connectionId && a.profile === b.profile && a.epoch === b.epoch; }
+// Since Desktop 1.0.3 ctx.rest uses the focused owner, or the socket when unresolved. `profile` alone can still name a remembered, ambiguous chat.
+function requestOwner() {
+  const state = host.state, owner = state.gatewayProfile && state.focusedSessionOwner.get();
+  return { connectionId: owner?.connectionId || state.connectionId.get(), profile: owner?.profile || (state.gatewayProfile ?? state.profile).get() || 'default' };
+}
+function watchFocus(ctx) {
+  if (!host.state.gatewayProfile) return;
+  // Tile switches need not activate a gateway. Fence even a round trip to another owner during a single await, not a new hint for the same owner.
+  let previous = requestOwner();
+  ctx.onDispose(host.state.focusedSessionOwner.subscribe(() => {
+    const next = requestOwner();
+    if (previous.connectionId === next.connectionId && previous.profile === next.profile) return;
+    previous = next;
+    focusEpoch.set(focusEpoch.get() + 1);
+  }));
+}
+const scopeEpoch = (gateway, focus) => host.state.gatewayProfile ? `${gateway}:${focus}` : gateway;
 export function captureScope() {
-  return { connectionId: host.state.connectionId.get(), profile: host.state.profile.get() || 'default', epoch: gatewayActivationEpoch() };
+  return { ...requestOwner(), epoch: scopeEpoch(gatewayActivationEpoch(), focusEpoch.get()) };
 }
 // Desktop names the local connection 'local' in session owners, where a scope holds null.
 const ownsScope = (owner, scope) => owner?.connectionId === (scope.connectionId ?? 'local') && owner?.profile === scope.profile;
 const servedProfile = (scope, route) => route?.targetProfile || scope.profile;
 function useScope() {
-  const connectionId = useValue(host.state.connectionId), profile = useValue(host.state.profile);
+  useValue(host.state.connectionId);
+  useValue(host.state.gatewayProfile ?? host.state.profile);
   useValue(host.state.gateway);
-  useValue(activationEpoch);
-  const epoch = gatewayActivationEpoch();
-  return useMemo(() => ({ connectionId, profile: profile || 'default', epoch }), [connectionId, profile, epoch]);
+  const epoch = scopeEpoch(useActivation(), useValue(focusEpoch));
+  const { connectionId, profile } = requestOwner();
+  return useMemo(() => ({ connectionId, profile, epoch }), [connectionId, profile, epoch]);
 }
 export function currentRoute(scope, routes) {
   const route = routes.find(r => r.connectionId === scope.connectionId && r.profile === scope.profile);
@@ -636,7 +656,7 @@ const retrySuperseded = (failures, error) => error instanceof SupersededRead && 
 const retrySupersededDelay = failures => Math.min(250 * 2 ** failures, 4000);
 // Desktop coalesces identical GETs even across plugin reloads. Share only completion signals, never listing contents, for as long as those requests are pending.
 const legacyHeads = Symbol.for('hermes-t3sidebar.pendingLegacyHeads');
-export function createController(ctx, client = queryClient, env = { capture: captureScope, routes: () => host.profileRoutes(), host }) {
+export function createController(ctx, client = queryClient, env = { capture: captureScope, host }) {
   let disposed = false, writing = false, generation = 0;
   let pendingRoutes = null, archiveHead = null;
   const listingHeads = new Map();
@@ -758,10 +778,29 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   function check(scope) { if (disposed || !sameScope(scope, env.capture())) throw new Error('Source/profile changed; refresh before trying again.'); }
   async function fenced(scope, fn) { check(scope); const result = await fn(); check(scope); return result; }
+  async function discoverRoutes(scope) {
+    if (env.routes) return env.routes();
+    // Narrow before Electron enumerates sources. A cold Webapp only knows cached profile names until the unfiltered call refreshes them.
+    if (env.host.state.gatewayProfile && scope.connectionId) {
+      const routes = await env.host.profileRoutes(scope.connectionId);
+      if (routes.some(route => ownsScope(route, scope))) return routes;
+      check(scope);
+      // Webapp's profileRoutes only lists its local gateway. Saved relays are in the roster, which also includes unavailable and sleeping agents.
+      if (scope.connectionId !== 'local') {
+        if (!env.host.agents || routes.some(route => route.connectionId !== 'local')) return routes;
+        const { agents, sources } = await env.host.agents();
+        const source = sources.find(item => item.connectionId === scope.connectionId);
+        const matches = agents.filter(item => ownsScope(item, scope));
+        if (!source?.reachable || source.error || source.needsSignIn || matches.length !== 1 || matches[0].reachable === false || !matches[0].targetProfile) return [];
+        return [{ connectionId: scope.connectionId, profile: scope.profile, targetProfile: matches[0].targetProfile, mode: 'remote' }];
+      }
+    }
+    return env.host.profileRoutes();
+  }
   async function routeFor(scope) {
     check(scope);
-    // Profile discovery refreshes native inventory, so reuse only in-flight work, not settled authority.
-    if (!pendingRoutes || !sameScope(pendingRoutes.scope, scope)) pendingRoutes = { scope: { ...scope }, work: fenced(scope, () => env.routes()) };
+    // Reuse only in-flight work, not settled authority.
+    if (!pendingRoutes || !sameScope(pendingRoutes.scope, scope)) pendingRoutes = { scope: { ...scope }, work: discoverRoutes(scope) };
     const pending = pendingRoutes;
     try { return currentRoute(scope, await fenced(scope, () => pending.work)); }
     finally { if (pendingRoutes === pending) pendingRoutes = null; }
@@ -775,11 +814,28 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     return [route, await answer];
   }
   const handOver = (scope, request) => request.then(value => () => { check(scope); return value; }, error => () => { check(scope); throw error; });
-  // Avoid profileRoutes() when the active backend suffices: discovery waits for the slowest registered connection.
-  const activeRequest = (scope, method, params) => fenced(scope, () => env.host.request(method, params));
+  // host.request and a profile-only open still target the socket. Keep their no-discovery fast path only for that owner.
+  function onGateway(scope) {
+    const state = env.host.state;
+    return !state?.gatewayProfile || (scope.connectionId === state.connectionId.get() && scope.profile === (state.gatewayProfile.get() || 'default'));
+  }
+  // The socket may finish switching during a multi-step creation without moving the focused tile.
+  const dispatch = (scope, route, fn) => fenced(scope, () => {
+    if (!route && !onGateway(scope)) throw new Error('Source/profile changed; refresh before trying again.');
+    return fn();
+  });
+  // Even an active socket can multiplex profiles; omitting the selector addresses its launch profile.
+  const scopedRequest = (scope, method, params, route) => dispatch(scope, route, () => {
+    const request = { ...params, profile: servedProfile(scope, route) };
+    return route === undefined ? env.host.request(method, request) : env.host.requestProfile(route, method, request);
+  });
+  const openSession = (scope, id, route, options) => dispatch(scope, route, () => env.host.openSession(id, {
+    profile: scope.profile, intent: 'in-place', ...(route && { route }), ...options
+  }));
   async function projectsFor(scope, route) {
+    if (route === undefined && !onGateway(scope)) route = await routeFor(scope);
     const params = { preview_limit: 0 };
-    const value = await (route === undefined ? activeRequest(scope, 'projects.tree', params) : fenced(scope, () => env.host.requestProfile(route, 'projects.tree', params)));
+    const value = await scopedRequest(scope, 'projects.tree', params, route);
     if (!Array.isArray(value?.projects)) throw new Error('Invalid native project tree.');
     const home = { id: '__no_project__', name: 'Home', path: null, isNoProject: true };
     const projects = value.projects.filter(p => p.id !== home.id && !p.isNoProject).flatMap(p => {
@@ -1191,12 +1247,26 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         created = await this.newChat(scope, { id: cwd, path: cwd }, `hermes-t3sidebar:draft:${id}:${draftHash(text)}`);
       } else {
         const route = await routeFor(scope); check(scope);
-        // The SDK opens a fresh Home composer without a stored session ID.
-        await fenced(scope, () => env.host.newChat(route));
+        // newChat activates the requested gateway itself. Accept that one activation only, never a focus change or a round trip through another gateway.
+        const nextEpoch = scopeEpoch(gatewayActivationEpoch() + 1, focusEpoch.get());
+        await env.host.newChat(route);
+        const current = env.capture();
+        if (sameScope(current, { ...scope, epoch: nextEpoch })) scope = current;
+        check(scope);
       }
       const address = created ? created.stored_session_id : 'new';
       let written = false;
-      for (let attempt = 0; attempt < 20 && !(written = await writeComposer(scope, address, text)); attempt++) await new Promise(resolve => setTimeout(resolve, 100));
+      for (let attempt = 0; attempt < 20; attempt++) {
+        if (!created) {
+          const fresh = () => ownsFocus(scope) && !env.host.state.focusedStoredSessionId.get() && !env.host.state.activeSessionId.get();
+          if (!fresh()) throw new Error('Draft selection changed; the original stays saved.');
+          const existing = await fenced(scope, () => env.host.composer.getDraft(address));
+          if (!fresh() || existing) throw new Error('Draft selection changed or the composer is occupied; the original stays saved.');
+        }
+        written = await writeComposer(scope, address, text);
+        if (written) break;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
       if (!written) throw new Error('A new session opened, but the draft could not be put into its composer. It stays saved.');
       // After the new composer accepts the draft, a scope switch must not leave the original copy able to overwrite edits there.
       if (created) state.pending.set(created.stored_session_id, { text, cwd, edited_at: Date.now() / 1000 });
@@ -1447,19 +1517,23 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async open(scope, row) {
       if (row._draftOnly) return this.openDraft(scope, row);
       try {
-        await fenced(scope, () => env.host.openSession(row.resolved_id || row.id, { profile: scope.profile, intent: 'in-place' }));
+        const route = onGateway(scope) ? undefined : await routeFor(scope);
+        await openSession(scope, row.resolved_id || row.id, route);
       } catch (error) {
         // A remote draft can exist before there is stored history for openSession to resume.
         if (row._liveOnly && row.drafted) return this.openDraft(scope, row);
         throw error;
       }
-      await this.ackWake(scope, row);
-      await this.ackDone(scope, row);
+      // An open may resolve before selection, or front a different owner's same-ID tile. The focused-row effect handles delayed selection.
+      const selected = () => ownsFocus(scope) && hasAlias(row, env.host.state.focusedStoredSessionId.get());
+      if (selected()) await this.ackWake(scope, row);
+      if (selected()) await this.ackDone(scope, row);
       check(scope); refresh(scope, { queryKey: [...scopeKey(scope), 'sessions'] });
     },
     projects: scope => projectsFor(scope),
     async projectCreationTimes(scope) {
-      const catalog = await activeRequest(scope, 'projects.list', {});
+      const route = onGateway(scope) ? undefined : await routeFor(scope);
+      const catalog = await scopedRequest(scope, 'projects.list', {}, route);
       return new Map((Array.isArray(catalog?.projects) ? catalog.projects : []).filter(p => Number.isFinite(p?.created_at)).map(p => [p.id, p.created_at]));
     },
 
@@ -1474,7 +1548,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       if (project === undefined) { const route = await routeFor(scope); return fenced(scope, () => env.host.newChat(route)); }
       if (project.isNoProject || project.id === '__no_project__') throw new Error('Home creation is unavailable: the public Desktop SDK cannot select a detached workspace. No session was created. Use native Home new chat.');
       if (typeof project.path !== 'string' || !project.path || !idempotencyKey) throw new Error('Choose a project folder before creating a session.');
-      const create = params => activeRequest(scope, 'session.create', params);
+      const route = onGateway(scope) ? undefined : await routeFor(scope);
+      const create = params => scopedRequest(scope, 'session.create', params, route);
       let created;
       try {
         created = await create({ source: 'desktop', cwd: project.path, cwd_explicit: true, close_on_disconnect: false, idempotency_key: idempotencyKey });
@@ -1484,15 +1559,13 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         created = await create({ source: 'desktop', cwd: project.path, cwd_explicit: true, request_id: idempotencyKey });
       }
       if (!created?.stored_session_id || !created?.session_id) throw new Error('Session creation did not return stored and runtime identities.');
-      await fenced(scope, () => env.host.openSession(created.stored_session_id, {
-        profile: scope.profile, intent: 'in-place', awaitHydration: true, expectHistory: false
-      }));
+      await openSession(scope, created.stored_session_id, route, { awaitHydration: true, expectHistory: false });
       const owner = env.host.state.focusedSessionOwner.get();
       if (env.host.state.focusedStoredSessionId.get() !== created.stored_session_id ||
         !ownsScope(owner, scope)) {
         throw new Error('Workspace handoff cancelled: selection changed after session creation. No final workspace update was sent.');
       }
-      const info = await activeRequest(scope, 'session.cwd.set', { session_id: created.session_id, cwd: project.path });
+      const info = await scopedRequest(scope, 'session.cwd.set', { session_id: created.session_id, cwd: project.path }, route);
       if (info?.cwd !== project.path) throw new Error('The session workspace was not confirmed. Do not send a message until the native workspace is checked.');
       return created;
     }
@@ -5455,10 +5528,14 @@ export default {
   register(ctx) {
     let disposed = false, pending = null;
     const sound = createSoundPlayer();
+    watchFocus(ctx);
     const controller = createController(ctx);
     const attention = cues => { const choice = readCompletionSound(ctx); if (choice !== 'none' && !readNativeSound()?.muted) for (let cue = 0; cue < cues; cue++) void sound.queue(choice); };
     ctx.register({ id: 'sidebar', area: 'panes', title: 't3sidebar', order: 0,
       data: { placement: 'left', width: '290px' }, render: () => h(HermesT3Sidebar, { ctx, controller, onAttention: attention }) });
+    // Chats can hide the entire shared tab strip. Reveal only on request, preserving Close and the user's layout.
+    if (sdk.PALETTE_AREA && typeof host.revealPane === 'function') ctx.register({ id: 'show-sidebar', area: sdk.PALETTE_AREA,
+      data: { id: 'hermes-t3sidebar.show', label: 'Show T3 sidebar', keywords: ['t3sidebar', 'sessions'], run: () => host.revealPane('hermes-t3sidebar:sidebar') } });
     ctx.registerSettingsPage({ id: 'settings', title: 'T3 sidebar', icon: 'layout-sidebar-left', render: () => h(Settings, { ctx, sound }) });
     ctx.register({ id: 'usage', area: sdk.ROUTES_AREA ?? 'routes', title: 'Usage', data: { path: USAGE_ROUTE }, render: () => h(UsagePage, { ctx, view: 'usage' }) });
     ctx.register({ id: 'limits', area: sdk.ROUTES_AREA ?? 'routes', title: 'Limits', data: { path: LIMITS_ROUTE }, render: () => h(UsagePage, { ctx, view: 'limits' }) });
@@ -5468,12 +5545,12 @@ export default {
     }
     const disposeEvent = ctx.onEvent('*', event => {
       if (disposed) return;
-      activationEpoch.set(gatewayActivationEpoch());
+      if (!sdk.useGatewayActivationEpoch) activationEpoch.set(gatewayActivationEpoch());
+      const type = event.type || '';
+      if (/\.(delta|text|thinking|usage)$/.test(type)) return;
       const scope = captureScope();
       if (event.connectionId != null && event.connectionId !== (scope.connectionId ?? 'local')
         || event.profile != null && event.profile !== scope.profile) return;
-      const type = event.type || '';
-      if (/\.(delta|text|thinking|usage)$/.test(type)) return;
       const history = /^(message\.complete|gateway\.(ready|connected|reconnected)|sessions\.changed|session\.(title|created|deleted|archived|unarchived|stored|saved|compressed|reset|imported))$/.test(type)
         || type === 'session.updated' && !!event.payload?.operation;
       const runtime = history || /^(session\.|approval\.|question\.|server_request\.)/.test(type)

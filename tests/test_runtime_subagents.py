@@ -362,6 +362,32 @@ class AuthoritySubagents(unittest.TestCase):
 		self.authority.agent = lambda ref: None
 		self.authority.authorize = lambda actor, ref, capability: self.assertEqual((ref.session_id, capability), (sid, "session:read"))
 
+	def test_local_activity_reads_binding_outside_event_lock_and_rechecks_ownership(self):
+		from gateway.session_events import SessionEvents
+		from persistence.core import io_guard
+
+		stream = self.live.event_stream = SessionEvents()
+		self.live.source.platform = Platform.LOCAL
+		ref = SessionRef(str(self.home), "durable")
+		reads = []
+
+		def receipt(sid):
+			io_guard.check_storage_io("binding receipt")
+			reads.append(sid)
+			if len(reads) == 1:
+				stream.durable_sequence += 1
+				return SimpleNamespace(current_target="old")
+			return SimpleNamespace(current_target=sid)
+
+		self.addCleanup(io_guard.set_mode, io_guard.set_mode("raise"))
+		with patch.object(type(self.db.bindings), "receipt", side_effect=receipt):
+			self.assertEqual(backend.authority_activity(self.authority, ref, [], self.home / "state.db"), (False, False, self.parent))
+			self.assertEqual(reads, ["durable", "durable"])
+			self.authority.agent = lambda ref: None
+			self.entry.session_id = "other"
+			with self.assertRaises(AuthorityRefusal):
+				backend.authority_activity(self.authority, ref, [], self.home / "state.db")
+
 	def test_owed_completions_follow_the_gateway_process_watchers(self):
 		self.parent._process_owner_task_ids = {"pre-compression-task"}
 		self.assertEqual(self.activity(), (False, False))

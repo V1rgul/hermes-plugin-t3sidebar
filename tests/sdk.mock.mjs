@@ -8,6 +8,9 @@ const h = React.createElement;
 export function atom(initial) { let value = initial; const listeners = new Set(); return { get: () => value, set(next) { value = next; listeners.forEach(fn => fn()); }, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); } }; }
 export function useValue(value) { return useSyncExternalStore(value.subscribe, value.get, value.get); }
 export let epoch = 1;
+const activation = atom(epoch);
+export const useGatewayActivationEpoch = () => useValue(activation);
+export const PALETTE_AREA = 'palette';
 export const gatewayActivationEpoch = () => epoch;
 export const calls = [];
 export const control = {};
@@ -149,9 +152,15 @@ export const host = {
     if (control.openError) throw new Error('fixture open unavailable');
     for (const row of control.rows) if (row.id === id || row._lineage_root_id === id || row._lineage_ids?.includes(id)) row.unread = false;
     host.state.focusedStoredSessionId.set(id); host.state.focusedSessionOwner.set(options.route ?? { connectionId: host.state.connectionId.get(), profile: options.profile || host.state.profile.get() }); control.afterOpen?.();
-  }, newChat(route) { calls.push(['new', route]); host.state.focusedStoredSessionId.set(null); }, navigate(path) { calls.push(['navigate', path]); }, notify(value) { calls.push(['notify', value]); }
+  },
+  newChat(route) {
+    calls.push(['new', route]);
+    host.state.focusedStoredSessionId.set(null); host.state.activeSessionId.set(null); host.state.focusedSessionId.set(null);
+    host.state.focusedSessionOwner.set(route);
+  },
+  navigate(path) { calls.push(['navigate', path]); }, notify(value) { calls.push(['notify', value]); }
 };
-export function switchScope(source = 'source-b', profile = 'default') { epoch++; host.state.connectionId.set(source); host.state.profile.set(profile); host.state.gateway.set('open'); }
+export function switchScope(source = 'source-b', profile = 'default') { activation.set(++epoch); host.state.connectionId.set(source); host.state.profile.set(profile); host.state.gateway.set('open'); }
 export const ctx = {
   os: { async writeClipboard(text) { calls.push(['clipboard', text]); return !control.clipboardError; } },
   storage: {
@@ -330,7 +339,7 @@ function stateResponse() {
   return state;
 }
 export function reset() {
-  epoch = 1; queryClient.clear(); calls.length = 0; storageData.clear(); host.composer = composer;
+  epoch = 1; activation.set(epoch); queryClient.clear(); calls.length = 0; storageData.clear(); host.composer = composer;
   for (const key of Object.keys(control)) delete control[key];
   Object.assign(control, { drafts: {}, mountedDrafts: {}, projects: [{ id: 'p_fixture', label: 'Synthetic Sidebar', path: '/projects/hermes-t3sidebar', icon: 'tools', color: 'var(--ui-accent)', repos: [{ path: '/projects/hermes-t3sidebar' }] }], contributions: [], disposers: [], rows: [
     { id: 'approval', title: 'Approval request', cwd: '/projects/hermes-t3sidebar', last_active: now() - 200 },

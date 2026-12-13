@@ -848,16 +848,28 @@ RUNTIME_FIELDS = frozenset({"id", "session_key", "status", "current", "last_acti
 
 def authority_activity(authority, ref, owed, db_path):
 	"""Call only after an admitted native subagent read; that read rejects stale routes and managed workers in other interpreters."""
-	from gateway.session_ancillary import locked_projection, physical_target
+	from gateway.session_ancillary import _require_current_route, locked_projection, physical_target
 
-	def owners():
-		live, target = authority.sessions[ref.session_id], physical_target(authority, ref)
+	live = authority.sessions[ref.session_id]
+	read_then_lock = getattr(live.event_stream, "read_then_lock", None)
+
+	def owners(target):
+		if authority.sessions.get(ref.session_id) is not live:
+			return None
+		if read_then_lock is not None:
+			_require_current_route(authority, ref, target=target)
 		agent = authority.agent(ref)
 		if agent is not None and getattr(agent, "session_id", None) != target:
 			return None
 		return {live.route, target}, {*getattr(agent, "_process_owner_task_ids", ()), target} - {None, ""}, target, agent
 
-	found = locked_projection(authority, authority.sessions[ref.session_id], ref, owners)
+	# LOCAL resolves its current target from SQLite. The event lock also serves the gateway loop, so only project in-memory facts under it.
+	if read_then_lock is not None:
+		found = read_then_lock(lambda: physical_target(authority, ref), owners)
+	else:
+		# Older streams lack the durable watermark and their route check would read the receipt again under lock.
+		target = physical_target(authority, ref)
+		found = locked_projection(authority, live, ref, lambda: owners(target))
 	if found is None:
 		return None, None, None
 	keys, ids, target, agent = found

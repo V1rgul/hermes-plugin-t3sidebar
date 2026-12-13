@@ -544,9 +544,14 @@ def native_symbols():
 
 
 def claude_code_login(clock=time.time):
-	"""Claude Code stores expiresAt in epoch milliseconds and relocates its credentials with CLAUDE_CONFIG_DIR."""
-	config = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-	path = (Path(config).expanduser() if config else Path.home() / ".claude") / ".credentials.json"
+	"""Follow Hermes's external-login policy and path, but keep the fallback file-only: the general reader also probes the system keychain."""
+	from agent.credential_sources import adopt_external_logins_enabled
+
+	if not adopt_external_logins_enabled():
+		return None
+	from agent.anthropic_credentials import claude_code_credentials_path
+
+	path = claude_code_credentials_path()
 	try:
 		entry = json.loads(path.read_text(encoding="utf-8-sig")).get("claudeAiOauth")
 	except (OSError, ValueError, AttributeError):

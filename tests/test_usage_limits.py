@@ -1547,6 +1547,11 @@ class ClaudeCodeFallbackTests(NoNetworkTestCase):
 		readings = collect_claude(pool, lambda clock: self.fail("Claude Code is not read when Hermes has a pool"))
 		self.assertEqual([a["id"] for a in readings[0]["accounts"]], ["a00001"])
 
+	def test_external_login_opt_out_prevents_even_reading_the_fallback_file(self):
+		with tempfile.TemporaryDirectory() as temp, patch.dict(limits.os.environ, {"CLAUDE_CONFIG_DIR": temp}):
+			with patch("hermes_cli.config.load_config_readonly", return_value={"auth": {"adopt_external_logins": False}}), patch.object(Path, "read_text", side_effect=AssertionError("unexpected file read")):
+				self.assertIsNone(limits.claude_code_login())
+
 	def test_login_reader_is_read_only_and_honours_claude_config_dir(self):
 		with tempfile.TemporaryDirectory() as temp:
 			path = Path(temp) / ".credentials.json"

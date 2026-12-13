@@ -145,7 +145,7 @@ def typed_turn(messages):
 		if text.startswith(HEARTBEAT_PROMPT_TEMPLATE.split("{", 1)[0]):
 			return False
 		from agent.conversation_compression_scaffolding import is_user_role_scaffolding
-		return not is_user_role_scaffolding({"role": "user", "content": text})
+		return not is_user_role_scaffolding(current)
 	except Exception:
 		return True
 
@@ -195,8 +195,9 @@ def restore_archived_activity(home, session_id, before):
 
 class CompletionObserver:
 
-	def __init__(self, home, *, clock=time.monotonic):
+	def __init__(self, home, *, clock=time.monotonic, turn_origin=None):
 		self.home = Path(home).resolve()
+		self.turn_origin = turn_origin
 		self.store = CompletionStore(self.home / "plugin-data/hermes-t3sidebar/state.sqlite3")
 		self.clock = clock
 		self._lock = RLock()
@@ -258,6 +259,12 @@ class CompletionObserver:
 			snapshot = native_snapshot(self.home, sid, dispatched_before=started_wall)
 			fired = heartbeat_fired_at(self.home, snapshot.aliases) if snapshot is not None else None
 			typed = snapshot is not None and typed_turn(conversation_history)
+			# A gateway wake may have no display receipt. Only explicit producer evidence rules out typing: None also covers heartbeats and older hosts.
+			if typed and self.turn_origin is not None:
+				try:
+					typed = self.turn_origin() not in ("kanban_wake", "process_notification", "delegation_result")
+				except Exception:
+					log.debug("Turn origin unavailable; using staged prompt classification")
 			with self._lock:
 				now = self.clock()
 				self._prune(now)
@@ -370,7 +377,7 @@ class CompletionObserver:
 def register_completion_hooks(ctx):
 	from hermes_constants import get_hermes_home
 
-	observer = CompletionObserver(get_hermes_home())
+	observer = CompletionObserver(get_hermes_home(), turn_origin=getattr(ctx, "turn_origin", None))
 	ctx.register_hook("pre_llm_call", observer.on_pre_llm_call)
 	ctx.register_hook("on_session_end", observer.on_session_end)
 	ctx.register_hook("on_human_input_resolved", observer.on_human_input_resolved)

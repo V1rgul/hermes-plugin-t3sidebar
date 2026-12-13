@@ -11,6 +11,8 @@
 5. If the new backend API routes are not loaded, restart the backend serving Desktop when an interruption is acceptable. A Desktop UI file update normally hot-loads without a client restart.
 6. Open the **t3sidebar** pane and hide the built-in **Sessions** pane through Hermes's normal layout controls. You can move or resize the new pane like any other.
 
+**Upgrading the Limits sampler:** restart the gateway serving Desktop after updating the backend, including for the `auth.adopt_external_logins` fix. Hermes can remount the dashboard routes without replacing the sampler module shared with the agent hooks. Until restart, the old sampler can still run.
+
 **Remote backend:** the companion runs on the server, but the Desktop UI must be installed on the computer running Hermes Desktop. A server checkout alone does not install the UI on your local computer. See the [Hermes Desktop plugin documentation](https://hermes-agent.nousresearch.com/docs/developer-guide/desktop-plugin-sdk).
 
 Installing files, enabling the plugin, loading backend routes and seeing the pane are separate steps. This repository does not restart services or change configuration automatically.

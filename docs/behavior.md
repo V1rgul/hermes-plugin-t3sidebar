@@ -57,7 +57,7 @@ Card geometry can be themed with three CSS variables: `--sf-card-content` (40px)
 
 ## Limitations and compatibility
 
-- The sidebar works in the selected gateway and profile only; it does not aggregate accounts or servers.
+- The sidebar follows the focused chat or draft on Desktop 1.0.3 and later, matching where Hermes sends plugin requests. With no confirmed owner it uses the window’s gateway and profile, as on older clients. It never aggregates servers.
 - The Desktop UI uses the public plugin SDK. The backend companion relies on version-sensitive Hermes internals for session listing, runtime status and archives; when they are unavailable, status shows as unknown and the actions that depend on it are disabled rather than guessed. Without the companion, the SDK's first 500 sessions remain browsable, without organization or archive actions.
 - Pins and snoozes are plugin metadata, separate from Hermes's native pins. Snoozing never stops or resumes a session.
 - Archived sessions that are also hidden in Hermes stay hidden after Unarchive.

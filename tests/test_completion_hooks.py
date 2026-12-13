@@ -1048,10 +1048,31 @@ class CompletionHookTests(unittest.TestCase):
 				messages=self.staged("native typed prompt"), conversation_history=[])
 		self.assert_resumed()
 
+	def test_gateway_producer_not_plain_display_text_decides_whether_to_resume(self):
+		from gateway.platforms.event import MessageEvent
+		from gateway.session_context import clear_session_vars, set_session_vars
+
+		# A gateway wake need not have a display receipt. The same text from a person must still resume the chat.
+		self.put_aside("park")
+		for origin in ("kanban_wake", "process_notification", "delegation_result"):
+			event = MessageEvent(text="The job finished", internal=True)
+			event.set_turn_origin(origin)
+			tokens = set_session_vars(turn_event=event)
+			try:
+				self.begin(turn=origin, conversation_history=self.staged(event.text))
+				self.assert_put_aside("park")
+				self.end(turn=origin)
+				self.assertEqual(self.markers()["human"]["done_token"], origin)
+			finally:
+				clear_session_vars(tokens)
+		self.begin(turn="typed", conversation_history=self.staged("The job finished"))
+		self.assert_resumed()
+
 	def test_heartbeats_notices_and_delegation_results_leave_it_put_aside(self):
 		from agent.conversation_compression_scaffolding import _SYNTHETIC_USER_PREFIXES
 		from hermes_cli.heartbeat import HEARTBEAT_PROMPT_TEMPLATE
 		turns = [self.staged("report", kind) for kind in ("internal_notification", "process_complete", "async_delegation_complete", "auto_continue")]
+		turns.append([{"role": "user", "content": "recovery", "_empty_recovery_synthetic": True}])
 		# Desktop's own backend sends a heartbeat tick as a plain prompt; older notices carry no display kind.
 		turns += [self.staged(HEARTBEAT_PROMPT_TEMPLATE.format(interval="30m", prompt="check the build")), self.staged(f"{_SYNTHETIC_USER_PREFIXES[0]} finished")]
 		for index, staged in enumerate(turns):

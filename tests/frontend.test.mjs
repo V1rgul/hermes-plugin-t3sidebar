@@ -90,6 +90,20 @@ test('only supported import specifiers; opt-in left-pane registration and dispos
   mock.control.disposers.forEach(fn => fn()); assert.equal(mock.control.listener, null);
 });
 
+test('the palette can reveal the registered pane when Chats hides the strip, never on load', t => {
+  const revealed = [];
+  mock.host.revealPane = id => revealed.push(id);
+  t.after(() => { delete mock.host.revealPane; });
+  plugin.register(mock.ctx);
+  const pane = mock.control.contributions.find(c => c.area === 'panes');
+  const command = mock.control.contributions.find(c => c.area === 'palette' && c.data.label === 'Show T3 sidebar');
+  assert.ok(command);
+  assert.deepEqual(revealed, []);
+  command.data.run();
+  assert.deepEqual(revealed, [`${plugin.id}:${pane.id}`]);
+  mock.control.disposers.forEach(fn => fn());
+});
+
 test('waiting outranks native archives, pin, legacy completion, snoozed and working across compression aliases', () => {
   for (const state of ['active', 'settled', 'snoozed']) {
     const result = flow.buildSections([{ id: 'tip', archived: true, _lineage_root_id: 'root', _lineage_ids: ['old'] }], { sessions: { root: { state, pinned: true, wake_at: 9999 } } }, [
@@ -1243,6 +1257,131 @@ test('React route switch resets scoped metadata without Undo or cross-source cac
   const keys = mock.queryClient.getQueryCache().getAll().map(q => q.queryKey); assert.ok(keys.some(key => key[1] === 'source-b'));
 });
 
+function focusedHost(t) {
+  const { host } = mock, { state } = host;
+  state.gatewayProfile = mock.atom('default');
+  const routes = ['source-a', 'source-b'].flatMap(connectionId => ['default', 'work'].map(profile => ({ connectionId, profile, targetProfile: profile, mode: 'remote' })));
+  const discover = t.mock.method(host, 'profileRoutes', async id => routes.filter(route => !id || route.connectionId === id));
+  plugin.register(mock.ctx);
+  const disposers = mock.control.disposers;
+  t.after(() => { for (const dispose of disposers) dispose(); delete state.gatewayProfile; });
+  return { state, discover, routes };
+}
+
+test('same-owner reactivation without a gateway event refreshes the mounted pane', async t => {
+  focusedHost(t);
+  await mount();
+  assert.match(row('design').textContent, /Sidebar layout/);
+  await act(async () => {
+    mock.control.rows.find(item => item.id === 'design').title = 'Reactivated';
+    mock.switchScope('source-a', 'default');
+  });
+  await tick(); await tick();
+  assert.match(row('design').textContent, /Reactivated/);
+});
+
+test('focused REST follows a tile across same-profile connections without moving the gateway', async t => {
+  const { state, discover } = focusedHost(t);
+  await mount();
+  const initial = flow.captureScope();
+  assert.match(row('design').textContent, /Sidebar layout/);
+  discover.mock.resetCalls();
+  await act(async () => {
+    mock.control.rows.find(item => item.id === 'design').title = 'Second connection';
+    state.focusedSessionOwner.set({ connectionId: 'source-b', profile: 'default' });
+  });
+  await tick(); await tick();
+  assert.match(row('design').textContent, /Second connection/);
+  assert.equal(row('design').dataset.current, 'true');
+  assert.ok(discover.mock.calls.length && discover.mock.calls.every(call => call.arguments[0] === 'source-b'));
+  await assert.rejects(controller.mutate(initial, 'design', { action: 'pin' }), /Source\/profile changed/);
+  assert.equal(mock.calls.some(call => call[1] === '/sessions/design'), false);
+  await act(async () => { state.focusedSessionOwner.set(null); state.profile.set('remembered-but-ambiguous'); });
+  await tick();
+  assert.equal(flow.captureScope().connectionId, 'source-a');
+  assert.equal(flow.captureScope().profile, 'default');
+  assert.throws(() => controller.check(initial), /Source\/profile changed/, 'focus left and returned without a socket activation');
+});
+
+test('off-gateway opens, project reads and project creation all use the focused route', async t => {
+  const { state, routes, discover } = focusedHost(t);
+  controller = flow.createController(mock.ctx);
+  for (const route of routes.filter(r => r.connectionId !== 'source-a' || r.profile !== 'default')) {
+    state.focusedSessionOwner.set({ connectionId: route.connectionId, profile: route.profile });
+    state.profile.set(route.profile);
+    const scope = flow.captureScope();
+    mock.calls.length = 0;
+    await controller.open(scope, { id: 'design' });
+    await controller.projects(scope);
+    await controller.projectCreationTimes(scope);
+    discover.mock.resetCalls();
+    await controller.newChat(scope, { id: 'p', path: '/p' }, 'key');
+    assert.equal(discover.mock.calls.length, 1, 'one route for the entire workspace handoff');
+    assert.deepEqual(mock.calls.filter(c => c[0] === 'open').map(c => c[2].route), [route, route]);
+    assert.deepEqual(mock.calls.filter(c => c[0].startsWith('request')).map(c => c.slice(0, 3)),
+      ['projects.tree', 'projects.list', 'session.create', 'session.cwd.set'].map(method => ['requestProfile', route, method]));
+  }
+});
+
+test('a shared gateway receives the explicit profile through discovery, canonical creation and workspace confirmation', async t => {
+  const { state, discover } = focusedHost(t);
+  state.gatewayProfile.set('work'); state.profile.set('work');
+  state.focusedSessionOwner.set({ connectionId: 'source-a', profile: 'work' });
+  controller = flow.createController(mock.ctx);
+  const scope = flow.captureScope(), rpc = mock.host._rpc;
+  t.mock.method(mock.host, '_rpc', (method, params) => {
+    if (method === 'session.create' && params.close_on_disconnect === false) throw new Error('Canonical gateway does not support explicit session options');
+    return rpc(method, params);
+  });
+  await controller.projects(scope);
+  await controller.projectCreationTimes(scope);
+  await controller.newChat(scope, { id: 'p', path: '/p' }, 'key');
+  assert.deepEqual(mock.calls.filter(c => c[0] === 'request').map(c => [c[2], c[3].profile]),
+    ['projects.tree', 'projects.list', 'session.create', 'session.create', 'session.cwd.set'].map(method => [method, 'work']));
+  assert.equal(discover.mock.calls.length, 0);
+});
+
+test('Webapp relay requires an exact reachable roster entry when profileRoutes lists only local agents', async t => {
+  const { state, discover } = focusedHost(t);
+  const local = { connectionId: 'local', profile: 'default', targetProfile: 'default', mode: 'local' };
+  const relay = { connectionId: 'relay', profile: 'default', targetProfile: 'default', connectionKind: 'remote' };
+  state.focusedSessionOwner.set(relay);
+  discover.mock.mockImplementation(async () => [local]);
+  const source = { connectionId: 'relay', reachable: true };
+  mock.host.agents = async () => ({ agents: [local, relay], sources: [source] });
+  t.after(() => { delete mock.host.agents; });
+  controller = flow.createController(mock.ctx);
+  const scope = flow.captureScope();
+  await controller.open(scope, { id: 'design' });
+  assert.deepEqual(mock.calls.find(c => c[0] === 'open')[2].route, { ...local, connectionId: 'relay', mode: 'remote' });
+  source.reachable = false;
+  await assert.rejects(controller.projects(scope), /route is unavailable/);
+  source.reachable = true; relay.reachable = false;
+  await assert.rejects(controller.projects(scope), /route is unavailable/);
+});
+
+test('a project handoff cannot follow a moving socket while the original tile stays focused', async t => {
+  const { state } = focusedHost(t);
+  controller = flow.createController(mock.ctx);
+  mock.control.afterOpen = () => state.gatewayProfile.set('other');
+  await assert.rejects(controller.newChat(flow.captureScope(), { id: 'p', path: '/p' }, 'key'), /Source\/profile changed/);
+  assert.equal(mock.calls.some(call => call[2] === 'session.cwd.set'), false);
+});
+
+test('a cold Webapp refreshes missing local profile names, never substituting a same-name remote', async t => {
+  const { state, discover } = focusedHost(t);
+  const local = { connectionId: 'local', profile: 'work', targetProfile: 'work', mode: 'local' };
+  state.focusedSessionOwner.set(local);
+  state.profile.set('work');
+  controller = flow.createController(mock.ctx);
+  const scope = flow.captureScope();
+  await assert.rejects(controller.open(scope, { id: 'design' }), /route is unavailable/);
+  assert.equal(mock.calls.some(call => call[0] === 'open'), false);
+  discover.mock.mockImplementation(async id => id ? [] : [local]);
+  await controller.open(scope, { id: 'design' });
+  assert.deepEqual(mock.calls.find(call => call[0] === 'open')[2].route, local);
+});
+
 test('async route discovery fences list/new across switches and ABA', async () => {
   for (const method of ['list', 'newChat']) {
     for (const aba of [false, true]) {
@@ -1479,7 +1618,7 @@ test('named project uses the active backend create/open/cwd contract and stable 
   await mount(); await click(button('New session')); await click(button('New session in Synthetic Sidebar'));
   const create = mock.calls.find(c => c[2] === 'session.create');
   assert.deepEqual(create.slice(0, 2), ['request', null]);
-  assert.deepEqual({ ...create[3], idempotency_key: 'stable' }, { source: 'desktop', cwd: '/projects/hermes-t3sidebar', cwd_explicit: true, close_on_disconnect: false, idempotency_key: 'stable' });
+  assert.deepEqual({ ...create[3], idempotency_key: 'stable' }, { source: 'desktop', profile: 'default', cwd: '/projects/hermes-t3sidebar', cwd_explicit: true, close_on_disconnect: false, idempotency_key: 'stable' });
   const open = mock.calls.find(c => c[0] === 'open'); assert.equal(open[1], 'fixture-created');
   assert.equal(open[2].awaitHydration, true); assert.equal(open[2].expectHistory, false);
   assert.equal(mock.control.composerCwd, '/projects/hermes-t3sidebar');
@@ -1756,8 +1895,24 @@ test('an older delayed open cannot acknowledge a newer backend completion genera
     await act(async () => { finish(); await opening; }); await tick();
     assert.equal(mock.control.metadata.completions.readme.done_token, 'new-result');
     assert.equal(row('readme').querySelector('.sf-status')?.dataset.status, 'done');
-    assert.deepEqual(mock.calls.find(call => call[2]?.body?.action === 'ack_done')[2].body, { action: 'ack_done', done_token: 'old-result' });
+    assert.equal(mock.calls.some(call => call[2]?.body?.action === 'ack_done'), false, 'the completed open did not move focus');
   } finally { mock.host.openSession = original; }
+});
+
+test('an open resolving on another owner or session leaves both markers intact until focus is confirmed', async () => {
+  controller = flow.createController(mock.ctx);
+  const target = { id: 'design', resolved_id: 'tip', meta: { woke_at: 21 }, completion: { done_token: 'result' } };
+  mock.control.metadata.sessions.design = { state: 'active', pinned: false, woke_at: 21 };
+  mock.control.metadata.completions = { design: { ...target.completion, done_at: 22 } };
+  const acks = () => mock.calls.filter(c => c[2]?.body?.action?.startsWith('ack_')).map(c => c[2].body.action);
+  mock.control.afterOpen = () => mock.host.state.focusedSessionOwner.set({ connectionId: 'other', profile: 'default' });
+  await controller.open(flow.captureScope(), target);
+  mock.control.afterOpen = () => mock.host.state.focusedStoredSessionId.set('other');
+  await controller.open(flow.captureScope(), target);
+  assert.deepEqual(acks(), []);
+  mock.control.afterOpen = () => mock.host.state.focusedStoredSessionId.set('design');
+  await controller.open(flow.captureScope(), target);
+  assert.deepEqual(acks(), ['ack_wake', 'ack_done']);
 });
 
 test('unresolved focused gateway marks a candidate and explains it without acknowledging Done', async () => {

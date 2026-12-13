@@ -222,6 +222,33 @@ test('reopening a draft deletes only the version it copied: a newer one received
 	assert.deepEqual(server, { gone: 'Edited elsewhere', 'fixture-created': 'Reopen me' });
 });
 
+test('Home handoff accepts its own activation only with a fresh empty composer on the intended owner', async t => {
+	const original = mock.host.newChat;
+	t.after(() => { mock.host.newChat = original; });
+	for (const mode of ['moved', 'occupied', 'foreign', 'round-trip', 'fresh']) {
+		mock.reset();
+		store({ cursor: 1, known: { home: { text: 'Home text', cwd: null, edited_at: 33 } }, pending: {} });
+		mock.host.newChat = route => {
+			original(route);
+			mock.switchScope('source-a');
+			if (mode === 'moved') mock.host.state.focusedStoredSessionId.set('another');
+			if (mode === 'occupied') mock.control.mountedDrafts.new = 'Do not replace';
+			if (mode === 'foreign') mock.host.state.focusedSessionOwner.set({ ...route, connectionId: 'foreign' });
+			if (mode === 'round-trip') { mock.switchScope('source-b'); mock.switchScope('source-a'); }
+		};
+		const opening = make().openDraft(captureScope(), { id: 'home', _draftOnly: true });
+		if (mode === 'fresh') {
+			await opening;
+			assert.equal(mock.control.mountedDrafts.new, 'Home text');
+			assert.equal(stored().pending.home.text, '');
+		} else {
+			await assert.rejects(opening, /changed|occupied/);
+			assert.equal(mock.calls.some(c => c[0] === 'setDraft'), false, mode);
+			assert.equal(stored().known.home.text, 'Home text');
+		}
+	}
+});
+
 test('a folder draft reopens without waiting for route discovery, while a Home draft still discovers its route', async () => {
 	let calls = 0, release;
 	const inventory = new Promise(resolve => { release = resolve; });
