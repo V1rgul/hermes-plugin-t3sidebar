@@ -4,9 +4,11 @@ from collections import defaultdict
 from contextlib import closing, contextmanager
 import contextvars
 import hashlib
+from itertools import groupby
 import json
 import logging
 import math
+from operator import itemgetter
 import os
 from pathlib import Path
 import re
@@ -1044,15 +1046,31 @@ class LimitsStore:
 					"INSERT INTO limit_provider_status (provider, checked_at, error) VALUES (?, ?, ?) "
 					"ON CONFLICT(provider) DO UPDATE SET checked_at = excluded.checked_at, error = excluded.error",
 					(provider, checked_at, _safe_error(reading.get("error"))))
-				for account in reading.get("accounts") or ():
+				accounts = reading.get("accounts") or ()
+				if reading.get("error") in (None, "logged_out"):
+					self._record_departures(connection, provider, accounts, checked_at)
+				for account in accounts:
 					inserted += self._record_account(connection, provider, account, checked_at)
 			connection.execute("DELETE FROM limit_samples WHERE t < ?", (checked_at - RETENTION_S,))
 			connection.execute("DELETE FROM limit_provider_status WHERE checked_at < ?", (checked_at - RETENTION_S,))
 			connection.execute(
 				"DELETE FROM limit_credits WHERE NOT EXISTS "
-				"(SELECT 1 FROM limit_samples WHERE limit_samples.provider = limit_credits.provider AND limit_samples.account_id = limit_credits.account_id)")
+				"(SELECT 1 FROM limit_samples WHERE limit_samples.provider = limit_credits.provider AND limit_samples.account_id = limit_credits.account_id AND (window_key IS NOT NULL OR error IS NOT NULL))")
 			connection.execute("DELETE FROM limit_reset_grants WHERE fetched_at < ?", (checked_at - STALE_AFTER_S,))
 		return inserted
+
+	@staticmethod
+	def _record_departures(connection, provider, accounts, checked_at):
+		# Only a complete inventory establishes a departure. A failed quota read still has an account, and repeated errors have no new sample.
+		present = {str(account.get("id")) for account in accounts}
+		known = {row[0] for row in connection.execute("SELECT DISTINCT account_id FROM limit_samples WHERE provider = ?", (provider,))}
+		for account_id in known - present:
+			# A row with neither a window nor an error closes the account without inventing a quota reading.
+			connection.execute(
+				"INSERT INTO limit_samples (t, provider, account_id) SELECT ?, ?, ? FROM "
+				"(SELECT t, window_key, error FROM limit_samples WHERE provider = ? AND account_id = ? ORDER BY t DESC, rowid DESC LIMIT 1) "
+				"WHERE t <= ? AND (window_key IS NOT NULL OR error IS NOT NULL)",
+				(checked_at, provider, account_id, provider, account_id, checked_at))
 
 	@staticmethod
 	def _record_account(connection, provider, account, checked_at):
@@ -1153,15 +1171,15 @@ class LimitsStore:
 		if since is None:
 			rows = connection.execute(columns + order).fetchall()
 		else:
-			# Keep each account's last reading without making one dormant account widen the history scan for all accounts.
+			# Start each account at its own last reading at the left edge, even if its next update is a departure.
 			rows = connection.execute(
 				"SELECT s.t, s.provider, s.account_id, s.account_label, s.priority, s.plan, s.banked_resets, s.window_key, s.window_label, "
 				"s.window_seconds, s.scope, s.model, s.used_percent, s.resets_at, s.error "
 				"FROM (SELECT DISTINCT provider, account_id FROM limit_samples) a JOIN limit_samples s "
 				"ON s.provider = a.provider AND s.account_id = a.account_id AND s.t >= MIN(?, COALESCE("
-				"(SELECT w.t FROM limit_samples w WHERE w.provider = a.provider AND w.account_id = a.account_id AND w.window_key IS NOT NULL ORDER BY w.t DESC LIMIT 1), "
+				"(SELECT w.t FROM limit_samples w WHERE w.provider = a.provider AND w.account_id = a.account_id AND w.t <= ? AND w.window_key IS NOT NULL ORDER BY w.t DESC LIMIT 1), "
 				"(SELECT MAX(m.t) FROM limit_samples m WHERE m.provider = a.provider AND m.account_id = a.account_id))) "
-				"ORDER BY s.provider, s.account_id, s.t, s.rowid", (since,)).fetchall()
+				"ORDER BY s.provider, s.account_id, s.t, s.rowid", (since, since)).fetchall()
 		statuses = {provider: error for provider, error in connection.execute("SELECT provider, error FROM limit_provider_status")}
 		return rows, statuses
 
@@ -1306,33 +1324,54 @@ def limits_payload(store, *, hours, now, sampler_status=None):
 		if slug not in providers:
 			providers[slug] = {
 				"provider": slug, "label": PROVIDER_LABELS.get(slug, slug), "error": _safe_error(statuses.get(slug)),
-				"accounts": defaultdict(lambda: {"fetched_at": None, "sample": None, "windows": [], "series": {}}),
+				"accounts": defaultdict(lambda: {"fetched_at": None, "sample": None, "windows": [], "series": {}}), "history": [],
 			}
 		return providers[slug]
 
 	for slug in statuses:
 		provider_block(slug)
-	for t, slug, account_id, label, priority, plan, banked, key, window_label, seconds, scope, model, used, resets_at, error in rows:
-		account = provider_block(slug)["accounts"][account_id]
-		account["last"] = (label, priority, error if key is None else None)
-		if key is None:
-			continue
-		if account["fetched_at"] != t:
-			account["fetched_at"], account["sample"] = t, (plan, banked)
-			account["windows"].clear()
-		account["windows"].append((key, window_label, seconds, scope, model, used, resets_at))
-		if since <= t <= now:
-			series = account["series"].get(key)
-			if series is None:
-				series = account["series"][key] = _compact_series(account_id, key)
-			_append_history(series, _history_number(t), _history_number(_remaining(used), 1), _history_number(resets_at))
+	# A successful snapshot replaces all windows together. Close a series where its plan or membership ends, not at its last successful poll.
+	for (slug, account_id, t), batch in groupby(rows, itemgetter(1, 2, 0)):
+		block = provider_block(slug)
+		account = block["accounts"][account_id]
+		previous, current = account["series"], {}
+		# Carry the real timestamp through the boundary so the drain calculation can interpolate the straddling pair.
+		if not previous and account["fetched_at"] is not None and account["fetched_at"] < since < t:
+			for key, _, _, _, _, used, resets_at in account["windows"]:
+				series = _compact_series(account_id, key, [(_history_number(account["fetched_at"]), _history_number(_remaining(used), 1), _history_number(resets_at))])
+				series["plan"] = account["sample"][0]
+				previous[key] = series
+				block["history"].append(series)
+		for _, _, _, label, priority, plan, banked, key, window_label, seconds, scope, model, used, resets_at, error in batch:
+			account["last"] = (label, priority, error if key is None else None)
+			if key is None:
+				if error is None:
+					del block["accounts"][account_id]
+					current.clear()
+				continue
+			if account["fetched_at"] != t:
+				account["fetched_at"], account["sample"] = t, (plan, banked)
+				account["windows"].clear()
+			account["windows"].append((key, window_label, seconds, scope, model, used, resets_at))
+			if since <= t <= now:
+				series = current.get(key) or previous.get(key)
+				if series is None or series["plan"] != plan:
+					series = _compact_series(account_id, key)
+					series["plan"] = plan
+					block["history"].append(series)
+				current[key] = series
+				_append_history(series, _history_number(t), _history_number(_remaining(used), 1), _history_number(resets_at))
+		if current or account_id not in block["accounts"]:
+			for key, series in previous.items():
+				if current.get(key) is not series:
+					series["ended_at"] = _history_number(t)
+			account["series"] = current
 	result = []
 	for slug in sorted(providers):
 		block = providers[slug]
 		accounts = []
-		history = []
+		history = block["history"]
 		for account_id, account in block["accounts"].items():
-			history.extend(account["series"].values())
 			label, priority, error = account["last"]
 			fetched_at = account["fetched_at"]
 			plan, banked = account["sample"] or (None, None)

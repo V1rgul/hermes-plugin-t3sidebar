@@ -18,7 +18,9 @@ Four charts on one time axis: tokens, API-equivalent cost, user messages and par
 
 ## Limits tab
 
-For each provider, a chart sums the remaining percentage of every pool account for one window (5-hour, weekly or model-scoped). Past samples are a solid area; after the **Now** line, a dashed projection drains at the recent average rate (twelve hours by default, adjustable from one hour to 30 days with the pencil beside the averaging label) and steps up when an account's window resets. The **Accounts** card under each chart lists each account with its pool priority, plan, windows and reset times.
+For each provider and window (5-hour, weekly or model-scoped), the chart converts each account's remaining percentage to units using its plan at that time, then adds the units. The vertical scale covers the largest capacity in view. The headline, **Accounts** card and future resets use the current pool. Removing an account takes effect at the next successful pool check, without erasing its history or counting the drop in capacity as usage.
+
+Past samples are a solid area; after the **Now** line, a dashed projection drains at the recent average rate (twelve hours by default, adjustable from one hour to 30 days with the pencil beside the averaging label) and steps up when an account's window resets. When a range change brings a different capacity into view, both axes glide together unless reduced motion is enabled. The **Accounts** card under each chart lists each account with its pool priority, plan, windows and reset times.
 
 - **Sampled providers:** OpenAI Codex, Anthropic and xAI Grok credential-pool accounts. With no Anthropic account in Hermes, the page reads Claude Code's own login on the host. Samples are taken every 5 minutes in the backend, also while Desktop is closed, and kept 35 days.
 - **Refresh** reads the providers immediately, at most once every 30 seconds per Hermes process and profile; the button stays disabled until the next read is allowed.

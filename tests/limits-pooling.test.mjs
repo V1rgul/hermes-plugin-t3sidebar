@@ -9,7 +9,7 @@ function referencePooledHistory(samples) {
     last.set(sample.account, sampleUnits(sample));
     let value = 0;
     for (const item of last.values()) value += item;
-    const point = { t: sample.t, value, count: last.size };
+    const point = { t: sample.t, value, capacity: 0, count: last.size };
     if (points.length && points.at(-1).t === sample.t) points[points.length - 1] = point; else points.push(point);
   }
   return points;
@@ -63,8 +63,8 @@ test('the pooled history summed once per distinct time equals the one re-summed 
     { t: 8, account: 'b', value: 0.1, units: 0 }
   ].map(sample => Object.freeze(sample)));
   assert.deepEqual(pooledHistory(samples), [
-    { t: 3, value: 10, count: 1 }, { t: 5, value: 0.2 + 0.1, count: 2 },
-    { t: 7, value: 0.2 + 0.1 + 0.3, count: 3 }, { t: 8, value: 0.2 + 0.3, count: 3 }
+    { t: 3, value: 10, capacity: 0, count: 1 }, { t: 5, value: 0.2 + 0.1, capacity: 0, count: 2 },
+    { t: 7, value: 0.2 + 0.1 + 0.3, capacity: 0, count: 3 }, { t: 8, value: 0.2 + 0.3, capacity: 0, count: 3 }
   ]);
   const random = mulberry32(20261111);
   for (const size of [1, 2, 5, 8, 13, 21, 34, 55, 79]) {

@@ -49,7 +49,7 @@ test('a range change that keeps the same marks places their labels again for the
   root = createRoot(document.querySelector('#app'));
   await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, mock.control.contributions.find(item => item.id === 'limits').render())));
   await tick(); await tick();
-  const marks = () => [...document.querySelectorAll('.su-marks > [data-t]')].map(node => `${node.className}@${node.dataset.t}`);
+  const marks = () => [...document.querySelectorAll('.su-marks [data-t]')].map(node => `${node.className}@${node.dataset.t}`);
   const before = marks();
   assert.deepEqual(before.map(item => item.split('@')[0]).sort(), ['su-reset', 'su-waste']);
   assert.deepEqual(labels(), ['su-reset-text:left:false', 'su-waste-text:right:false']);

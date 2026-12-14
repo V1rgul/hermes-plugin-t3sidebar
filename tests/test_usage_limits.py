@@ -72,7 +72,7 @@ def compaction_fixture(store):
 		{"account": "7ad3ca", "window": "weekly", "t": week, "remaining_percent": [90] * 3 + [100] * 3 + [66.7] * 3, "resets_at": [int(old)] * 3 + [int(new)] * 6},
 		{"account": "7c202b", "window": "weekly", "t": [int(NOW) + offset for offset in other_times], "remaining_percent": [80, 75, 70], "resets_at": [int(new)] * 3},
 	]
-	return {"raw": {**wire, "providers": [{**provider, "history": raw_history}]}, "wire": wire}
+	return {"raw": {**wire, "providers": [{**provider, "history": [{**series, "plan": "prolite"} for series in raw_history]}]}, "wire": wire}
 
 
 class StoreTests(unittest.TestCase):
@@ -135,6 +135,39 @@ class StoreTests(unittest.TestCase):
 		self.assertEqual([(h["account"], h["window"], h["t"]) for h in provider["history"]],
 			[("7ad3ca", "five_hour", [NOW - 100]), ("7ad3ca", "weekly", [NOW - 100]), ("7c202b", "weekly", [NOW - 50])])
 
+	def test_removing_a_seat_ends_its_history_without_rewriting_the_pool(self):
+		kept = account("live01", NOW - 900, [window("weekly", 20)], plan="team")
+		seat = account("gone01", NOW - 900, [window("weekly", 10)], plan="prolite")
+		self.store.record(codex(kept, seat), checked_at=NOW - 900)
+		self.store.record(codex(error="pool_unreadable"), checked_at=NOW - 800)
+		self.store.record(codex(kept, account("gone01", None, [], error="timeout")), checked_at=NOW - 700)
+		self.assertEqual(len(limits.limits_payload(self.store, hours=1, now=NOW)["providers"][0]["accounts"]), 2)
+		self.store.record(codex(kept), checked_at=NOW - 600)
+		self.store.record(codex(kept), checked_at=NOW - 300)
+		(provider,) = limits.limits_payload(self.store, hours=1, now=NOW)["providers"]
+		self.assertEqual([a["id"] for a in provider["accounts"]], ["live01"])
+		(gone,) = [h for h in provider["history"] if h["account"] == "gone01"]
+		self.assertEqual((gone["plan"], gone["remaining_percent"], gone["ended_at"]), ("prolite", [90], NOW - 600))
+		self.store.record(codex(error="logged_out"), checked_at=NOW)
+		(provider,) = limits.limits_payload(self.store, hours=1, now=NOW)["providers"]
+		self.assertEqual((provider["auth"], provider["accounts"]), ("logged_out", []))
+
+	def test_removal_just_inside_the_chart_keeps_the_balance_at_its_left_edge(self):
+		self.store.record(codex(account("gone01", NOW - 3700, [window("weekly", 89)], plan="prolite")), checked_at=NOW - 3700)
+		self.store.record(codex(account("live01", NOW - 3500, [window("weekly", 20)])), checked_at=NOW - 3500)
+		(provider,) = limits.limits_payload(self.store, hours=1, now=NOW)["providers"]
+		self.assertEqual([(h["t"], h["remaining_percent"], h["ended_at"]) for h in provider["history"] if h["account"] == "gone01"],
+			[([NOW - 3700], [11], NOW - 3500)])
+		(later,) = limits.limits_payload(self.store, hours=1, now=NOW + 300)["providers"]
+		self.assertEqual([h["account"] for h in later["history"] if h["account"] == "gone01"], [])
+
+	def test_history_tracks_plan_changes_and_windows_that_disappear_then_return(self):
+		for offset, plan, key in [(900, "prolite", "weekly"), (600, "team", "weekly"), (300, "free", "w2592000"), (0, "team", "weekly")]:
+			self.store.record(codex(account("seat01", NOW - offset, [window(key, 10)], plan=plan)), checked_at=NOW - offset)
+		(provider,) = limits.limits_payload(self.store, hours=1, now=NOW)["providers"]
+		self.assertEqual([(h["plan"], h["t"], h.get("ended_at")) for h in provider["history"] if h["window"] == "weekly"], [
+			("prolite", [NOW - 900], NOW - 600), ("team", [NOW - 600], NOW - 300), ("team", [NOW], None)])
+
 	def test_model_scoped_windows_keep_model(self):
 		self.store.record([{"provider": "anthropic", "error": None, "accounts": [account("a1b2c3", NOW - 10, [
 			window("weekly", 20.0, None, "Current week"), window("weekly:opus", 90.0, None, "Opus week", scope="model", model="opus"),
@@ -154,7 +187,7 @@ class StoreTests(unittest.TestCase):
 		self.assertIsNone(acct["banked_resets"])
 		self.assertEqual(acct["windows"], [{"key": "w3600", "label": None, "window_seconds": None, "scope": "account", "model": None,
 			"used_percent": None, "remaining_percent": None, "resets_at": None}])
-		self.assertEqual(provider["history"], [{"account": "7ad3ca", "window": "w3600", "t": [NOW - 10], "remaining_percent": [None], "resets_at": [None]}])
+		self.assertEqual(provider["history"], [{"account": "7ad3ca", "window": "w3600", "plan": None, "t": [NOW - 10], "remaining_percent": [None], "resets_at": [None]}])
 
 	def test_history_is_compacted_and_rounded_for_the_wire(self):
 		fixture = compaction_fixture(self.store)
@@ -177,8 +210,10 @@ class StoreTests(unittest.TestCase):
 		self.store.record(codex(*seats), checked_at=NOW)
 		(provider,) = limits.limits_payload(self.store, hours=1, now=NOW)["providers"]
 		self.assertEqual(provider["history"], [
-			{"account": "7ad3ca", "window": "five_hour", "t": [NOW - 3, NOW], "remaining_percent": [None, None], "resets_at": [None, None]},
-			{"account": "7ad3ca", "window": "weekly", "t": [NOW - 3, NOW - 1, NOW, NOW], "remaining_percent": [87.7] * 4, "resets_at": [None, None, reset, reset]},
+			{"account": "7ad3ca", "window": "five_hour", "plan": "Pro", "ended_at": NOW, "t": [NOW - 3, NOW - 1], "remaining_percent": [None, None], "resets_at": [None, None]},
+			{"account": "7ad3ca", "window": "five_hour", "plan": "team", "t": [NOW], "remaining_percent": [None], "resets_at": [None]},
+			{"account": "7ad3ca", "window": "weekly", "plan": "Pro", "ended_at": NOW, "t": [NOW - 3, NOW - 1], "remaining_percent": [87.7] * 2, "resets_at": [None, None]},
+			{"account": "7ad3ca", "window": "weekly", "plan": "team", "t": [NOW, NOW], "remaining_percent": [87.7] * 2, "resets_at": [reset, reset]},
 		])
 		(acct,) = provider["accounts"]
 		self.assertEqual((acct["plan"], acct["banked_resets"], acct["error"]), ("team", 1, "refresh_failed"))
@@ -196,7 +231,7 @@ class StoreTests(unittest.TestCase):
 			self.store.record(codex(account("7ad3ca", NOW - offset, [window("weekly", used, NOW + 100)])), checked_at=NOW - offset)
 		payload = limits.limits_payload(self.store, hours=1, now=NOW, sampler_status={"interval_s": 300, "started_at": 1.0, "last_run_at": 2.0, "last_error": None, "secret": "x"})
 		(provider,) = payload["providers"]
-		self.assertEqual([h["t"] for h in provider["history"]], [[NOW - 1800]])
+		self.assertEqual([h["t"] for h in provider["history"]], [[NOW - 7200, NOW - 1800]], "include the account balance in effect at the left edge")
 		self.assertEqual(provider["accounts"][0]["windows"][0]["used_percent"], 20.0)
 		self.assertTrue(provider["accounts"][0]["stale"])
 		self.assertEqual(payload["sampler"], {"interval_s": 300.0, "started_at": 1.0, "last_run_at": 2.0, "last_error": None, "last_collect_at": None, "next_collect_at": None})
@@ -237,7 +272,8 @@ class StoreTests(unittest.TestCase):
 		self.store.record(codex(account("gone01", NOW - 11 * 86400, [window("weekly", 30.0, NOW - 3600), window("five_hour", 3.0, NOW - 9 * 86400)], label="Old seat")), checked_at=NOW - 11 * 86400)
 		self.store.record(codex(account("gone01", NOW - 11 * 86400, [window("weekly", 30.0, NOW - 3600)], label="Renamed seat", error="refresh_failed")), checked_at=NOW - 10 * 86400)
 		self.store.record(codex(account("dead01", None, [], error="refresh_failed")), checked_at=NOW - 11.5 * 86400)
-		self.store.record(codex(account("live01", NOW - 30, [window("weekly", 99.0, NOW + 1000)]), account("live02", NOW - 30, [window("weekly", 51.0, NOW + 2000)], error="refresh_failed")), checked_at=NOW - 30)
+		self.store.record(codex(account("live01", NOW - 30, [window("weekly", 99.0, NOW + 1000)]), account("live02", NOW - 30, [window("weekly", 51.0, NOW + 2000)], error="refresh_failed"),
+			account("gone01", None, [], error="refresh_failed"), account("dead01", None, [], error="refresh_failed")), checked_at=NOW - 30)
 		full, payload = self.store.read_rows, self.store.read_payload
 		for hours in (1, 6, 24, 168):
 			with self.subTest(hours=hours):

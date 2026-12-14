@@ -3622,7 +3622,8 @@ export function limitHistoryRows(history) {
   for (const item of Array.isArray(history) ? history : []) {
     if (!item || typeof item.account !== 'string' || typeof item.window !== 'string' || !Array.isArray(item.t)) continue;
     const values = Array.isArray(item.remaining_percent) ? item.remaining_percent : [], resets = Array.isArray(item.resets_at) ? item.resets_at : [];
-    item.t.forEach((t, index) => rows.push({ t, account: item.account, window: item.window, remaining_percent: values[index] ?? null, resets_at: resets[index] ?? null }));
+    item.t.forEach((t, index) => rows.push({ t, account: item.account, window: item.window, plan: item.plan, remaining_percent: values[index] ?? null, resets_at: resets[index] ?? null }));
+    if (Number.isFinite(item.ended_at)) rows.push({ t: item.ended_at, account: item.account, window: item.window, ended: true });
   }
   return rows.sort((a, b) => a.t - b.t || a.account.localeCompare(b.account) || (a.window < b.window ? -1 : a.window > b.window ? 1 : 0));
 }
@@ -3968,18 +3969,19 @@ export function unitTicks(capacity) {
   return [...ticks, top];
 }
 export function limitSamples(accounts, history, windowKey, provider = null) {
-  // The history wire format has no plan per sample, so historical weights use the account’s latest plan.
-  const weights = new Map();
-  for (const account of accounts || []) if (account && typeof account.id === 'string') weights.set(account.id, planWeight(provider, account.plan, windowKey));
+  const plans = new Map((accounts || []).map(account => [account.id, account.plan])), weights = new Map();
   const samples = [], latest = new Map();
-  const add = (t, account, remaining, resetsAt) => {
+  const add = (t, account, remaining, resetsAt, plan = plans.get(account)) => {
+    if (!weights.has(plan)) weights.set(plan, planWeight(provider, plan, windowKey));
+    const weight = weights.get(plan);
     const value = clamp(remaining, 0, 100);
-    samples.push({ t, account, value, units: value * (weights.get(account) ?? planWeight(provider, undefined, windowKey)) / 100, resets_at: finiteOrNull(resetsAt) });
+    samples.push({ t, account, value, plan, weight, units: value * weight / 100, resets_at: finiteOrNull(resetsAt) });
     latest.set(account, Math.max(latest.get(account) ?? -Infinity, t));
   };
   for (const item of history || []) {
-    if (item?.window !== windowKey || typeof item.account !== 'string' || !Number.isFinite(item.t) || !Number.isFinite(item.remaining_percent)) continue;
-    add(item.t, item.account, item.remaining_percent, item.resets_at);
+    if (item?.window !== windowKey || typeof item.account !== 'string' || !Number.isFinite(item.t)) continue;
+    if (item.ended) samples.push(item);
+    else if (Number.isFinite(item.remaining_percent)) add(item.t, item.account, item.remaining_percent, item.resets_at, item.plan);
   }
   // The latest account snapshot is not bounded by the history lookback.
   for (const account of accounts || []) {
@@ -4002,11 +4004,12 @@ function poolOrderedSamples(sorted) {
   const last = new Map(), points = [];
   // Resum the current readings to avoid floating-point drift from incremental updates.
   sorted.forEach((sample, index) => {
-    last.set(sample.account, sampleUnits(sample));
+    if (sample.ended) last.delete(sample.account);
+    else last.set(sample.account, sample);
     if (sorted[index + 1]?.t === sample.t) return;
-    let value = 0;
-    for (const item of last.values()) value += item;
-    points.push({ t: sample.t, value, count: last.size });
+    let value = 0, capacity = 0;
+    for (const item of last.values()) { value += sampleUnits(item); capacity += item.weight ?? 0; }
+    points.push({ t: sample.t, value, capacity, count: last.size });
   });
   return points;
 }
@@ -4014,7 +4017,8 @@ function poolOrderedSamples(sorted) {
 export function drainStats(samples, now, lookbackS = 12 * HOUR_S) {
   const from = now - lookbackS, groups = new Map(), before = new Map();
   for (const sample of samples) {
-    if (!(sample.value > 0)) continue;
+    // Unweighted readings cannot establish how long we measured consumption in units.
+    if (!sample.ended && (sample.weight === 0 || !(sample.value > 0))) continue;
     if (sample.t < from) { if (!(before.get(sample.account)?.t > sample.t)) before.set(sample.account, sample); continue; }
     if (sample.t <= now) { if (!groups.has(sample.account)) groups.set(sample.account, []); groups.get(sample.account).push(sample); }
   }
@@ -4025,13 +4029,13 @@ export function drainStats(samples, now, lookbackS = 12 * HOUR_S) {
     list.sort((a, b) => a.t - b.t);
     // The backend keeps only both ends of an unchanged run; without the straddling pair, coverage would start late.
     const held = before.get(account);
-    if (held && list[0].t > from) {
+    if (held && !held.ended && !list[0].ended && list[0].t > from) {
       first = Math.min(first, from); last = Math.max(last, list[0].t); pairs++;
       if (!restarted(held, list[0])) consumed += (sampleUnits(held) - sampleUnits(list[0])) * (list[0].t - from) / (list[0].t - held.t);
     }
     for (let index = 1; index < list.length; index++) {
       const earlier = list[index - 1], later = list[index];
-      if (later.t <= earlier.t) continue;
+      if (earlier.ended || later.ended || later.t <= earlier.t) continue;
       first = Math.min(first, earlier.t); last = Math.max(last, later.t); pairs++;
       if (!restarted(earlier, later)) consumed += sampleUnits(earlier) - sampleUnits(later);
     }
@@ -4076,7 +4080,10 @@ export function projectPool(accounts, history, windowKey, now, horizonS, options
   const provider = options.provider ?? null;
   const samples = options.samples ?? limitSamples(accounts, history, windowKey, provider);
   const latest = new Map();
-  for (const sample of samples) if (sample.t <= now) latest.set(sample.account, sample);
+  for (const sample of samples) if (sample.t <= now) {
+    if (sample.ended) latest.delete(sample.account);
+    else latest.set(sample.account, sample);
+  }
   const state = [], unknownAccounts = [];
   for (const account of accounts || []) {
     const win = account?.windows?.find(entry => entry?.key === windowKey), sample = latest.get(account?.id);
@@ -4159,12 +4166,13 @@ function pastResetsFromOrderedSamples(accounts, samples, from, to, provider, poo
   const info = new Map((accounts || []).map((account, index) => [account.id, { label: account.label || account.id, plan_label: planLabel(provider, account.plan), priority: Number.isFinite(account.priority) ? account.priority : Infinity, index }]));
   const previous = new Map(), steps = [];
   for (const sample of samples) {
+    if (sample.ended) { previous.delete(sample.account); continue; }
     const before = previous.get(sample.account);
     previous.set(sample.account, sample);
     if (!before || sample.t <= from || sample.t > to) continue;
     const restarted = sample.value > before.value || sample.resets_at !== null && before.resets_at !== null && sample.resets_at > before.resets_at + 60;
     const gain = sampleUnits(sample) - sampleUnits(before);
-    if (restarted && gain > 1e-9) steps.push({ t: sample.t, account: sample.account, gain, reset_at: before.resets_at !== null && before.resets_at <= sample.t ? before.resets_at : sample.t });
+    if (restarted && gain > 1e-9) steps.push({ t: sample.t, account: sample.account, plan: sample.plan, gain, reset_at: before.resets_at !== null && before.resets_at <= sample.t ? before.resets_at : sample.t });
   }
   // Both series are time-ordered, so a shared cursor avoids searching the full history for every reset.
   let cursor = 0, level = 0;
@@ -4173,7 +4181,7 @@ function pastResetsFromOrderedSamples(accounts, samples, from, to, provider, poo
   return resetGroups(steps, 0).map(group => {
     const ordered = [...group.items].sort((a, b) => rank(a.account).priority - rank(b.account).priority || rank(a.account).index - rank(b.account).index);
     let top = levelAt(group.t) - ordered.reduce((sum, item) => sum + item.gain, 0);
-    return { t: group.t, accounts: ordered.map(item => { const base = top; top += item.gain; return { id: item.account, label: info.get(item.account)?.label ?? item.account, plan_label: info.get(item.account)?.plan_label ?? null, reset_at: item.reset_at, base, top, gain: item.gain }; }) };
+    return { t: group.t, accounts: ordered.map(item => { const base = top; top += item.gain; return { id: item.account, label: info.get(item.account)?.label ?? item.account, plan_label: item.plan === undefined ? info.get(item.account)?.plan_label ?? null : planLabel(provider, item.plan), reset_at: item.reset_at, base, top, gain: item.gain }; }) };
   });
 }
 export function bankedFlags(accounts, from, to) {
@@ -4206,12 +4214,13 @@ export function lostSeverity(lost, capacity) {
 export function limitsVerdict(provider, prefs, now) {
   const result = { status: 'unknown', severity: null, window: null, remaining: null, capacity: null, remaining_pct: null, lost: 0, lost_pct: 0, missing: 0, blocked_s: 0, empty_at: null, next_reset_at: null, last_loss_at: null };
   if (!provider || provider.auth === 'logged_out') return result;
-  const windows = windowCatalog(provider);
+  // Historical windows remain selectable on the chart, but cannot supply the live verdict.
+  const windows = windowCatalog({ accounts: provider.accounts });
   const selected = windows.find(item => item.key === 'weekly') || windows.find(item => item.key === prefs?.window) || windows[0];
   if (!selected) return result;
   const lookback = LOOKBACK_STOPS.includes(prefs?.lookback) ? prefs.lookback : USAGE_DEFAULTS.lookback;
   const projection = projectPool(provider.accounts, provider.history, selected.key, now, VERDICT_DAYS * DAY_S, { lookbackS: lookback * HOUR_S, provider: provider.provider });
-  Object.assign(result, { window: selected.key, next_reset_at: projection.nextReset?.t ?? null });
+  Object.assign(result, { window: selected.key, windowLabel: selected.key === 'weekly' ? 'Weekly' : selected.label, next_reset_at: projection.nextReset?.t ?? null });
   if (!projection.capacity) return result;
   Object.assign(result, { remaining: projection.current, capacity: projection.capacity, remaining_pct: projection.current / projection.capacity * 100 });
   const read = (provider.accounts || []).filter(account => Number.isFinite(account.fetched_at));
@@ -4771,7 +4780,7 @@ const rateShort = rate => rate === null ? 'no drain data' : `~${rateNumber(rate)
 const VERDICT_ICONS = { short: ['ArrowBarToDownTouching', '⤓'], waste: ['ClockX', '⌛'], unknown: ['AlertTriangle', '⚠'] };
 const verdictIcon = verdict => Object.hasOwn(VERDICT_ICONS, verdict?.status) ? h('span', { className: 'su-verdict-icon', 'aria-hidden': true, 'data-verdict-icon': verdict.status, 'data-severity': verdict.severity ?? undefined }, icon(...VERDICT_ICONS[verdict.status])) : null;
 function VerdictLine({ verdict, now, windowKey }) {
-  const prefix = verdict.window && verdict.window !== windowKey ? 'Weekly: ' : '';
+  const prefix = verdict.window && verdict.window !== windowKey ? `${verdict.windowLabel}: ` : '';
   return h('p', { className: 'su-verdict', 'data-status': verdict.status, 'data-severity': verdict.severity ?? undefined, 'data-window': verdict.window ?? undefined, role: 'status' }, verdictIcon(verdict), h('span', null, prefix + verdictText(verdict, now)));
 }
 const tipLabel = lines => h('span', { style: { display: 'block', textAlign: 'left' } }, lines.map((line, index) => h('span', { key: index, style: { display: 'block' } }, line)));
@@ -4845,10 +4854,11 @@ function ChartMarks({ waste, resets, past, flags, xPct, start, end, cap, now }) 
     return () => observer.disconnect();
   }, [signature, start, end]);
   if (!waste.length && !resets.length && !past.length && !flags.length) return null;
-  const yPct = value => clamp(value / cap * 100, 0, 100);
+  // During a zoom the wider drawing can still contain levels above the target scale.
+  const yPct = value => value / cap * 100;
   const group = (kind, item, lines) => h('div', { key: `${kind}${item.t}`, className: 'su-reset', 'data-kind': kind, 'data-t': Math.round(item.t), style: { left: `${xPct(item.t)}%` } },
     item.accounts.map(account => h(ResetMark, { key: account.id, item: account, kind, yPct, lines: lines(account, now) })));
-  return h('div', { className: 'su-marks', ref: layer },
+  const levels = h('div', { className: 'su-levels' },
     past.map(item => group('past', item, pastResetLines)),
     resets.map(item => group('projected', item, resetMarkLines)),
     waste.map(mark => {
@@ -4861,7 +4871,8 @@ function ChartMarks({ waste, resets, past, flags, xPct, start, end, cap, now }) 
         h('svg', { className: 'su-waste-arrow', 'data-end': 'top', viewBox: '0 0 8 6', 'aria-hidden': true }, h('path', { d: 'M0.5,6 L4,0 L7.5,6 Z' })),
         h('svg', { className: 'su-waste-arrow', 'data-end': 'bottom', viewBox: '0 0 8 6', 'aria-hidden': true }, h('path', { d: 'M0.5,0 L4,6 L7.5,0 Z' })),
         h('span', { className: 'su-waste-text', 'data-side': 'right', 'aria-hidden': true }, `${unitsText(mark.lost)} lost`)));
-    }),
+    }));
+  return h('div', { className: 'su-marks', ref: layer }, levels,
     flags.map(flag => h(BankedFlag, { key: Math.floor(flag.t / 60), flag, xPct, now })));
 }
 function AxisRangeControl({ side, hours, stops, onChange }) {
@@ -4894,7 +4905,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
   const plot = grid.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg'), span = drawn.end - drawn.start;
   if (!svg || typeof frame !== 'function' || !(span > 0) || !(from.end > from.start) || !(to.end > to.start)) return null;
   const width = plot.getBoundingClientRect().width;
-  const gliders = [...grid.querySelectorAll('.su-plot > .su-now, .su-plot > .su-empty-dot, .su-marks > *, .su-xaxis > span, .su-measures > .su-lookback-anchor')]
+  const gliders = [...grid.querySelectorAll('.su-plot > .su-now, .su-plot > .su-empty-dot, .su-levels > *, .su-flag, .su-xaxis > span, .su-measures > .su-lookback-anchor')]
     .map(node => ({ node, share: parseFloat(node.style.left) / 100 })).filter(item => Number.isFinite(item.share));
   const at = (share, start, end) => (drawn.start + share * span - start) / (end - start);
   // Measurement bounds at 0% or 100% are viewport edges, not timestamps to remap during the glide.
@@ -4906,11 +4917,14 @@ function glideRange(grid, from, to, drawn, onEnd) {
   }) : [];
   const gridlines = [...svg.querySelectorAll(':scope > line.su-grid')];
   const setLeft = gridEdge(gridlines, 'x1'), setRight = gridEdge(gridlines, 'x2');
+  // Only one frame loop can own the viewBox when both axes change together.
+  const scale = from.cap !== to.cap ? scaleViewport(grid, plot, svg, to.cap) : null;
   let shown = { ...from }, handle = 0, started = null, done = false;
-  const show = (start, end) => {
-    shown = { start, end };
+  const show = (start, end, cap) => {
+    shown = { start, end, cap };
     const left = (start - drawn.start) / span * VIEW_W, visible = (end - start) / span * VIEW_W;
-    svg.setAttribute('viewBox', `${left.toFixed(3)} 0 ${visible.toFixed(3)} ${VIEW_H}`);
+    if (scale) scale.show(cap, left.toFixed(3), visible.toFixed(3));
+    else svg.setAttribute('viewBox', `${left.toFixed(3)} 0 ${visible.toFixed(3)} ${VIEW_H}`);
     setLeft(Math.min(0, left).toFixed(3)); setRight(Math.max(VIEW_W, left + visible).toFixed(3));
     for (const { node, share } of gliders) node.style.translate = `${(at(share, start, end) - share) * width}px 0`;
     for (const item of spans) {
@@ -4927,6 +4941,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
   const settle = () => {
     if (done) return;
     done = true; handle = 0; shown = { ...to };
+    scale?.clear();
     svg.setAttribute('viewBox', `0 0 ${VIEW_W} ${VIEW_H}`);
     setLeft('0'); setRight(String(VIEW_W));
     for (const { node } of gliders) node.style.translate = '';
@@ -4938,29 +4953,31 @@ function glideRange(grid, from, to, drawn, onEnd) {
   const step = time => {
     started ??= time;
     const progress = Math.min(1, (time - started) / RANGE_MOTION_MS);
-    if (progress >= 1) { if (onEnd) { show(to.start, to.end); handle = 0; onEnd(); } else settle(); return; }
+    if (progress >= 1) { if (onEnd) { show(to.start, to.end, to.cap); handle = 0; onEnd(); } else settle(); return; }
     const eased = easeOutCubic(progress);
-    if (progress > 0) show(from.start + (to.start - from.start) * eased, from.end + (to.end - from.end) * eased);
+    if (progress > 0) show(from.start + (to.start - from.start) * eased, from.end + (to.end - from.end) * eased, scale ? from.cap + (to.cap - from.cap) * eased : to.cap);
     handle = frame(step);
   };
   grid.dataset.gliding = 'true';
-  show(from.start, from.end);
+  show(from.start, from.end, from.cap);
   handle = frame(step);
-  return { shown: () => shown, cancel: () => { if (handle) cancelFrame?.(handle); settle(); } };
+  return { shown: () => shown, active: () => !!handle, cancel: () => { if (handle) cancelFrame?.(handle); settle(); } };
 }
 // The chart is already drawn on the new scale; the viewBox opens on the old y range and eases to the new one, so curves keep their stroke and tick labels follow their gridlines.
-function glideScale(chart, from, to) {
-  const frame = globalThis.requestAnimationFrame, cancelFrame = globalThis.cancelAnimationFrame;
-  const plot = chart.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg');
-  if (!svg || typeof frame !== 'function') return null;
+function scaleViewport(chart, plot, svg, to) {
   const height = plot.getBoundingClientRect().height, days = [...svg.querySelectorAll(':scope > line.su-day-grid')];
   const setTop = gridEdge(days, 'y1');
   const ticks = [...chart.querySelectorAll('.su-yaxis > span')].map(node => ({ node, tick: Number(node.dataset.tick) })).filter(item => item.tick > 0);
-  let shown = from, handle = 0, started = null, done = false;
-  const show = max => {
-    shown = max;
+  const levels = plot.querySelector('.su-levels');
+  chart.dataset.zooming = 'true';
+  const show = (max, left = 0, width = VIEW_W) => {
     const visible = VIEW_H * max / to, top = VIEW_H - visible;
-    svg.setAttribute('viewBox', `0 ${top} ${VIEW_W} ${visible}`);
+    svg.setAttribute('viewBox', `${left} ${top} ${width} ${visible}`);
+    // Resize the positioning layer, not the glyphs. Expiry flags stay above the plot.
+    if (levels) {
+      levels.style.height = `${100 * to / max}%`;
+      levels.style.clipPath = `inset(calc(${100 * (1 - max / to)}% - 6px) 0 -10px)`;
+    }
     setTop(String(Math.min(0, top)));
     for (const { node, tick } of ticks) {
       const share = tick / max;
@@ -4968,23 +4985,34 @@ function glideScale(chart, from, to) {
       node.style.opacity = share > 1 ? String(clamp((1.1 - share) / 0.1, 0, 1)) : '';
     }
   };
+  const clear = () => {
+    if (levels) { levels.style.height = ''; levels.style.clipPath = ''; }
+    setTop('0');
+    for (const { node } of ticks) { node.style.translate = ''; node.style.opacity = ''; }
+    delete chart.dataset.zooming;
+  };
+  return { show, clear };
+}
+function glideScale(chart, from, to) {
+  const frame = globalThis.requestAnimationFrame, cancelFrame = globalThis.cancelAnimationFrame;
+  const plot = chart.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg');
+  if (!svg || typeof frame !== 'function') return null;
+  const scale = scaleViewport(chart, plot, svg, to);
+  let shown = from, handle = 0, started = null, done = false;
   const settle = () => {
     if (done) return;
     done = true; handle = 0; shown = to;
     svg.setAttribute('viewBox', `0 0 ${VIEW_W} ${VIEW_H}`);
-    setTop('0');
-    for (const { node } of ticks) { node.style.translate = ''; node.style.opacity = ''; }
-    delete chart.dataset.zooming;
+    scale.clear();
   };
   const step = time => {
     started ??= time;
     const progress = Math.min(1, (time - started) / RANGE_MOTION_MS);
     if (progress >= 1) { settle(); return; }
-    if (progress > 0) show(from + (to - from) * easeOutCubic(progress));
+    if (progress > 0) { shown = from + (to - from) * easeOutCubic(progress); scale.show(shown); }
     handle = frame(step);
   };
-  chart.dataset.zooming = 'true';
-  show(from);
+  scale.show(from);
   handle = frame(step);
   return { shown: () => shown, cancel: () => { if (handle) cancelFrame?.(handle); settle(); } };
 }
@@ -5040,24 +5068,33 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
   const past = useMemo(() => poolOrderedSamples(samples), [samples]);
   const projection = useMemo(() => projectPool(provider.accounts, provider.history, windowKey, now, horizonS, { lookbackS, provider: providerId, samples }), [provider, windowKey, now, horizonS, lookbackS, providerId, samples]);
   const start = now - view.past, end = now + view.future, targetStart = now - target.past, targetEnd = now + target.future;
+  // Scale to the destination even when the time glide temporarily holds a wider drawing.
+  const cap = useMemo(() => {
+    let max = projection.capacity, initial = 0;
+    for (const point of past) {
+      if (point.t <= targetStart) initial = point.capacity;
+      else if (point.t <= now) max = Math.max(max, point.capacity);
+    }
+    return Math.max(max, initial) || BASE_PLAN_UNITS;
+  }, [past, projection.capacity, targetStart, now]);
   useLayoutEffect(() => {
     const record = glide.current, last = record.last, running = record.run, node = grid.current;
-    const from = running ? running.shown() : last && { start: last.start, end: last.end };
+    const moving = running?.active(), from = moving ? running.shown() : last;
     if (running) { running.cancel(); record.run = null; }
-    record.last = { start: targetStart, end: targetEnd, windowKey, key: targetKey };
-    if (node && last && last.windowKey === windowKey && last.key !== targetKey && !reducedMotion()) {
+    record.last = { start: targetStart, end: targetEnd, windowKey, key: targetKey, cap };
+    if (node && last && last.windowKey === windowKey && (moving || last.key !== targetKey || last.cap !== cap) && canGlide()) {
       const key = targetKey, final = { key, windowKey, ...target };
-      record.run = glideRange(node, from, { start: targetStart, end: targetEnd }, { start, end }, held ? () => setDrawn(current => current.key === key ? final : current) : null);
+      const origin = !moving && last.key === targetKey ? { ...record.last, cap: last.cap } : from;
+      record.run = glideRange(node, origin, record.last, { start, end }, held ? () => setDrawn(current => current.key === key ? final : current) : null);
     }
     if (!record.run && held) setDrawn({ key: targetKey, windowKey, ...target });
-  }, [start, end, targetStart, targetEnd, windowKey, targetKey]);
+  }, [start, end, targetStart, targetEnd, windowKey, targetKey, cap]);
   useEffect(() => () => glide.current.run?.cancel(), []);
   const waste = useMemo(() => wasteMarks(projection).filter(mark => mark.t > now && mark.t < end), [projection, now, end]);
   const resets = useMemo(() => resetMarkers(projection, now, end), [projection, now, end]);
   const pastResets = useMemo(() => pastResetsFromOrderedSamples(provider.accounts, samples, start, now, providerId, past), [provider, samples, start, now, providerId, past]);
   const flags = useMemo(() => bankedFlags(provider.accounts, now, end), [provider, now, end]);
-  // An older reading can exceed today’s capacity after a plan change.
-  const cap = useMemo(() => past.reduce((max, point) => Math.max(max, point.value), projection.capacity || BASE_PLAN_UNITS), [past, projection.capacity]);
+
   const ticks = unitTicks(cap);
   const axis = useMemo(() => { const midnights = localMidnights(start, end), times = timeAxisTicks(start, end, undefined, 10, midnights); return { ...times, labels: axisLabels(times.times, undefined, times.resolution), midnights }; }, [start, end]);
   // A new averaging period changes the projection, not the history on the drawn axes.
@@ -5106,7 +5143,7 @@ function PooledLimitChart({ provider, windowKey, now, verdict, range, lookback, 
     verdict ? h(VerdictLine, { verdict, now, windowKey }) : null,
     h('div', { className: 'su-limits-grid', ref: grid },
       // The zero tick label would overlap the past-range control; keep only its gridline.
-      h('div', { className: 'su-yaxis su-yaxis-tall', 'aria-hidden': true }, ticks.filter(tick => tick > 0).map(tick => h('span', { key: tick, style: { bottom: `${tick / cap * 100}%` } }, unitsText(tick)))),
+      h('div', { className: 'su-yaxis su-yaxis-tall', 'aria-hidden': true }, ticks.filter(tick => tick > 0).map(tick => h('span', { key: tick, 'data-tick': tick, style: { bottom: `${tick / cap * 100}%` } }, unitsText(tick)))),
       h(LimitPlot, { start, end, now, nowPct, cap, pastAt, projectedAt },
         h('svg', { viewBox: `0 0 ${VIEW_W} ${VIEW_H}`, preserveAspectRatio: 'none', 'aria-hidden': true },
           axis.midnights.map(t => h('line', { key: `d${t}`, className: 'su-day-grid', x1: x(t), x2: x(t), y1: 0, y2: VIEW_H })),
@@ -5476,6 +5513,8 @@ ${SEGMENTED_FALLBACK_CSS}
 .su-verdict-icon[data-severity=caution]{color:var(--ui-yellow,#c08532)}.su-verdict-icon[data-severity=medium]{color:var(--ui-orange,#db704b)}.su-verdict-icon[data-severity=high]{color:var(--dt-destructive,#cf2d56)}
 .su-assumed{font-style:italic}
 .su-marks{position:absolute;inset:0;pointer-events:none}
+.su-levels{position:absolute;inset:auto 0 0;height:100%}
+.su-limits-grid[data-zooming] .su-plot>svg{overflow:hidden}
 /* Same neutral as the Now line: the provider colour already fills the chart, and orange would read as a severity. */
 .su-waste{position:absolute;width:0;color:var(--ui-text-secondary);pointer-events:auto}
 /* A transparent strip wider than the 1px line gives the tooltip a usable hover target. */

@@ -2459,6 +2459,29 @@ async function rangeGlideSection() {
   check('During the glide the Now line stays on the SVG\'s time mapping within 1.5px, with the plot clipped at its sides', samples.length > 0 && samples.every(item => item.offset <= 1.5 && item.clip === 'clip'));
   check('During the glide the time-to-empty arrow keeps starting on the Now line within 1.5px', samples.some(item => item.measure !== null) && samples.every(item => item.measure === null || item.measure <= 1.5));
   check('After the glide the Now line is back on the plot mapping and the plot no longer clips', result.nowAt <= 0.5 && result.clip === 'visible', result);
+  // A late history response raises the scale without changing the current pool. Zooming into the last day then changes both axes.
+  await glide.evaluate(async () => {
+    const harness = window.hermesT3SidebarHarness, data = harness.syntheticUsageLimits(168, 'mixed'), now = data.generated_at;
+    data.providers[0].history.push({ account: 'former', plan: 'prolite', window: 'weekly', t: [now - 3 * 86400], remaining_percent: [50], ended_at: now - 2 * 86400 });
+    harness.control.usageLimits = data; await harness.queryClient.refetchQueries();
+  });
+  const vertical = `(() => {
+    const grid = document.querySelector('${CODEX} .su-limits-grid');
+    if (!grid.dataset.zooming) return null;
+    const plot = grid.querySelector('.su-plot'), box = plot.getBoundingClientRect(), svg = plot.querySelector(':scope > svg');
+    const [, top, width, height] = svg.getAttribute('viewBox').split(' ').map(Number), cap = Number(plot.dataset.cap) * height / 100;
+    const at = units => box.bottom - Number(units) / cap * box.height;
+    const tick = grid.querySelector('.su-yaxis [data-tick="100"]').getBoundingClientRect();
+    const reset = grid.querySelector('.su-reset[data-kind=projected] .su-reset-mark'), dot = reset.querySelector('.su-reset-dot').getBoundingClientRect();
+    const waste = grid.querySelector('.su-waste'), loss = waste.getBoundingClientRect();
+    return { cap, width, error: Math.max(Math.abs(top + height - 100), Math.abs((tick.top + tick.bottom) / 2 - at(100)),
+      Math.abs((dot.top + dot.bottom) / 2 - at(reset.dataset.top)), Math.abs(loss.top - at(waste.dataset.before)), Math.abs(loss.bottom - at(waste.dataset.before - waste.dataset.lost))) };
+  })()`;
+  const larger = await stepFrames(glide, vertical, `document.querySelector('${CODEX} .su-plot').dataset.cap === '220'`);
+  await glide.locator(`${CODEX} .su-axis-range[data-side=past] [data-direction=right]`).dispatchEvent('click');
+  const smaller = await stepFrames(glide, vertical, `document.querySelector('${CODEX} .su-plot').dataset.cap === '120'`);
+  check('Limits zooms vertically on new capacity, then zooms back while narrowing the time range', larger.length >= 5 && smaller.length >= 5 && larger[0].cap < 130 && larger.at(-1).cap > 210 && smaller[0].cap > 210 && smaller.at(-1).cap < 130 && smaller.at(-1).width < smaller[0].width, { larger, smaller });
+  check('Tick labels, reset dots and both ends of the loss arrow follow the SVG scale within 1px', [...larger, ...smaller].every(item => item.error <= 1), { larger, smaller });
   await glide.close();
 }
 

@@ -82,7 +82,7 @@ test('compacted history gives the same drain rates, pooled line, past resets, pr
     { id: '7ad3ca', plan: 'prolite', priority: 0, fetched_at: now - 599.6, windows: [{ key: 'weekly', remaining_percent: 66.667, resets_at: now + 7200.2 }, { key: 'five_hour', remaining_percent: 50, resets_at: now + H }] },
     { id: '7c202b', plan: 'prolite', priority: 1, fetched_at: now - 450, windows: [{ key: 'weekly', remaining_percent: 70, resets_at: now + 7200 }] }
   ];
-  const readings = (account, window, offsets, remaining_percent, resets) => ({ account, window, t: offsets.map(offset => now + offset), remaining_percent, resets_at: resets.map(offset => now + offset) });
+  const readings = (account, window, offsets, remaining_percent, resets) => ({ account, window, plan: 'prolite', t: offsets.map(offset => now + offset), remaining_percent, resets_at: resets.map(offset => now + offset) });
   const other = readings('7c202b', 'weekly', [-2850, -1650, -450], [80, 75, 70], Array(3).fill(7200));
   const all = [-3000, -2700, -2400, -2100, -1800, -1500, -1200, -900, -600];
   const raw = [readings('7ad3ca', 'five_hour', all, [60, 60, 60, 60, 60, 60, 50, 50, 50], Array(9).fill(H)),
@@ -120,11 +120,29 @@ test('compacted history gives the same drain rates, pooled line, past resets, pr
   assert.deepEqual([verdict.status, verdict.severity, verdict.remaining, verdict.capacity], ['waste', 'low', 136.667, 200]);
 });
 
+test('a smaller pool keeps the historical 220-unit scale without counting departures or plan changes as usage', () => {
+  const series = (account, plan, t, remaining_percent, ended_at) => ({ account, plan, window: 'weekly', t, remaining_percent, ended_at });
+  const accounts = [{ id: 'a', plan: 'prolite' }, { id: 'b', plan: 'team' }];
+  const history = usage.limitHistoryRows([
+    series('a', 'prolite', [100, 200, 400], [80, 75, 70]), series('b', 'team', [100, 400], [50, 50]),
+    series('gone', 'prolite', [100, 200], [90, 85], 300)
+  ]);
+  const samples = usage.limitSamples(accounts, history, 'weekly', 'openai-codex');
+  assert.deepEqual(usage.pooledHistory(samples).map(p => [p.t, p.value, p.capacity]), [[100, 180, 220], [200, 170, 220], [300, 85, 120], [400, 80, 120]]);
+  const projection = usage.projectPool(accounts, history, 'weekly', 400, H, codex);
+  assert.deepEqual([projection.current, projection.capacity, usage.drainStats(samples, 400).consumed], [80, 120, 15]);
+  const changed = usage.limitHistoryRows([series('a', 'team', [100], [50], 200), series('a', 'prolite', [200], [90], 300), series('a', 'team', [300], [50])]);
+  const switched = usage.limitSamples([{ id: 'a', plan: 'team' }], changed, 'weekly', 'openai-codex');
+  assert.deepEqual(usage.pooledHistory(switched).map(p => p.value), [10, 90, 10]);
+  assert.equal(usage.drainStats(switched, 400).consumed, 0);
+  assert.deepEqual(usage.pastResetMarkers(accounts, switched, 0, 400, 'openai-codex'), []);
+});
+
 test('limit history rows come from the compacted series, in time order', () => {
-  const series = [{ account: 'b', window: 'weekly', t: [10, 30], remaining_percent: [50, 49.5], resets_at: [100, null] }, { account: 'a', window: 'weekly', t: [10, 20], remaining_percent: [60, null], resets_at: [90, 90] }, { account: 5, window: 'weekly', t: [1] }, null];
+  const series = [{ account: 'b', window: 'weekly', plan: 'team', t: [10, 30], remaining_percent: [50, 49.5], resets_at: [100, null] }, { account: 'a', window: 'weekly', plan: null, t: [10, 20], remaining_percent: [60, null], resets_at: [90, 90] }, { account: 5, window: 'weekly', t: [1] }, null];
   assert.deepEqual(usage.limitHistoryRows(series), [
-    { t: 10, account: 'a', window: 'weekly', remaining_percent: 60, resets_at: 90 }, { t: 10, account: 'b', window: 'weekly', remaining_percent: 50, resets_at: 100 },
-    { t: 20, account: 'a', window: 'weekly', remaining_percent: null, resets_at: 90 }, { t: 30, account: 'b', window: 'weekly', remaining_percent: 49.5, resets_at: null }]);
+    { t: 10, account: 'a', window: 'weekly', plan: null, remaining_percent: 60, resets_at: 90 }, { t: 10, account: 'b', window: 'weekly', plan: 'team', remaining_percent: 50, resets_at: 100 },
+    { t: 20, account: 'a', window: 'weekly', plan: null, remaining_percent: null, resets_at: 90 }, { t: 30, account: 'b', window: 'weekly', plan: 'team', remaining_percent: 49.5, resets_at: null }]);
   assert.deepEqual(usage.limitHistoryRows([{ t: 20, account: 'a', window: 'weekly', remaining_percent: 1, resets_at: null }]), []);
   assert.deepEqual([usage.limitHistoryRows(null), usage.validUsageLimits({ providers: [{ provider: 'x', history: series }] }).providers[0].history.length], [[], 4]);
 });
@@ -150,6 +168,17 @@ test('drain rate pools consumption over the lookback and ignores reset jumps', (
   assert.equal(usage.drainStats(samples, now, H).rate, 10, 'one hour sees only the 100→90 drop after the reset');
   assert.equal(usage.drainRate(samples.slice(-1), now), null, 'a single reading has no rate');
   assert.equal(usage.drainRate([{ t: now - 300, account: 'a', value: 50, resets_at: null }, { t: now, account: 'a', value: 49, resets_at: null }], now), 12, 'two readings five minutes apart are enough: the rate uses whatever history exists');
+});
+
+test('an earlier unknown plan cannot extend the measured drain or supply a zero rate', () => {
+  const now = 12 * H;
+  const history = usage.limitHistoryRows([
+    { account: 'a', window: 'weekly', plan: null, t: [0, 10 * H], remaining_percent: [99, 95], ended_at: 11 * H },
+    { account: 'a', window: 'weekly', plan: 'prolite', t: [11 * H, now], remaining_percent: [92, 80] }
+  ]);
+  const samples = usage.limitSamples([{ id: 'a', plan: 'prolite' }], history, 'weekly', 'openai-codex');
+  assert.equal(usage.drainRate(samples, now), 12);
+  assert.equal(usage.drainRate(samples, 11 * H), null);
 });
 
 test('drain rate ignores readings at 0% remaining (Hermes reports Anthropic 1% used as 100%)', () => {
@@ -336,6 +365,20 @@ test('the verdict says short when the projection hits zero before a reset, using
   assert.ok(usage.limitsVerdict(steep, { ...usage.USAGE_DEFAULTS, lookback: 1 }, now).empty_at < usage.limitsVerdict(steep, usage.USAGE_DEFAULTS, now).empty_at, 'a steeper last hour moves the 1h-lookback verdict earlier');
   const now0 = usage.limitsVerdict(verdictProvider(now, { left: 0, perHour: 2 }), usage.USAGE_DEFAULTS, now);
   assert.match(usage.verdictText(now0, now), /^Out of quota now, 1d 0h before the next reset · missing ~\d+ units$/);
+});
+
+test('an ended weekly window stays inspectable without taking over the current verdict', async () => {
+  const now = Math.floor(Date.now() / 1000), provider = { provider: 'xai-oauth', label: 'xAI Grok',
+    accounts: [{ id: 'a', plan: 'super', fetched_at: now, windows: [{ key: 'w2592000', label: 'Usage pool', remaining_percent: 50 }] }],
+    history: [{ account: 'a', window: 'weekly', plan: 'super', t: [now - 3 * H], remaining_percent: [75], ended_at: now - H },
+      { account: 'a', window: 'w2592000', plan: 'super', t: [now - H, now], remaining_percent: [60, 50] }] };
+  mock.control.usageLimits = { generated_at: now, providers: [provider] };
+  const data = usage.validUsageLimits(mock.control.usageLimits).providers[0];
+  const verdict = usage.limitsVerdict(data, usage.USAGE_DEFAULTS, now);
+  assert.deepEqual([verdict.window, verdict.remaining, verdict.capacity], ['w2592000', 30, 60]);
+  plugin.register(mock.ctx); await render(limitsPage());
+  assert.equal($('.su-pooled').dataset.window, 'weekly');
+  assert.match($('.su-verdict').textContent, /^Usage pool: /);
 });
 
 test('the verdict is unknown without drain data, with stale readings or for a logged-out provider', () => {
@@ -1173,6 +1216,16 @@ test('a logged-out provider is a compact muted row after every chart', async () 
   assert.deepEqual($$('.su-provider-limits').map(node => node.dataset.provider), ['openai-codex', 'anthropic']);
 });
 
+test('the chart keeps the old scale while the headline and disclosure use only current accounts', async () => {
+  const now = Date.now() / 1000, provider = served(verdictProvider(now));
+  provider.history.push({ account: 'former', plan: 'prolite', window: 'weekly', t: [now - 6 * H], remaining_percent: [11], ended_at: now - H });
+  mock.control.usageLimits = { generated_at: now, providers: [provider] };
+  plugin.register(mock.ctx); await render(limitsPage());
+  assert.equal($('.su-pooled .su-plot').dataset.cap, '220');
+  assert.equal($('.su-capacity').textContent, '/ 120 units');
+  assert.equal($('.su-disclosure').getAttribute('aria-label'), 'Accounts (2)');
+});
+
 test('the Limits page shows the verdict and a waste measurement at each reset that discards quota', async () => {
   const now = Date.now() / 1000;
   mock.control.usageLimits = { generated_at: now, sampler: null, providers: [served(verdictProvider(now))] };
@@ -1401,6 +1454,40 @@ test('unfold arrows beside each end of the x axis set four page-wide ranges that
   assert.deepEqual([chart().dataset.window, chart().dataset.past, chart().dataset.future], ['five_hour', '24', '168']);
   await click(button('Weekly'));
   assert.deepEqual([chart().dataset.past, chart().dataset.future], ['720', '24']);
+});
+
+test('Limits zooms both axes together and reverses from the visible capacity without restarting at either endpoint', async t => {
+  let reduce = false;
+  const { frames, run } = fakeFrames(t, () => reduce), now = 1_800_000_000;
+  t.mock.method(Date, 'now', () => now * 1000);
+  const data = served(verdictProvider(now));
+  for (const series of data.history) {
+    series.t.unshift(now - 4 * D); series.remaining_percent.unshift(series.remaining_percent[0]); series.resets_at.unshift(series.resets_at[0]);
+  }
+  data.history.push({ account: 'former', plan: 'prolite', window: 'weekly', t: [now - 3 * D], remaining_percent: [50], ended_at: now - 2 * D });
+  mock.control.usageLimits = { generated_at: now, providers: [data] };
+  plugin.register(mock.ctx); await render(limitsPage());
+  const step = direction => click($(`.su-axis-range[data-side=past] [data-direction=${direction}]`));
+  const grid = $('.su-limits-grid'), plot = grid.querySelector('.su-plot'), svg = plot.querySelector(':scope > svg');
+  const shown = () => {
+    const [, top, width, height] = svg.getAttribute('viewBox').split(' ').map(Number);
+    assert.ok(Math.abs(top + height - 100) < 0.001, 'zero stays at the bottom');
+    return [width, Math.round(height * Number(plot.dataset.cap) / 100)];
+  };
+  assert.deepEqual(shown(), [1000, 220]);
+  await step('right'); await run(100); await run(170);
+  const [width, cap] = shown();
+  assert.ok(width < 1000 && cap > 120 && cap < 220, `both axes move: ${width} / ${cap}`);
+  await step('left');
+  assert.equal(shown()[1], cap, 'reversing starts from the frame on screen');
+  await run(200); await run(450);
+  assert.deepEqual(shown(), [1000, 220]);
+  await step('right'); await run(500); await run(750);
+  assert.deepEqual(shown(), [1000, 120]);
+  assert.equal(frames.size, 0, 'settling the smaller drawing starts no second zoom');
+  reduce = true; await step('left');
+  assert.deepEqual(shown(), [1000, 220]);
+  assert.equal(frames.size, 0);
 });
 
 test('a range change glides through the viewBox and translates, then settles; polls, window switches and reduced motion do not glide', async t => {
