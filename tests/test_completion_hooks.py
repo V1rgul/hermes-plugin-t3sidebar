@@ -584,6 +584,83 @@ class CompletionHookTests(unittest.TestCase):
 		self.assertEqual(self.markers()["human"]["done_token"], "report")
 		self.assertFalse(self.runs()["human"]["pending"])
 
+	def admit(self, request, principal="automation:agent:main:local:dm:human", session="human", status="queued", payload=None):
+		# The session authority's own ledger row for a turn it will start once the session is free.
+		with closing(sqlite3.connect(self.home / "state.db")) as connection, connection:
+			connection.execute(
+				"INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json, "
+				"payload_json, payload_digest, intent, status, owner_epoch, generation) VALUES (?, ?, ?, ?, '[]', ?, '', 'queue', ?, ?, ?)",
+				(f"{principal}:{request}", request, principal, session, json.dumps(payload or {}), status,
+				 1 if status == "started" else None, 1 if status == "started" else None))
+
+	def start_admission(self, request):
+		with closing(sqlite3.connect(self.home / "state.db")) as connection, connection:
+			connection.execute("UPDATE session_admissions SET status = 'started', owner_epoch = 1, generation = 1 WHERE request_id = ?", (request,))
+
+	def test_a_result_admitted_while_the_turn_runs_keeps_the_work_open_until_its_report(self):
+		self.begin(turn="user")
+		start = self.runs()["human"]["started_at"]
+		# The fan-out finishes mid-turn: the gateway queues its wake-up and acknowledges the result at once.
+		self.delegate("fan-out", state="completed", delivery="delivered")
+		self.admit("fan-out-report", payload={"local_automation_v1": {"identity": json.dumps(["async_delegation", "fan-out", ""])}})
+		self.end(turn="user")
+		self.assertEqual(self.markers(), {})
+		self.assertTrue(self.runs()["human"]["pending"])
+		self.start_admission("fan-out-report")
+		self.begin(turn="report")
+		self.assertEqual(self.runs()["human"]["started_at"], start)
+		self.end(turn="report")
+		self.assertEqual(self.markers()["human"]["done_token"], "report")
+		self.assertFalse(self.runs()["human"]["pending"])
+
+	def test_a_prompt_queued_while_the_turn_runs_continues_the_same_work(self):
+		self.begin(turn="user")
+		start = self.runs()["human"]["started_at"]
+		self.admit("follow-up", principal="uid:1001")
+		self.end(turn="user")
+		self.assertEqual(self.markers(), {})
+		self.assertTrue(self.runs()["human"]["pending"])
+		self.start_admission("follow-up")
+		self.begin(turn="follow-up")
+		self.assertEqual(self.runs()["human"]["started_at"], start)
+		self.end(turn="follow-up")
+		self.assertEqual(self.markers()["human"]["done_token"], "follow-up")
+
+	def test_only_a_turn_still_queued_for_this_conversation_keeps_the_work_open(self):
+		self.db.create_session("other", "cli")
+		cases = dict(
+			other_conversation=lambda: self.admit("elsewhere", principal="automation:agent:main:local:dm:other", session="other"),
+			already_started=lambda: self.admit("running", status="started"),
+			settled=lambda: self.admit("settled", status="terminal"),
+			# Native writes these as notes without running a turn.
+			cron_note=lambda: self.admit("cron", payload={"local_automation_v1": {"identity": json.dumps(["cron", "job", ""])}}),
+			local_card=lambda: self.admit("local-card", payload={"local_automation_v1": {"identity": json.dumps(["plugin-card", "card", ""])}}),
+			plugin_card=lambda: self.admit("card", payload={"native_text_v1": {"automation": {"identity": json.dumps(["plugin-card", "card", ""])}}}))
+		for name, admit in cases.items():
+			with self.subTest(name):
+				with closing(sqlite3.connect(self.home / "state.db")) as connection, connection:
+					connection.execute("DELETE FROM session_admissions")
+				admit()
+				self.begin(turn=name)
+				self.end(turn=name)
+				self.assertEqual(self.markers()["human"]["done_token"], name)
+				self.assertFalse(self.runs()["human"]["pending"])
+
+	def test_a_wake_queued_on_an_older_lineage_id_counts_and_stores_without_admissions_complete(self):
+		self.db.end_session("human", "compression")
+		self.db.create_session("tip", "cli", parent_session_id="human")
+		self.admit("report")
+		self.begin("tip", "user")
+		self.end("tip", "user")
+		self.assertEqual(self.markers(), {})
+		self.assertTrue(self.runs()["human"]["pending"])
+		# Hermes before the session authority has no admission ledger.
+		with closing(sqlite3.connect(self.home / "state.db")) as connection, connection:
+			connection.execute("DROP TABLE session_admissions")
+		self.begin("tip", "older")
+		self.end("tip", "older")
+		self.assertEqual(self.markers()["human"]["done_token"], "older")
+
 	def test_a_child_that_stops_with_a_promise_during_the_turn_is_still_owed_across_compression(self):
 		self.db.end_session("human", "compression")
 		self.db.create_session("tip", "cli", parent_session_id="human")

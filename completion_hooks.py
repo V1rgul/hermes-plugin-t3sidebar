@@ -29,6 +29,11 @@ OWED_RESUME_SQL = (
 	"AND json_extract(record_json, '$.auto_promised') AND json_extract(record_json, '$.auto_gave_up') IS NULL "
 	"AND json_extract(record_json, '$.unit_id') IN (SELECT delegation_id FROM async_delegations WHERE "
 	"parent_session_id IN ({ids}) OR origin_session_id IN ({ids}) OR origin_ui_session_id IN ({ids})) LIMIT 1")
+# A turn queued behind the running one continues the same work: the card never leaves Working. The gateway also acknowledges a delegation result as delivered once the session authority admits its wake-up turn, so for a result that arrives while the parent turn runs, this queued admission is the only trace of the turn still owed. Prompts the person queues count too, like messages sent while background work runs. Local cron results and plugin cards are always written as notes without a turn (native `_ALWAYS_NOTED`/`_NATIVE_NOTED`, gateway/session_completion_notes.py), so they owe nothing.
+QUEUED_WAKE_SQL = (
+	"SELECT 1 FROM session_admissions WHERE target_session_id IN ({ids}) AND status = 'queued' "
+	"AND coalesce(json_extract(json_extract(payload_json, '$.local_automation_v1.identity'), '$[0]'), '') NOT IN ('cron', 'plugin-card') "
+	"AND coalesce(json_extract(json_extract(payload_json, '$.native_text_v1.automation.identity'), '$[0]'), '') != 'plugin-card' LIMIT 1")
 
 
 def _identifier(value):
@@ -48,10 +53,11 @@ class NativeSnapshot:
 	archived: bool
 	undelivered: frozenset[str] = frozenset()
 	awaiting_resume: bool = False
+	queued_wake: bool = False
 
 
 def native_snapshot(home, session_id, *, dispatched_before=None, resume_debt=False):
-	"""Use native projection because parentage also links branches, resets and delegates; a missing resume table is valid on stores that predate automatic resume."""
+	"""Use native projection because parentage also links branches, resets and delegates; missing resume or admission tables are valid on stores that predate automatic resume or the session authority."""
 	from .native_store import NativeStore
 	from .usage_history import internal_listing_sources
 
@@ -92,7 +98,7 @@ def native_snapshot(home, session_id, *, dispatched_before=None, resume_debt=Fal
 	ids = sorted(aliases)
 	placeholders = ",".join("?" for _ in ids)
 	with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as connection:
-		# Read both ledgers in one snapshot: resume publishes its new unit before clearing the promise, and give-up settles the promise with the failure report.
+		# Read the ledgers in one snapshot: resume publishes its new unit before clearing the promise, give-up settles the promise with the failure report, and the gateway admits a result's wake-up before acknowledging its delivery.
 		connection.execute("BEGIN")
 		flags = connection.execute(
 			f"SELECT id, source, archived FROM sessions WHERE id IN ({placeholders})", ids,
@@ -107,12 +113,15 @@ def native_snapshot(home, session_id, *, dispatched_before=None, resume_debt=Fal
 		awaiting_resume = resume_debt and connection.execute(
 			"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'resumable_subagents'").fetchone() is not None and (
 			connection.execute(OWED_RESUME_SQL.format(ids=placeholders), ids * 3).fetchone() is not None)
+		queued_wake = resume_debt and connection.execute(
+			"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_admissions'").fetchone() is not None and (
+			connection.execute(QUEUED_WAKE_SQL.format(ids=placeholders), ids).fetchone() is not None)
 	# A timed-out begin worker can finish after dispatch; children spawned in that gap must not enter its baseline.
 	baseline = [row for row in rows if dispatched_before is None or row[2] < dispatched_before]
 	delegations = frozenset(_identifier(row[0]) for row in baseline)
 	undelivered = frozenset(_identifier(row[0]) for row in baseline if row[1] in TERMINAL_DELEGATIONS and row[3] == "pending")
 	return NativeSnapshot(root, aliases, delegations,
-		any(row[1] not in TERMINAL_DELEGATIONS for row in rows), any(row[2] for row in flags), undelivered, awaiting_resume)
+		any(row[1] not in TERMINAL_DELEGATIONS for row in rows), any(row[2] for row in flags), undelivered, awaiting_resume, queued_wake)
 
 
 def heartbeat_fired_at(home, aliases):
@@ -336,7 +345,7 @@ class CompletionObserver:
 				except Exception as exc:
 					log.debug("Turn end snapshot unavailable (%s)", type(exc).__name__)
 			pending = before is not None and interrupted is not True and (
-				bool(after and (after.live or after.awaiting_resume or after.undelivered - before.undelivered))
+				bool(after and (after.live or after.awaiting_resume or after.queued_wake or after.undelivered - before.undelivered))
 				or awaits_processes({sid, key[0], *before.aliases}))
 			with self._lock:
 				# Use the same lock as close() so no write can start after it returns.
