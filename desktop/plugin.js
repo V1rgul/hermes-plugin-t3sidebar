@@ -1852,6 +1852,8 @@ const BUNDLED_ICONS = {
   PencilAi: ['M17.013 10.987l1.487 -1.487a2.828 2.828 0 1 0 -4 -4l-10.5 10.5v4h4l2 -2', 'M13.5 6.5l4 4', 'M14 21v-4a2 2 0 1 1 4 0v4', 'M14 19h4', 'M21 15v6'],
   // Tabler v3.49.0 versions.
   Versions: ['M10 7a2 2 0 0 1 2 -2h6a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-6a2 2 0 0 1 -2 -2l0 -10', 'M7 7l0 10', 'M4 8l0 8'],
+  // Tabler v3.49.0 rotate-clockwise around the key of Lucide v0.577.0 rotate-ccw-key (ISC): the arrow turns clockwise, since counter-clockwise reads as rewind.
+  RotateClockwiseKey: ['M4.05 11a8 8 0 1 1 .5 4m-.5 5v-5h5', 'M12 7.5v5.5', 'M12 9.5h2', 'M10.2 14.8a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0'],
 };
 export function formatWorkingDuration(elapsedMs) {
   const seconds = Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs / 1000)) : 0;
@@ -4326,7 +4328,12 @@ function Segmented({ label, options, value, onChange, showLabel = true, sizing, 
 }
 // Hermes issues a fresh idempotency key per Codex redemption, so retrying an unanswered request can spend a second credit.
 const redeemsInFlight = new Map(), unsettledRedeems = new Map();
-const limitsCollects = new Map();
+const limitsCollects = new Map(), authRefreshes = new Map();
+// Cancel reads across all activations of this source/profile first: TanStack Query can otherwise reuse an in-flight initial request.
+async function rereadLimits(client, scope) {
+  const reads = { queryKey: [USAGE_ROOT, scope.connectionId, scope.profile], predicate: query => query.queryKey[4] === 'limits' };
+  try { await client.cancelQueries(reads); await client.invalidateQueries(reads); } catch (_) {  }
+}
 function collectLimits(ctx, client, scope) {
   const id = JSON.stringify([scope.connectionId, scope.profile]);
   if (limitsCollects.has(id)) return limitsCollects.get(id);
@@ -4334,11 +4341,22 @@ function collectLimits(ctx, client, scope) {
     if (!sameScope(scope, captureScope())) return;
     try { await ctx.rest('/usage/limits/collect', { method: 'POST' }); }
     catch (_) { /* Stored readings may still be available without manual collection. */ }
-    // Cancel reads across all activations of this source/profile first: TanStack Query can otherwise reuse an in-flight initial request.
-    const reads = { queryKey: [USAGE_ROOT, scope.connectionId, scope.profile], predicate: query => query.queryKey[4] === 'limits' };
-    try { await client.cancelQueries(reads); await client.invalidateQueries(reads); } catch (_) {  }
+    await rereadLimits(client, scope);
   })().finally(() => limitsCollects.delete(id));
   limitsCollects.set(id, run);
+  return run;
+}
+// `peek` returns the renewal under way, so a card remounted meanwhile keeps its spinner. The promise never rejects: the reading after it shows the login's state either way.
+function refreshAuth(ctx, client, scope, provider, account, peek = false) {
+  const id = JSON.stringify([scope.connectionId, scope.profile, provider, account]);
+  if (peek || authRefreshes.has(id)) return authRefreshes.get(id) ?? null;
+  const run = (async () => {
+    if (!sameScope(scope, captureScope())) return;
+    // The route renews the token, then waits for a full sampler pass, which alone may take Desktop's 30 s default.
+    try { await ctx.rest('/usage/limits/auth-refresh', { method: 'POST', body: { provider, account }, timeoutMs: 120_000 }); } catch (_) {  }
+    await rereadLimits(client, scope);
+  })().finally(() => authRefreshes.delete(id));
+  authRefreshes.set(id, run);
   return run;
 }
 // Apply the server’s cooldown from receipt on the monotonic clock so wall-clock skew cannot shift it.
@@ -4435,6 +4453,10 @@ function ScopedUsagePage({ ctx, scope, view }) {
     redeemsInFlight.set(flight, run);
     return run;
   }, [ctx, scope, client, redeemScope]);
+  const auth = useMemo(() => ({
+    refresh: (provider, account, peek) => refreshAuth(ctx, client, scope, provider, account, peek),
+    copy: text => ctx.os.writeClipboard(text),
+  }), [ctx, client, scope]);
   const toolbar = h(Fragment, null,
     h('span', { className: 'su-spacer' }),
     h(UsageRefresh, { ctx, scope, query: active, collect: view === 'limits' }));
@@ -4447,7 +4469,7 @@ function ScopedUsagePage({ ctx, scope, view }) {
         h(Segmented, { label: 'Mode', options: [{ id: 'stacked', label: 'Stacked' }, { id: 'independent', label: 'Independent' }], value: prefs.mode, onChange: mode => update({ mode }) }),
         toolbar)),
       h('div', { className: 'su-scroll' }, h('div', { className: 'su-body' }, h(UsageHistoryView, { query: history, prefs, setDays, togglePeaks }))))
-      : h(LimitsView, { query: limits, prefs, update, toolbar, redeem, unsettled }));
+      : h(LimitsView, { query: limits, prefs, update, toolbar, redeem, unsettled, auth }));
 }
 function UsageState({ error = false, children }) { return h('div', { className: 'su-state', role: error ? 'alert' : 'status' }, children); }
 function QueryProblem({ query, what }) {
@@ -4630,7 +4652,7 @@ const rateNumber = rate => rate < 10 ? rate.toFixed(1) : String(Math.round(rate)
 function resetTime(seconds, now) {
   return formatAt(seconds, seconds - now < 6 * DAY_S ? { weekday: 'short', hour: 'numeric', minute: '2-digit' } : { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
-function LimitsView({ query, prefs, update, toolbar, redeem, unsettled }) {
+function LimitsView({ query, prefs, update, toolbar, redeem, unsettled, auth }) {
   const data = query.data;
   // Advance chart time only with a new snapshot so the countdowns and Now line stay consistent with the data.
   const now = useMemo(() => Date.now() / 1000, [query.dataUpdatedAt]);
@@ -4654,7 +4676,7 @@ function LimitsView({ query, prefs, update, toolbar, redeem, unsettled }) {
         if (provider.auth === 'logged_out') return h(LoggedOutProvider, { key: provider.provider, provider });
         // Pass only this section’s preferences so another provider’s fold does not defeat memoization.
         const windowKey = chartWindow(catalogs.get(provider), selected?.key)?.key ?? null, range = windowKey ? prefs.range[rangeGroup(windowKey)] : null;
-        return h(ProviderLimits, { key: provider.provider, provider, windowKey, lookback: prefs.lookback, verdictWindow: prefs.window, past: range?.past, future: range?.future, now, expanded: prefs.accounts[provider.provider] === true, setExpanded, setRange, setLookback, redeem, unsettled });
+        return h(ProviderLimits, { key: provider.provider, provider, windowKey, lookback: prefs.lookback, verdictWindow: prefs.window, past: range?.past, future: range?.future, now, expanded: prefs.accounts[provider.provider] === true, setExpanded, setRange, setLookback, redeem, unsettled, auth });
       }),
       h(LimitsFootnotes, { providers: active, sampler: data.sampler, now }))));
 }
@@ -4664,7 +4686,7 @@ function LoggedOutProvider({ provider }) {
       h('span', { className: 'su-logged-out-text' }, `${provider.label || provider.provider} · logged out in Hermes — sign in to track limits`),
       provider.auth_reason ? h('span', { className: 'su-muted su-logged-out-reason' }, provider.auth_reason) : null));
 }
-const ProviderLimits = memo(function ProviderLimits({ provider, windowKey, lookback, verdictWindow, past, future, now, expanded, setExpanded, setRange, setLookback, redeem, unsettled }) {
+const ProviderLimits = memo(function ProviderLimits({ provider, windowKey, lookback, verdictWindow, past, future, now, expanded, setExpanded, setRange, setLookback, redeem, unsettled, auth }) {
   const name = provider.label || provider.provider;
   // Use the sidebar’s verdict preferences, not the chart’s range, so both verdicts agree.
   const verdict = useMemo(() => limitsVerdict(provider, { lookback, window: verdictWindow }, now), [provider, lookback, verdictWindow, now]);
@@ -4672,10 +4694,10 @@ const ProviderLimits = memo(function ProviderLimits({ provider, windowKey, lookb
     h('h2', { className: 'su-provider-head' }, providerMark(provider.provider), h('span', null, name)),
     windowKey ? h(PooledLimitChart, { provider, windowKey, now, verdict, range: { past, future }, lookback, setLookback, onRange: (side, hours) => setRange(rangeGroup(windowKey), side, hours) })
       : h(UsageState, null, 'No limit windows reported for this provider.'),
-    h(AccountsDisclosure, { provider, windowKey, now, open: expanded, onToggle: open => setExpanded(provider.provider, open), redeem, unsettled }));
+    h(AccountsDisclosure, { provider, windowKey, now, open: expanded, onToggle: open => setExpanded(provider.provider, open), redeem, unsettled, auth }));
 });
 // A bare text toggle was easy to miss beneath the chart.
-function AccountsDisclosure({ provider, windowKey, now, open, onToggle, redeem, unsettled }) {
+function AccountsDisclosure({ provider, windowKey, now, open, onToggle, redeem, unsettled, auth }) {
   const id = `su-accounts-${provider.provider.replace(/[^A-Za-z0-9_-]/g, '_')}`, count = provider.accounts.length;
   const names = open ? '' : provider.accounts.map(account => account.label || account.id).join(' · ');
   return h('div', { className: 'su-accounts-group', 'data-open': open },
@@ -4684,7 +4706,7 @@ function AccountsDisclosure({ provider, windowKey, now, open, onToggle, redeem, 
       h('span', { className: 'su-disclosure-label' }, 'Accounts'), h('span', { className: 'su-disclosure-count' }, count),
       names ? pageTipped(names, h('span', { className: 'su-disclosure-names' }, names)) : null),
     open ? h('div', { className: 'su-accounts', id },
-      count ? provider.accounts.map(account => h(LimitAccount, { key: account.id, provider: provider.provider, account, selected: windowKey, now, redeem, unsettled }))
+      count ? provider.accounts.map(account => h(LimitAccount, { key: account.id, provider: provider.provider, account, selected: windowKey, now, redeem, unsettled, auth }))
         : h(UsageState, null, 'No accounts in this provider pool.')) : null);
 }
 function LimitsFootnotes({ providers, sampler, now }) {
@@ -5170,22 +5192,55 @@ function Badge({ tone, title, children }) { return pageTipped(title, h('span', {
 function SplitBadge({ kind, tone, title, subject, detail }) {
   return pageTipped(title, h('span', { className: 'su-badge su-badge-split', 'data-badge': kind }, h('span', null, subject), h('span', { className: 'su-badge-half', 'data-tone': tone }, detail)));
 }
-function LimitAccount({ provider, account, selected, now, redeem, unsettled }) {
+const HTTP_REASONS = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 408: 'Request Timeout', 429: 'Too Many Requests', 500: 'Internal Server Error', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout' };
+// The backend names an account error by class, or by HTTP status or retirement plus the provider's code (`http_401:token_expired`, `credential_dead:invalid_grant`).
+export function accountStatus(error) {
+  if (typeof error !== 'string' || !error) return null;
+  const [kind, code = null] = error.split(':', 2), http = /^http_(\d{3})$/.exec(kind);
+  const status = http ? Number(http[1]) : null;
+  return { kind: http ? 'http' : kind, status, label: http ? [status, HTTP_REASONS[status]].filter(Boolean).join(' ') : kind, code };
+}
+function AuthRefresh({ provider, account, auth }) {
+  const [busy, setBusy] = useState(() => !!auth.refresh(provider, account.id, true));
+  useEffect(() => {
+    if (!busy) return undefined;
+    const flight = auth.refresh(provider, account.id, true);
+    if (!flight) { setBusy(false); return undefined; }
+    let mounted = true;
+    void flight.finally(() => { if (mounted) setBusy(false); });
+    return () => { mounted = false; };
+  }, [busy, provider, account.id, auth]);
+  const onClick = () => { void auth.refresh(provider, account.id); setBusy(true); };
+  return pageTipped(`hermes auth refresh ${provider} ${account.id}`, h('button', { type: 'button', className: 'su-redeem-use su-auth-action', 'data-state': 'auth', disabled: busy, 'aria-busy': busy, onClick },
+    h('span', { className: 'su-redeem-use-row' }, icon('RotateClockwiseKey', '↻'), 'Refresh auth', busy ? h('span', { className: 'su-spinner', 'aria-hidden': true }) : null)));
+}
+// Hermes retired the login, so only a new sign-in in a terminal brings it back.
+function AuthAdd({ provider, auth }) {
+  const command = `hermes auth add ${provider}`, [copied, flash] = useCopied();
+  return pageTipped(command, h('button', { type: 'button', className: 'su-redeem-use su-auth-action', 'data-state': 'unknown', onClick: () => void auth.copy(command).then(ok => { if (ok) flash('command'); }) },
+    h('span', { className: 'su-redeem-use-row' }, icon('Copy', '⧉'), h('code', null, copied ? 'copied' : 'auth add'))));
+}
+function LimitAccount({ provider, account, selected, now, redeem, unsettled, auth }) {
   const [preview, setPreview] = useState(null);
   const setPreviewing = useCallback(on => setPreview(on ? () => codexResetGain : null), []);
   const windows = [...account.windows].sort((a, b) => windowRank(a.key) - windowRank(b.key) || a.key.localeCompare(b.key));
   const label = planLabel(provider, account.plan), units = planWeight(provider, account.plan, selected || 'weekly'), unknown = planUnknown(provider, account.plan);
+  const status = accountStatus(account.error);
+  // The badge is the status of what is known about the account; a 401 on Codex's usage read is the token OpenAI rejects while Hermes still trusts it.
+  const action = !auth ? null : provider === 'openai-codex' && status?.status === 401 ? h(AuthRefresh, { provider, account, auth })
+    : status?.kind === 'credential_dead' ? h(AuthAdd, { provider, auth }) : null;
   return h('div', { className: 'su-account', 'data-account': account.id },
     h('div', { className: 'su-account-head' },
-      h('strong', null, account.label || account.id),
-      Number.isFinite(account.priority) ? h(SplitBadge, { kind: 'priority', title: 'Pool priority: the lowest number is used first.', tone: 'primary', subject: 'priority', detail: String(account.priority) }) : null,
-      h(SplitBadge, { kind: 'plan', title: PLAN_UNITS_NOTE, tone: 'primary', subject: label || 'Unknown plan', detail: unknown ? 'unknown' : `${unitsText(units)} units` }),
-      unknown ? h('span', { className: 'su-muted su-assumed' }, 'capacity unknown, not counted*') : null,
-      account.stale ? h(Badge, { tone: 'warn', title: 'The latest reading is older than the cache freshness limit.' }, 'Stale') : null,
-      account.error ? h(Badge, { tone: 'error', title: String(account.error) }, 'Error') : null,
-      h('span', { className: 'su-spacer' }),
-      h('span', { className: 'su-muted' }, Number.isFinite(account.fetched_at) ? `read ${formatDurationShort(now - account.fetched_at)} ago` : 'never read')),
-    account.error ? h('div', { className: 'su-account-error', role: 'alert' }, String(account.error)) : null,
+      h('div', { className: 'su-account-tags' },
+        h('strong', null, account.label || account.id),
+        Number.isFinite(account.priority) ? h(SplitBadge, { kind: 'priority', title: 'Pool priority: the lowest number is used first.', tone: 'primary', subject: 'priority', detail: String(account.priority) }) : null,
+        h(SplitBadge, { kind: 'plan', title: PLAN_UNITS_NOTE, tone: 'primary', subject: label || 'Unknown plan', detail: unknown ? 'unknown' : `${unitsText(units)} units` }),
+        unknown ? h('span', { className: 'su-muted su-assumed' }, 'capacity unknown, not counted*') : null,
+        account.stale ? h(Badge, { tone: 'warn', title: 'The latest reading is older than the cache freshness limit.' }, 'Stale') : null,
+        status ? h('span', { className: 'su-badge su-status', 'data-tone': 'error', role: 'status' }, icon('AlertTriangle', '⚠'), status.label, status.code ? [h('span', { key: 'sep', className: 'su-status-sep' }, ' · '), h('code', { key: 'code' }, status.code)] : null) : null),
+      h('div', { className: 'su-account-side' },
+        h('span', { className: 'su-muted', 'data-stale': !!account.stale }, Number.isFinite(account.fetched_at) ? `read ${formatDurationShort(now - account.fetched_at)} ago` : 'never read'),
+        action)),
     windows.length ? h('div', { className: 'su-windows' }, windows.map(win => h(LimitWindowRow, { key: win.key, win, now, selected: win.key === selected, gain: preview ? preview(win) : 0 })))
       : h('div', { className: 'su-muted' }, 'No limit windows reported.'),
     h(BankedResets, { provider, account, windows, now, redeem, unsettled: unsettled?.has(JSON.stringify([provider, account.id])) === true, setPreviewing }),
@@ -5493,8 +5548,14 @@ ${SEGMENTED_FALLBACK_CSS}
 .su{--su-primary:color-mix(in srgb,var(--ui-accent-secondary,#0053fd) 66%,var(--ui-base,var(--ui-text-primary)));--su-primary:oklch(from color-mix(in oklab,var(--ui-accent-secondary,#0053fd) 62%,var(--ui-base,var(--ui-text-primary))) l calc(c * 1.6) h)}
 .su-badge-half[data-tone=primary]{background:color-mix(in srgb,var(--su-primary) 14%,transparent);color:var(--su-primary)}
 .su-badge[data-tone=warn]{background:color-mix(in srgb,var(--ui-orange,#db704b) 16%,transparent);color:var(--ui-orange,#db704b)}
+.su-account-tags{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0}
+.su-account-side{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:6px 8px;margin-left:auto}.su-account-side .su-muted{white-space:nowrap}.su-account-side .su-muted[data-stale=true]{color:var(--ui-orange,#db704b)}
+.su-status{display:inline-flex;align-items:center;gap:3px;white-space:nowrap}.su-status svg{width:11px;height:11px;flex:none}.su-status code{font-size:10px}.su-status-sep{opacity:.55}
+/* Same box as Use one, never smaller; the spinner sits inside the button after its label. */
+.su-auth-action{min-height:28px}.su-auth-action:disabled{cursor:progress}.su-redeem-use[data-state=auth]{--su-redeem:var(--ui-accent)}.su-auth-action code{font-size:10.5px}
+.su-spinner{width:11px;height:11px;flex:none;border-radius:50%;border:1.6px solid color-mix(in srgb,currentColor 25%,transparent);border-top-color:currentColor;animation:su-spin .8s linear infinite}
+@media(prefers-reduced-motion:reduce){.su-spinner{animation-duration:2.4s}}
 .su-badge[data-tone=error]{background:color-mix(in srgb,var(--ui-red,#e5534b) 16%,transparent);color:var(--ui-red,#e5534b)}
-.su-account-error{margin-bottom:6px;font-size:11px;color:var(--ui-red,var(--ui-text-primary))}
 .su-windows{display:flex;flex-direction:column;gap:4px}
 .su-window{display:grid;grid-template-columns:minmax(80px,11rem) minmax(60px,1fr) 4.5rem 8rem;align-items:center;gap:12px;font-size:11px}
 .su-window-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ui-text-secondary)}.su-window[data-selected=true] .su-window-label{color:var(--ui-text-primary);font-weight:500}

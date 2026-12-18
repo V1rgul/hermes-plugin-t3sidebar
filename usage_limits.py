@@ -43,6 +43,9 @@ ERROR_CLASSES = frozenset({
 	"unavailable", "pool_unreadable", "credential_dead", "no_credential", "no_data",
 	"refresh_failed", "timeout", "internal_error", "logged_out", "token_expired",
 })
+# Besides the classes, an account error can name the HTTP status of a failed usage read or why Hermes retired a credential, each with the provider's own code when it has one (`http_401:token_expired`, `credential_dead:invalid_grant`); provider codes are lowercase snake case, which keeps out keys, JWTs and mixed-case tokens.
+_DETAILED_ERROR = re.compile(r"^(http_[1-5][0-9]{2}|credential_dead)(:[a-z][a-z0-9_]{0,47})?$")
+_CODE_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 CLAUDE_CODE_ACCOUNT_ID = "claude-code"
 TIMEOUT = object()
 TOKEN_EXPIRED = object()
@@ -114,7 +117,37 @@ def _slug(text):
 
 
 def _safe_error(value):
-	return value if value in ERROR_CLASSES else ("internal_error" if value else None)
+	return value if value in ERROR_CLASSES or (isinstance(value, str) and _DETAILED_ERROR.fullmatch(value)) else ("internal_error" if value else None)
+
+
+def _provider_code(body):
+	"""The provider's machine code from an error body: OpenAI nests it in `error.code`, OAuth puts it in `error`, others in `detail.code`."""
+	if not isinstance(body, dict):
+		return None
+	for key in ("error", "detail"):
+		value = body.get(key)
+		code = value.get("code") if isinstance(value, dict) else value if key == "error" else None
+		if isinstance(code, str) and _CODE_PATTERN.fullmatch(code):
+			return code
+	return None
+
+
+def _http_error(exc):
+	"""Name an HTTP failure by its status and code only; the rest of the body is provider text."""
+	response = getattr(exc, "response", None)
+	status = getattr(response, "status_code", None)
+	if not isinstance(status, int) or isinstance(status, bool) or not 100 <= status <= 599:
+		return None
+	try:
+		code = _provider_code(response.json())
+	except Exception:
+		code = None
+	return f"http_{status}:{code}" if code else f"http_{status}"
+
+
+def _dead_error(entry):
+	reason = getattr(entry, "last_error_reason", None)
+	return f"credential_dead:{reason}" if isinstance(reason, str) and _CODE_PATTERN.fullmatch(reason) else "credential_dead"
 
 
 def _safe_label(label, account_id):
@@ -668,9 +701,11 @@ _CREDITS_READ = {}
 
 def _fetch_accounts(fetch, requests, join_timeout):
 	def read(result, provider, base_url, token, identity_id):
+		failures = []
 		try:
 			# Hermes's normal Codex path can refresh on expiry or 401; identity_id confines this read to the account cache slot, not the single-account gauge.
-			result[0] = fetch(provider, base_url=base_url, api_key=token, read_only=True, identity_id=identity_id)
+			value = fetch(provider, base_url=base_url, api_key=token, read_only=True, identity_id=identity_id, on_error=failures.append)
+			result[0] = value if value is not None or not failures else _http_error(failures[0])
 		except Exception:
 			result[0] = None
 
@@ -770,7 +805,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 			}
 			try:
 				if symbols["STATUS_DEAD"] is not None and getattr(entry, "last_status", None) == symbols["STATUS_DEAD"]:
-					account["error"] = "credential_dead"
+					account["error"] = _dead_error(entry)
 					reading["accounts"].append(account)
 					continue
 				token = str(entry.runtime_api_key or "").strip()
@@ -833,7 +868,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 				except Exception:
 					account["error"] = "internal_error"
 					continue
-				account["error"] = "credential_dead" if dead else xai_gate(entry, base_url, token) if token else "no_credential"
+				account["error"] = _dead_error(entry) if dead else xai_gate(entry, base_url, token) if token else "no_credential"
 				if account["error"] is not None:
 					continue
 				with _XAI_REFRESH_LOCK:
@@ -865,6 +900,9 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 				continue
 			if snapshot is TOKEN_EXPIRED:
 				account["error"] = "token_expired"
+				continue
+			if isinstance(snapshot, str):
+				account["error"] = snapshot
 				continue
 			if snapshot is None:
 				account["error"] = "refresh_failed"

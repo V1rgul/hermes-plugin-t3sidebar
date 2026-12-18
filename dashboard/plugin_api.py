@@ -37,6 +37,7 @@ CompletionStore = _completion_module.CompletionStore
 usage_history = _load_sibling("hermes_t3sidebar_usage_history", "usage_history.py")
 usage_limits = _load_sibling("hermes_t3sidebar_shared_modules", "shared_modules.py").load_limits_module()
 banked_reset = _load_sibling("hermes_t3sidebar_banked_reset", "banked_reset.py")
+auth_refresh = _load_sibling("hermes_t3sidebar_auth_refresh", "auth_refresh.py")
 native_store = _load_sibling("hermes_t3sidebar_native_store", "native_store.py")
 session_drafts = _load_sibling("hermes_t3sidebar_session_drafts", "session_drafts.py")
 gateway_processes = _load_sibling("hermes_t3sidebar_gateway_processes", "gateway_processes.py")
@@ -181,6 +182,13 @@ class BankedResetRedeem(BaseModel):
 	provider: Literal["openai-codex", "anthropic"]
 	account: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
 	grant: str | None = Field(default=None, pattern=r"^[a-z0-9_-]{1,40}$")
+
+
+class AuthRefresh(BaseModel):
+	model_config = ConfigDict(extra="forbid", strict=True)
+
+	provider: Literal["openai-codex"]
+	account: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
 class DraftChange(BaseModel):
@@ -1468,7 +1476,7 @@ class unavailable:
 		return False
 
 
-def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, cards_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None) -> APIRouter:
+def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, cards_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None, auth_refresher=None) -> APIRouter:
 	"""A test database does not sandbox provider calls; inject redeemers when exercising resets in tests."""
 	api = APIRouter(dependencies=[Depends(no_store)])
 	# Tests inspect this without starting a credential-bearing sampler.
@@ -1698,6 +1706,26 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			except Exception:
 				pass
 		return {**value, "profile": profile}
+
+	@api.post("/usage/limits/auth-refresh")
+	async def refresh_auth(body: AuthRefresh, request: Request):
+		profile = listing_profile(request)
+		try:
+			value = await asyncio.to_thread(auth_refresher or (lambda account: auth_refresh.refresh(account, limits=usage_limits)), body.account)
+		except LookupError as exc:
+			raise HTTPException(404, "account_not_found") from exc
+		except auth_refresh.Busy as exc:
+			raise HTTPException(409, "auth_refresh_in_progress") from exc
+		except Exception as exc:
+			raise HTTPException(503, "auth_refresh_unavailable") from exc
+		running = sampler()
+		if running is not None:
+			try:
+				# Read again whatever the outcome: a renewed login clears the error, a rejected one now shows why.
+				await asyncio.to_thread(running.run_once)
+			except Exception:
+				pass
+		return {"status": value.get("status"), "profile": profile}
 
 	return api
 

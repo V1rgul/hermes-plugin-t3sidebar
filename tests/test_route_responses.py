@@ -74,7 +74,7 @@ class RouteResponses(unittest.TestCase):
 			cards_reader=lambda profile, ids: outcome({"sessions": self.cards, "profile": "ignored"}),
 			archive_reader=lambda profile, sid: outcome({"id": sid, "archived": False}),
 			history_db_path=self.root / "history.db", limits_path=self.root / "limits.sqlite3", limits_sampler=Sampler,
-			limits_redeemer=lambda account: outcome({"status": "not_redeemed"})))
+			limits_redeemer=lambda account: outcome({"status": "not_redeemed"}), auth_refresher=lambda account: outcome({"status": "refreshed"})))
 		self.client = TestClient(app)
 		self.addCleanup(self.client.close)
 
@@ -97,6 +97,7 @@ class RouteResponses(unittest.TestCase):
 		"limits": ("GET", "/usage/limits", None, "usage_limits_unavailable"),
 		"collect": ("POST", "/usage/limits/collect", None, "limits_collect_unavailable"),
 		"redeem": ("POST", "/usage/limits/redeem", {"provider": "openai-codex", "account": "a1"}, "redeem_unavailable"),
+		"auth refresh": ("POST", "/usage/limits/auth-refresh", {"provider": "openai-codex", "account": "a1"}, "auth_refresh_unavailable"),
 	}
 
 	def call(self, name, mode="ok", query=""):
@@ -175,7 +176,7 @@ class RouteResponses(unittest.TestCase):
 
 	def test_a_raised_refusal_keeps_its_status_and_code_without_the_header(self):
 		for name, (_method, _path, _body, code) in self.ROUTES.items():
-			if code is None or name in ("history", "limits", "collect", "redeem"):
+			if code is None or name in ("history", "limits", "collect", "redeem", "auth refresh"):
 				continue
 			with self.subTest(name):
 				self.assertEqual(self.call(name, "refused"), (409, "stub_refusal", None))
@@ -262,6 +263,15 @@ class RouteResponses(unittest.TestCase):
 			with TestClient(app) as client:
 				response = client.post("/usage/limits/redeem", json={"provider": "openai-codex", "account": "a1"})
 			self.assertEqual((response.status_code, response.json()["detail"], response.headers.get("cache-control")), expected)
+		for error, expected in ((LookupError("a1"), (404, "account_not_found")), (backend.auth_refresh.Busy(), (409, "auth_refresh_in_progress"))):
+			app = FastAPI()
+
+			def refresher(account, error=error):
+				raise error
+			app.include_router(backend.create_router(self.root / "state.sqlite3", profile_reader=lambda: "fixture", auth_refresher=refresher))
+			with TestClient(app) as client:
+				response = client.post("/usage/limits/auth-refresh", json={"provider": "openai-codex", "account": "a1"})
+			self.assertEqual((response.status_code, response.json()["detail"]), expected)
 		self.collect_answer = {**self.collect_answer, "error": "collector_failed:ValueError"}
 		self.assertEqual(self.call("collect"), (503, "limits_collect_failed", None))
 

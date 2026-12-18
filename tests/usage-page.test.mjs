@@ -1588,7 +1588,7 @@ test('stale, failing and unread accounts keep the normal view', async () => {
   const now = Date.now() / 1000;
   mock.control.usageLimits = { generated_at: now, sampler: null, providers: [{ provider: 'anthropic', label: 'Anthropic', auth: 'ok', history: [], accounts: [
     { id: 'acct-b1', label: 'claude-max', priority: 1, plan: 'max', fetched_at: now - 3 * H, stale: true, error: null, windows: [{ key: 'weekly', label: 'Weekly', window_seconds: 604800, remaining_percent: 39, resets_at: now + D }] },
-    { id: 'acct-b2', label: 'claude-team', priority: 2, fetched_at: null, stale: false, error: 'HTTP 401 from usage endpoint', windows: [{ key: 'weekly', label: 'Weekly', window_seconds: 604800, remaining_percent: null, resets_at: null }] }] }] };
+    { id: 'acct-b2', label: 'claude-team', priority: 2, fetched_at: null, stale: false, error: 'http_401', windows: [{ key: 'weekly', label: 'Weekly', window_seconds: 604800, remaining_percent: null, resets_at: null }] }] }] };
   plugin.register(mock.ctx); await render(limitsPage());
   assert.equal($('.su-disclosure').getAttribute('aria-label'), 'Accounts (2)');
   await click($('.su-disclosure'));
@@ -1603,7 +1603,7 @@ test('stale, failing and unread accounts keep the normal view', async () => {
   const unknown = $('.su-account[data-account="acct-b2"]');
   assert.equal(unknown.querySelector('.su-window-value').textContent, '—', 'unknown stays a dash, never 0%');
   assert.equal(unknown.querySelector('.su-bar-fill') === null, true);
-  assert.equal(unknown.querySelector('[role=alert]').textContent, 'HTTP 401 from usage endpoint');
+  assert.deepEqual([unknown.querySelector('.su-status').textContent, unknown.querySelector('.su-auth-action')], ['401 Unauthorized', null], 'only Codex logins can be renewed from here');
   assert.equal($('.su-account[data-account="acct-b1"] .su-badge[data-tone=warn]').textContent, 'Stale');
 });
 
@@ -1632,6 +1632,57 @@ const redeemPool = (now, accounts) => ({ generated_at: now, sampler: null, provi
   windows: [...(five === null ? [] : [{ key: 'five_hour', label: '5-hour', window_seconds: 18000, remaining_percent: five, resets_at: now + H }]), { key: 'weekly', label: 'Weekly', window_seconds: 604800, remaining_percent: left, resets_at: now + 3 * D }] })) }] });
 const openCodexAccounts = async () => { plugin.register(mock.ctx); await render(limitsPage()); await click($('.su-disclosure')); };
 const dialog = () => $('[role=dialog]');
+
+test('one status badge names the failing HTTP status and code, and a Codex 401 offers Refresh auth, which renews then rereads', async () => {
+  const now = Date.now() / 1000;
+  const pool = redeemPool(now, [{ id: 'expired', left: 0 }, { id: 'offline', left: 40 }, { id: 'fine', left: 60 }]);
+  Object.assign(pool.providers[0].accounts[0], { label: 'Team', error: 'http_401:token_expired', stale: true, fetched_at: now - 2 * D });
+  pool.providers[0].accounts[1].error = 'refresh_failed';
+  mock.control.usageLimits = pool;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; }), bodies = [];
+  mock.control.authRefreshResult = async body => {
+    bodies.push(body); await gate;
+    const healed = structuredClone(pool);
+    Object.assign(healed.providers[0].accounts[0], { error: null, stale: false, fetched_at: Date.now() / 1000 });
+    mock.control.usageLimits = healed;
+    return { status: 'refreshed', profile: 'default' };
+  };
+  await openCodexAccounts();
+  const card = id => $(`.su-account[data-account="${id}"]`);
+  const status = id => card(id).querySelector('.su-status')?.textContent ?? null;
+  assert.deepEqual(['expired', 'offline', 'fine'].map(status), ['401 Unauthorized · token_expired', 'refresh_failed', null]);
+  assert.equal($$('.su-badge').some(node => node.textContent === 'Error'), false);
+  assert.deepEqual(['expired', 'fine'].map(id => card(id).querySelector('.su-account-side .su-muted').dataset.stale), ['true', 'false'], 'a stale read time is marked for its orange colour');
+  // Badges stay in the left group and the action in the right one, whatever wraps.
+  const refresh = card('expired').querySelector('.su-auth-action');
+  assert.deepEqual([refresh.textContent, refresh.querySelector('svg')?.dataset.icon, !!refresh.closest('.su-account-side'), !!card('expired').querySelector('.su-account-tags .su-status')], ['Refresh auth', 'RotateClockwiseKey', true, true]);
+  assert.match(tipText(refresh), /^hermes auth refresh openai-codex expired$/, 'the command names the row by id: labels can repeat or be generated');
+  assert.deepEqual(['offline', 'fine'].map(id => card(id).querySelector('.su-auth-action')), [null, null], 'only a rejected login offers the renewal');
+  await click(refresh);
+  assert.deepEqual([refresh.disabled, refresh.getAttribute('aria-busy'), !!refresh.querySelector('.su-spinner')], [true, 'true', true]);
+  await click($('.su-disclosure')); await click($('.su-disclosure'));
+  const remounted = card('expired').querySelector('.su-auth-action');
+  assert.deepEqual([remounted.disabled, !!remounted.querySelector('.su-spinner')], [true, true], 'folding the accounts away and back keeps the renewal under way');
+  await click(remounted);
+  assert.deepEqual(bodies, [{ provider: 'openai-codex', account: 'expired' }], 'a click during the renewal sends nothing more');
+  assert.equal(mock.calls.find(call => call[0] === 'rest' && call[1] === '/usage/limits/auth-refresh')[2].timeoutMs, 120_000, 'the renewal waits for the sampler pass beyond the 30 s default');
+  release(); await tick(); await tick();
+  assert.deepEqual([status('expired'), card('expired').querySelector('.su-auth-action'), card('expired').querySelector('.su-account-side .su-muted').dataset.stale], [null, null, 'false'], 'a 200 reading removes the badge');
+});
+
+test('a login Hermes retired offers its sign-in command instead of a renewal', async () => {
+  const now = Date.now() / 1000;
+  const pool = redeemPool(now, [{ id: 'dead', left: 10 }]);
+  pool.providers[0].accounts[0].error = 'credential_dead:invalid_grant';
+  mock.control.usageLimits = pool;
+  await openCodexAccounts();
+  const card = $('.su-account[data-account="dead"]'), copy = card.querySelector('.su-auth-action');
+  assert.deepEqual([card.querySelector('.su-status').textContent, copy.textContent, tipText(copy)], ['credential_dead · invalid_grant', 'auth add', 'hermes auth add openai-codex']);
+  await click(copy);
+  assert.deepEqual([mock.calls.filter(call => call[0] === 'clipboard').map(call => call[1]), copy.textContent], [['hermes auth add openai-codex'], 'copied']);
+  assert.equal(restPaths().includes('/usage/limits/auth-refresh'), false);
+});
 
 test('a refused reset keeps its button but locks it, naming that every bar is at 80% or more', async () => {
   const now = Date.now() / 1000;

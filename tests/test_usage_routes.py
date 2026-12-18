@@ -177,6 +177,21 @@ class UsageRouteTests(unittest.TestCase):
 		self.assertEqual(client.post(f"{PREFIX}/usage/limits/redeem?profile=other", json={"provider": "openai-codex", "account": "7ad3ca"}).status_code, 422)
 		self.assertEqual(calls, [])
 
+	def test_auth_refresh_renews_the_named_login_then_reads_again_whatever_the_outcome(self):
+		refreshed, runs = [], []
+		class Sampler(FakeSampler):
+			def run_once(self):
+				runs.append(1)
+		for status in ("refreshed", "failed"):
+			client = self.client(auth_refresher=lambda account_id, status=status: refreshed.append(account_id) or {"status": status}, limits_sampler=Sampler)
+			response = client.post(f"{PREFIX}/usage/limits/auth-refresh?profile=default", json={"provider": "openai-codex", "account": "7ad3ca"})
+			self.assertEqual((response.status_code, response.json()), (200, {"status": status, "profile": "default"}))
+		self.assertEqual((refreshed, runs), (["7ad3ca", "7ad3ca"], [1, 1]))
+		client = self.client(auth_refresher=lambda account_id: refreshed.append(account_id))
+		for body in ({"provider": "anthropic", "account": "7ad3ca"}, {"provider": "openai-codex", "account": "../x"}, {"provider": "openai-codex", "account": "7ad3ca", "force": True}):
+			self.assertEqual(client.post(f"{PREFIX}/usage/limits/auth-refresh", json=body).status_code, 422, body)
+		self.assertEqual(len(refreshed), 2)
+
 	def test_collect_reads_the_providers_through_the_sampler_and_reports_its_cooldown(self):
 		answers = [{"status": "collected", "error": None, "generated_at": NOW, "last_collect_at": NOW, "next_collect_at": NOW + 30}, {"status": "cooldown", "error": None, "generated_at": NOW + 17.7, "last_collect_at": NOW, "next_collect_at": NOW + 30}]
 		class Sampler(FakeSampler):

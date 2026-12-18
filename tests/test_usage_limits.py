@@ -260,6 +260,14 @@ class StoreTests(unittest.TestCase):
 		self.assertEqual((dead["error"], dead["label"], dead["windows"], dead["stale"]), ("internal_error", "account dead01", [], True))
 		self.assertEqual(provider["error"], "internal_error")
 
+	def test_an_http_status_and_provider_code_are_stored_while_free_text_is_not(self):
+		for stored, expected in (("http_401:token_expired", "http_401:token_expired"), ("credential_dead:invalid_grant", "credential_dead:invalid_grant"),
+				("http_401:expired token", "internal_error"), ("http_401:sk-proj-Secret9x", "internal_error"), ("http_99", "internal_error"), ("credential_dead:", "internal_error")):
+			with self.subTest(stored):
+				self.store.record(codex(account("7ad3ca", NOW - 10, [window("weekly", 5.0)], error=stored)), checked_at=NOW)
+				acct = limits.limits_payload(self.store, hours=1, now=NOW)["providers"][0]["accounts"][0]
+				self.assertEqual(acct["error"], expected)
+
 	def test_one_long_stopped_account_does_not_widen_the_read_of_active_accounts(self):
 		with self.store._writer() as connection:
 			for step in range(12 * 96, 1, -1):
@@ -397,6 +405,7 @@ class FakeEntry:
 		self.label = row.get("label")
 		self.priority = row.get("priority", 0)
 		self.last_status = row.get("last_status")
+		self.last_error_reason = row.get("last_error_reason")
 		self.auth_type = row.get("auth_type", "api_key")
 		self.runtime_api_key = row.get("access_token", "")
 		self.runtime_base_url = row.get("base_url")
@@ -507,6 +516,37 @@ class CollectorTests(unittest.TestCase):
 			self.assertEqual({p["provider"]: (p["auth"], p["error"], len(p["accounts"])) for p in payload["providers"]}, {"anthropic": ("logged_out", None, 0), "openai-codex": ("ok", None, 6)})
 			self.assertNotIn(b"tok-", path.read_bytes())
 			self.assertNotIn(b"example", path.read_bytes())
+
+	def test_a_failed_read_names_its_http_status_and_provider_code_but_no_message(self):
+		class Response:
+			def __init__(self, status, body):
+				self.status_code, self.body = status, body
+
+			def json(self):
+				if self.body is None:
+					raise ValueError("not JSON")
+				return self.body
+		failures = {
+			"expired": SimpleNamespace(response=Response(401, {"error": {"code": "token_expired", "message": "Provided token tok-secret is expired"}})),
+			"grant": SimpleNamespace(response=Response(400, {"error": "invalid_grant", "error_description": "see https://secret.invalid"})),
+			"html": SimpleNamespace(response=Response(503, None)),
+			"prose": SimpleNamespace(response=Response(401, {"detail": {"code": "not a code tok-secret"}})),
+			"token": SimpleNamespace(response=Response(401, {"error": "sk-proj-Secret9x"})),
+			"offline": OSError("connect to https://secret.invalid"),
+		}
+		pool = {"openai-codex": [{"id": f"{token[:4]}01", "priority": index, "access_token": token} for index, token in enumerate(failures)]
+			+ [{"id": "dead01", "priority": 9, "access_token": "tok-d", "last_status": "dead", "last_error_reason": "refresh_token_reused"}]}
+		symbols = self.symbols(pool)
+
+		def fetch(provider, on_error, **kwargs):
+			on_error(failures[kwargs["api_key"]])
+			return None
+		symbols["fetch_account_usage"] = fetch
+		with patch.object(limits, "native_symbols", return_value=symbols):
+			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
+		self.assertEqual({a["id"]: a["error"] for a in reading["accounts"]}, {"expi01": "http_401:token_expired", "gran01": "http_400:invalid_grant",
+			"html01": "http_503", "pros01": "http_401", "toke01": "http_401", "offl01": "refresh_failed", "dead01": "credential_dead:refresh_token_reused"})
+		self.assertNotIn("ecret", repr(reading))
 
 	def test_one_key_on_two_routes_is_two_accounts(self):
 		# Proxy credentials shared across routes do not establish account identity.
