@@ -195,6 +195,36 @@ test('pace tick and windows follow the contract keys', () => {
   assert.deepEqual(catalog.map(item => item.key), ['five_hour', 'weekly', 'w7200', 'weekly:gpt']);
 });
 
+test('windows without a provider label are named by their length, in hours below a day', () => {
+  const label = win => usage.windowLabel(win);
+  assert.equal(label({ key: 'w2592000', label: null, window_seconds: 2592000 }), '30 days');
+  assert.equal(label({ key: 'w2592000_2' }), '30 days', 'the length is read from the key when the window has no duration');
+  assert.equal(label({ key: 'w18000_2', window_seconds: 18000 }), '5 hours');
+  assert.equal(label({ key: 'w129600' }), '36 hours');
+  assert.equal(label({ key: 'w86400' }), '1 day');
+  assert.equal(label({ key: 'w5400' }), '90 minutes');
+  assert.equal(label({ key: 'five_hour' }), '5 hours', 'a named window seen only in history has no provider label');
+  assert.equal(label({ key: 'weekly' }), '7 days');
+  assert.equal(label({ key: 'five_hour', label: 'Current session' }), 'Current session');
+  assert.equal(label({ key: 'w2592000', label: 'Usage pool', window_seconds: 2592000 }), 'Usage pool', 'a provider label wins over the length');
+});
+
+test('a window no current account reports is offered only while the chart range still shows its samples', () => {
+  const now = 1_000_000_000, D = 86400;
+  const provider = history => ({ accounts: [{ windows: [{ key: 'weekly', label: 'Weekly', window_seconds: 604800 }] }], history: usage.limitHistoryRows(history) });
+  const gone = { account: 'gone', window: 'w2592000', t: [now - 5 * D, now - 4 * D], remaining_percent: [100, 100] };
+  const pooled = provider([gone, { account: 'a', window: 'weekly', t: [now - 30 * D], remaining_percent: [50] }]);
+  const range = past => ({ weekly: { past, future: 168 }, session: { past: 5, future: 24 } });
+  assert.deepEqual(usage.windowCatalog(pooled, { now, range: range(168) }).map(item => `${item.key}=${item.label}`), ['weekly=Weekly', 'w2592000=30 days']);
+  assert.deepEqual(usage.windowCatalog(pooled, { now, range: range(24) }).map(item => item.key), ['weekly'], 'a current window stays even when its history is older than the range');
+  assert.deepEqual(usage.windowCatalog(pooled).map(item => item.key), ['weekly', 'w2592000'], 'without a range every recorded window is kept');
+  assert.deepEqual(usage.windowCatalog(provider([{ ...gone, ended_at: now - 12 * 3600 }]), { now, range: range(24) }).map(item => item.key), ['weekly', 'w2592000'], 'a series runs until it was closed');
+  const session = { accounts: [], history: usage.limitHistoryRows([{ account: 'a', window: 'five_hour', t: [now - 6 * 3600], remaining_percent: [80] }]) };
+  assert.deepEqual(usage.windowCatalog(session, { now, range: range(720) }).map(item => item.key), [], 'a session window follows the session range');
+  const xai = { accounts: [{ windows: [{ key: 'w2592000', label: 'Usage pool', window_seconds: 2592000 }] }], history: [] };
+  assert.deepEqual(usage.sharedWindowCatalog([pooled, xai]).map(item => `${item.key}=${item.label}`), ['weekly=Weekly', 'w2592000=Usage pool'], 'a provider still reporting the window names it, not another\'s history');
+});
+
 test('lookback stops are discrete, labeled and drive how much history the limits query asks for', () => {
   assert.equal(usage.USAGE_DEFAULTS.lookback, 12);
   const last = usage.LOOKBACK_STOPS.length - 1;

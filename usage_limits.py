@@ -296,6 +296,9 @@ def normalize_snapshot(provider, snapshot):
 	used_keys = set()
 	for window, duration in zip(windows, seconds):
 		label = str(getattr(window, "label", "") or "")[:64]
+		# Hermes names a Codex window of unrecognized length by its response slot (primary "Session", secondary "Weekly"): a Free plan's 30-day window came out as "Session". Let the page name it by its length.
+		if provider == "openai-codex" and duration is not None and _CODEX_LABEL_BY_SECONDS.get(duration) != label:
+			label = ""
 		scope = "model" if getattr(window, "scope", "account") == "model" else "account"
 		key, model = window_key(label, duration, scope)
 		unique, suffix = key, 2

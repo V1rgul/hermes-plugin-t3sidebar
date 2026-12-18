@@ -100,7 +100,7 @@ test('folding accounts and a fetch in flight do not read the limits history agai
   await renderLimits();
   const counter = countWindowReads(limitsData());
   assert.ok(document.querySelectorAll('.su-pooled').length >= 2, 'the fixture charts several providers');
-  assert.equal(windowButtons().includes('w7200'), false, 'the historical-only window is absent before the refresh');
+  assert.equal(windowButtons().includes('2 hours'), false, 'the historical-only window is absent before the refresh');
   await act(async () => document.querySelector('.su-disclosure').click());
   await tick();
   assert.equal(document.querySelector('.su-disclosure').getAttribute('aria-expanded'), 'true');
@@ -119,8 +119,8 @@ test('folding accounts and a fetch in flight do not read the limits history agai
   release();
   await act(async () => { await refetch; });
   await tick(); await tick();
-  assert.deepEqual(windowButtons(), ['5-hour', 'Weekly', 'w7200'], 'the historical-only window joins the shared selector under its key');
-  await act(async () => [...document.querySelectorAll('.su-limits-controls [role="group"][aria-label="Window"] button')].find(button => button.textContent === 'w7200').click());
+  assert.deepEqual(windowButtons(), ['5-hour', 'Weekly', '2 hours'], 'the historical-only window joins the shared selector, named by its length');
+  await act(async () => [...document.querySelectorAll('.su-limits-controls [role="group"][aria-label="Window"] button')].find(button => button.textContent === '2 hours').click());
   await tick(); await tick();
   assert.deepEqual(chartWindows(), ['w7200', 'weekly']);
 });

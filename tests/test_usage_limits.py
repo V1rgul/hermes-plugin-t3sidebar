@@ -362,6 +362,10 @@ class NormalizeTests(unittest.TestCase):
 		mismatch = {"rate_limit": {"primary_window": {"used_percent": 5, "limit_window_seconds": 18000}}}
 		out = limits.normalize_snapshot("openai-codex", self.snap([W(label="Weekly", used_percent=5.0, reset_at=None, scope="account")], raw=mismatch))
 		self.assertEqual((out["windows"][0]["key"], out["windows"][0]["window_seconds"]), ("weekly", None))
+		# Hermes keeps the slot name "Session" for a primary window of unrecognized length, such as a Free plan's 30 days.
+		monthly = {"rate_limit": {"primary_window": {"used_percent": 0, "limit_window_seconds": 2592000}}}
+		out = limits.normalize_snapshot("openai-codex", self.snap([W(label="Session", used_percent=0.0, reset_at=None, scope="account")], raw=monthly))
+		self.assertEqual([(w["key"], w["label"], w["window_seconds"]) for w in out["windows"]], [("w2592000", None, 2592000)])
 
 	def test_label_only_and_null_values(self):
 		W = SimpleNamespace

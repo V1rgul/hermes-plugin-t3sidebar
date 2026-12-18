@@ -4258,10 +4258,28 @@ export function verdictText(verdict, now) {
   if (verdict?.status === 'ok') return `On track for the next ${VERDICT_DAYS} days: nothing runs out and little expires unused`;
   return `Not enough recent readings to judge the next ${VERDICT_DAYS} days`;
 }
-export function windowCatalog(provider) {
+// Whole days or hours read naturally; a 5-hour window must not show as a fraction of a day.
+export function durationLabel(seconds) {
+  if (!(seconds > 0)) return null;
+  const [size, unit] = seconds % DAY_S === 0 ? [DAY_S, 'day'] : seconds % HOUR_S === 0 ? [HOUR_S, 'hour'] : [60, 'minute'];
+  const count = Math.max(1, Math.round(seconds / size));
+  return `${count} ${unit}${count === 1 ? '' : 's'}`;
+}
+const NAMED_WINDOW_SECONDS = { five_hour: 5 * HOUR_S, weekly: 7 * DAY_S };
+// History rows carry no label, and the backend keys a duration it has no name for as `w<seconds>`: name such windows by their length rather than their key.
+export function windowLabel(win) {
+  const key = String(win?.key ?? ''), base = key.split(':')[0].replace(/_\d+$/, ''), unnamed = /^w(\d+)$/.exec(base);
+  return win?.label || durationLabel(finiteOrNull(win?.window_seconds) ?? (unnamed ? Number(unnamed[1]) : NAMED_WINDOW_SECONDS[base])) || key;
+}
+// `visible` ({ now, range }) offers a window no current account reports only while the chart range it would use still shows its samples; a series closed by `ended_at` lasts until that row.
+export function windowCatalog(provider, visible = null) {
   const found = new Map();
-  for (const account of provider?.accounts || []) for (const win of account.windows || []) if (!found.has(win.key)) found.set(win.key, { key: win.key, label: win.label || win.key, seconds: finiteOrNull(win.window_seconds) });
-  for (const item of provider?.history || []) if (typeof item?.window === 'string' && !found.has(item.window)) found.set(item.window, { key: item.window, label: item.window, seconds: null });
+  for (const account of provider?.accounts || []) for (const win of account.windows || []) if (!found.has(win.key)) found.set(win.key, { key: win.key, label: windowLabel(win), seconds: finiteOrNull(win.window_seconds), current: true });
+  for (const item of provider?.history || []) {
+    if (typeof item?.window !== 'string' || found.has(item.window)) continue;
+    if (visible && !(item.t >= visible.now - (visible.range?.[rangeGroup(item.window)]?.past ?? 0) * HOUR_S)) continue;
+    found.set(item.window, { key: item.window, label: windowLabel({ key: item.window }), seconds: null, current: false });
+  }
   return [...found.values()].sort((a, b) => windowRank(a.key) - windowRank(b.key) || (a.seconds ?? 0) - (b.seconds ?? 0) || a.key.localeCompare(b.key));
 }
 function windowRank(key) { const base = key.split(':')[0]; return (key.includes(':') ? 10 : 0) + (base === 'five_hour' ? 0 : base === 'weekly' ? 1 : 2); }
@@ -4271,7 +4289,8 @@ export function limitsProviderOrder(providers) {
 }
 export function sharedWindowCatalog(providers, catalogs = null) {
   const found = new Map();
-  for (const provider of providers || []) if (provider?.auth !== 'logged_out') for (const item of catalogs?.get(provider) ?? windowCatalog(provider)) if (!found.has(item.key)) found.set(item.key, item);
+  // A provider that still reports the window names it better than another's history-only fallback.
+  for (const provider of providers || []) if (provider?.auth !== 'logged_out') for (const item of catalogs?.get(provider) ?? windowCatalog(provider)) if (!found.has(item.key) || (item.current && !found.get(item.key).current)) found.set(item.key, item);
   return [...found.values()].sort((a, b) => windowRank(a.key) - windowRank(b.key) || (a.seconds ?? 0) - (b.seconds ?? 0) || a.key.localeCompare(b.key));
 }
 // Backend keys of the form `<period>:<model>` are model-scoped; use short labels to keep the toolbar compact.
@@ -4658,7 +4677,12 @@ function LimitsView({ query, prefs, update, toolbar, redeem, unsettled, auth }) 
   const now = useMemo(() => Date.now() / 1000, [query.dataUpdatedAt]);
   const providers = useMemo(() => limitsProviderOrder(data?.providers || []), [data]);
   const active = useMemo(() => providers.filter(item => item.auth !== 'logged_out'), [providers]);
-  const catalogs = useMemo(() => new Map(active.map(provider => [provider, windowCatalog(provider)])), [active]);
+  // Preferences are revalidated into new objects on every change, so key the catalogs on the past ranges themselves: folding an account must not rescan the history.
+  const weeklyPast = prefs.range.weekly.past, sessionPast = prefs.range.session.past;
+  const catalogs = useMemo(() => {
+    const visible = { now, range: { weekly: { past: weeklyPast }, session: { past: sessionPast } } };
+    return new Map(active.map(provider => [provider, windowCatalog(provider, visible)]));
+  }, [active, now, weeklyPast, sessionPast]);
   const windows = useMemo(() => sharedWindowCatalog(active, catalogs), [active, catalogs]);
   const selected = chartWindow(windows, prefs.window);
   const setExpanded = useCallback((id, open) => update(previous => ({ accounts: { ...previous.accounts, [id]: open } })), [update]);
@@ -5370,7 +5394,7 @@ function LimitResetLine({ provider, account, grant, windows, now, redeem, unsett
 }
 function RedeemLoss({ loss }) {
   if (!loss) return null;
-  const name = (loss.win.label || loss.win.key).toLowerCase();
+  const name = windowLabel(loss.win).toLowerCase();
   if (loss.percent === null) return h('p', { className: 'su-redeem-lost' }, h('span', null, `The ${name} allowance left now is unknown.`));
   const restored = 100 - loss.percent;
   return h('div', { className: 'su-redeem' },
@@ -5384,9 +5408,10 @@ function LimitWindowRow({ win, now, selected, gain = 0 }) {
   const remaining = Number.isFinite(win.remaining_percent) ? clamp(win.remaining_percent, 0, 100) : null;
   const pace = paceRemainingPercent(win, now);
   const resets = Number.isFinite(win.resets_at) ? win.resets_at > now ? `resets in ${formatDurationShort(win.resets_at - now)}` : 'reset due' : '—';
-  const summary = `${win.label || win.key}: ${remaining === null ? 'unknown' : `${Math.round(remaining)}% left`}${pace === null ? '' : `, ${Math.round(pace)}% of the window left`}`;
+  const label = windowLabel(win);
+  const summary = `${label}: ${remaining === null ? 'unknown' : `${Math.round(remaining)}% left`}${pace === null ? '' : `, ${Math.round(pace)}% of the window left`}`;
   return h('div', { className: 'su-window', 'data-window': win.key, 'data-selected': selected },
-    pageTipped(win.label || win.key, h('span', { className: 'su-window-label' }, win.label || win.key)),
+    pageTipped(label, h('span', { className: 'su-window-label' }, label)),
     pageTipped(pace === null ? summary : `${summary}. The tick marks where an even spend would be.`, h('div', { className: 'su-bar', role: 'img', 'aria-label': summary },
       h('span', { className: 'su-bar-track' }),
       // Overlap the preview under the fill so their rounded ends do not leave a notch.

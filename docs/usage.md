@@ -18,7 +18,7 @@ Four charts on one time axis: tokens, API-equivalent cost, user messages and par
 
 ## Limits tab
 
-For each provider and window (5-hour, weekly or model-scoped), the chart converts each account's remaining percentage to units using its plan at that time, then adds the units. The vertical scale covers the largest capacity in view. The headline, **Accounts** card and future resets use the current pool. Removing an account takes effect at the next successful pool check, without erasing its history or counting the drop in capacity as usage.
+For each provider and window (5-hour, weekly or model-scoped), the chart converts each account's remaining percentage to units using its plan at that time, then adds the units. The vertical scale covers the largest capacity in view. The headline, **Accounts** card and future resets use the current pool. Removing an account takes effect at the next successful pool check, without erasing its history or counting the drop in capacity as usage. A window that no current account reports, such as the monthly window of a plan an account has since left, stays in the **Window** selector only while the chart's past range still shows its samples. Windows of any other length are named by it (`30 days`, `2 hours`).
 
 Past samples are a solid area; after the **Now** line, a dashed projection drains at the recent average rate (twelve hours by default, adjustable from one hour to 30 days with the pencil beside the averaging label) and steps up when an account's window resets. When a range change brings a different capacity into view, both axes glide together unless reduced motion is enabled. The **Accounts** card under each chart lists each account with its pool priority, plan, windows and reset times.
 
