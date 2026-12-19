@@ -123,7 +123,7 @@ for (const mode of ['filter', 'new']) {
 			for (const path of paths) assert.equal(button(`Filter for ${path}`).disabled, false);
 			await click(button('Project icon: rocket'));
 			const write = mock.calls.find(call => call[2] === 'projects.update');
-			assert.deepEqual(write[3], { id: 'p_multi', icon: 'rocket' });
+			assert.deepEqual(write[3], { id: 'p_multi', icon: 'rocket', profile: 'default' });
 			assert.equal(selected.length, 0); assert.equal(closed.length, 0, 'an edit keeps the picker and the project menu open');
 			assert.equal(button('Project icon: rocket').getAttribute('aria-pressed'), 'true');
 		} finally { window.removeEventListener('contextmenu', coordinator, true); }

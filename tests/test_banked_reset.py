@@ -79,6 +79,25 @@ class RedeemTests(unittest.TestCase):
 		with self.assertRaises(RuntimeError):
 			self.redeem("7ad3ca", symbols)
 
+	def test_an_unbound_override_receives_no_usage_credit_or_redemption_request(self):
+		from agent.allowance.route import destination_bound
+		from hermes_cli import auth
+
+		self.pool["openai-codex"] = [{"id": "7c202b", "source": "manual:device_code", "access_token": "fixture", "base_url": "https://chatgpt.com/backend-api/codex"}]
+		symbols = dict(self.symbols(), destination_bound=destination_bound, _codex_backend_urls=lambda base: (), _codex_headers=lambda *args: {})
+		with patch.object(auth, "read_credential_pool", return_value=self.pool), patch("agent.allowance.route._declared_mirror", return_value="different"), patch.object(limits, "native_symbols", return_value=symbols):
+			(reading,) = limits.collect_native(claude_login=collector_tests.NO_CLAUDE, credits_fetcher=lambda *args: self.calls.append("credits"))
+			outcome = self.redeem("7c202b", symbols)
+		self.assertEqual(self.calls, [])
+		self.assertEqual((reading["accounts"][0]["error"], outcome["status"]), ("unavailable", "unavailable"))
+
+	def test_only_pre_allowance_hosts_can_use_an_exact_stored_https_route_without_the_guard(self):
+		entry = SimpleNamespace(base_url=ROUTE, runtime_api_key="fixture")
+		for legacy, base, expected in [(False, ROUTE, "unavailable"), (True, "https://other.invalid", "unavailable"), (True, ROUTE, None)]:
+			with self.subTest(legacy=legacy, base=base):
+				_, error = limits.codex_slot({"legacy_codex_route": legacy}, entry, base, entry.runtime_api_key)
+				self.assertEqual(error, expected)
+
 	def test_a_second_redemption_is_refused_while_one_runs(self):
 		lock = threading.Lock()
 		lock.acquire()

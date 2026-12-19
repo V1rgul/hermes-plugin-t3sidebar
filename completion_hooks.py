@@ -1,4 +1,4 @@
-"""`codex_app_server` bypasses `on_session_end`; usage or stored replies cannot prove success.
+"""Only a matching `on_session_end` can prove success, including for runtimes that return before the ordinary finalizer.
 
 Hermes emits `pre_llm_call` after session persistence but before turn-start compaction; a veto can end the turn without inference.
 """

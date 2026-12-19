@@ -138,6 +138,17 @@ class CompletionHookTests(unittest.TestCase):
 		self.end(turn="native-turn")
 		self.assertEqual(self.markers()["human"]["done_token"], "native-turn")
 
+	def test_native_early_return_records_only_successful_codex_turns(self):
+		from agent.turn_context import _collect_pre_llm_call_context
+		from agent.turn_observer_lifecycle import observe_turn_completion
+
+		agent = SimpleNamespace(session_id="human", model="test", platform="cli", api_mode="codex_app_server")
+		for turn, result in [("failed", {"completed": False, "error": "fixture"}), ("success", {"completed": True})]:
+			with patch("hermes_cli.lifecycle.invoke_hook", self.manager.invoke_hook), observe_turn_completion(agent) as observation:
+				_collect_pre_llm_call_context(agent, effective_task_id="task", turn_id=turn, original_user_message="fixture", messages=[], conversation_history=[])
+				observation.result = result
+			self.assertEqual(self.markers().get("human", {}).get("done_token"), turn if result["completed"] else None)
+
 	def test_success_records_without_desktop_then_dedupes_after_ack(self):
 		self.assertEqual(self.begin(), [])
 		self.assertEqual(self.end(), [])

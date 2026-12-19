@@ -472,6 +472,7 @@ class CollectorTests(unittest.TestCase):
 			"read_credential_pool": lambda: pool,
 			"_pool_entry_route_base_url": lambda provider, entry: "https://example.invalid/backend-api/codex",
 			"_pool_entry_host": lambda provider, entry: "example.invalid",
+			"destination_bound": lambda provider, base, token: True,
 		}
 
 	def test_collects_vetted_pools_read_only_without_keeping_tokens(self):
@@ -551,6 +552,39 @@ class CollectorTests(unittest.TestCase):
 		self.assertEqual({a["id"]: a["error"] for a in reading["accounts"]}, {"expi01": "http_401:token_expired", "gran01": "http_400:invalid_grant",
 			"html01": "http_503", "pros01": "http_401", "toke01": "http_401", "offl01": "refresh_failed", "dead01": "credential_dead:refresh_token_reused"})
 		self.assertNotIn("ecret", repr(reading))
+
+	def test_codex_throttle_keeps_its_http_status_through_the_native_fetcher(self):
+		from agent import account_usage_cache as cache, credential_pool
+		from agent.account_usage import fetch_account_usage
+		import httpx
+
+		pool = {"openai-codex": [{"id": "seat01", "access_token": "synthetic-throttled"}]}
+		symbols = self.symbols(pool)
+		symbols["fetch_account_usage"] = fetch_account_usage
+		self.enterContext(patch.object(credential_pool, "_codex_principal_identity", side_effect=lambda token: ("seat", "member") if token.startswith("synthetic-") else None))
+		self.enterContext(patch.dict(cache._rate_limited_until, clear=True))
+		self.enterContext(patch.dict(cache._failed, clear=True))
+		self.enterContext(patch.object(limits, "native_symbols", return_value=symbols))
+		response = httpx.Response(429, request=httpx.Request("GET", "https://example.invalid/usage"), headers={"Retry-After": "600"})
+		with patch.object(httpx.Client, "get", return_value=response) as get:
+			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
+		get.assert_called_once()
+		(account,) = reading["accounts"]
+		self.assertEqual(account["error"], "http_429")
+		self.assertIsNone(account["snapshot"])
+		# A renewed token for the same principal still owes the wait. Another account on the same endpoint does not.
+		pool["openai-codex"][0]["access_token"] = "synthetic-renewed"
+		pool["openai-codex"].append({"id": "seat02", "access_token": "other"})
+		fetched = []
+		symbols["fetch_account_usage"] = self.symbols(pool, fetched)["fetch_account_usage"]
+		with patch.object(limits, "_monotonic", return_value=time.monotonic() + 300):
+			(reading,) = limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
+		self.assertEqual([a["error"] for a in reading["accounts"]], ["http_429", None])
+		self.assertEqual([params["api_key"] for _, params in fetched], ["other"])
+		fetched.clear()
+		with patch.object(limits, "_monotonic", return_value=time.monotonic() + 601):
+			limits.collect_native(claude_login=NO_CLAUDE, join_timeout=HANG_GUARD_S)
+		self.assertCountEqual([params["api_key"] for _, params in fetched], ["synthetic-renewed", "other"])
 
 	def test_one_key_on_two_routes_is_two_accounts(self):
 		# Proxy credentials shared across routes do not establish account identity.
@@ -728,7 +762,7 @@ class CollectorTests(unittest.TestCase):
 
 		token = xai_jwt("healthy")
 		pool = {
-			"openai-codex": [{"id": "7ad3ca", "access_token": "tok-b", "base_url": "https://chatgpt.com/backend-api/codex"}],
+			"openai-codex": [{"id": "7ad3ca", "source": "manual:device_code", "access_token": "tok-b", "base_url": "https://chatgpt.com/backend-api/codex"}],
 			"xai-oauth": [
 				{"id": "x00001", "access_token": token, "base_url": XAI_ROUTE, "auth_type": "oauth", "refresh_token": "r"},
 				{"id": "x00002", "access_token": xai_jwt("key"), "base_url": "https://cli-chat-proxy.grok.com/v1", "auth_type": "api_key"},

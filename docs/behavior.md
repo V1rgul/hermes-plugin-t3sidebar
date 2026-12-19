@@ -61,6 +61,6 @@ Card geometry can be themed with three CSS variables: `--sf-card-content` (40px)
 - The Desktop UI uses the public plugin SDK. The backend companion relies on version-sensitive Hermes internals for session listing, runtime status and archives; when they are unavailable, status shows as unknown and the actions that depend on it are disabled rather than guessed. Without the companion, the SDK's first 500 sessions remain browsable, without organization or archive actions.
 - Pins and snoozes are plugin metadata, separate from Hermes's native pins. Snoozing never stops or resumes a session.
 - Archived sessions that are also hidden in Hermes stay hidden after Unarchive.
-- Done does not mark old history retroactively, and Hermes's opt-in `codex_app_server` runtime records no completion.
+- Done does not mark old history retroactively. The opt-in `codex_app_server` runtime needs Hermes's early-return completion hook (present in 1.0.7) to report a successful turn.
 - Older settlement metadata from the plugin's Session Flow days is kept but not treated as archival; archive those sessions explicitly.
 - Drag and reorder, bulk selection and cross-profile aggregation are not implemented. T3 Code's worktree, PR and terminal orchestration are out of scope.

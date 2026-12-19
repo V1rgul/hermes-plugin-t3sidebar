@@ -825,9 +825,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     return fn();
   });
   // Even an active socket can multiplex profiles; omitting the selector addresses its launch profile.
-  const scopedRequest = (scope, method, params, route) => dispatch(scope, route, () => {
+  const scopedRequest = (scope, method, params, route, timeoutMs) => dispatch(scope, route, () => {
     const request = { ...params, profile: servedProfile(scope, route) };
-    return route === undefined ? env.host.request(method, request) : env.host.requestProfile(route, method, request);
+    return route === undefined ? env.host.request(method, request) : env.host.requestProfile(route, method, request, timeoutMs);
   });
   const openSession = (scope, id, route, options) => dispatch(scope, route, () => env.host.openSession(id, {
     profile: scope.profile, intent: 'in-place', ...(route && { route }), ...options
@@ -1296,7 +1296,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     // commands.catalog lists loaded registrations, not installed plugins.
     async autotitlerAvailable(scope) {
       const route = await routeFor(scope);
-      const catalog = await fenced(scope, () => env.host.requestProfile(route, 'commands.catalog', {}));
+      const catalog = await scopedRequest(scope, 'commands.catalog', {}, route);
       return !catalog?.plugin_discovery_error && !!catalog?.plugin_commands && Object.hasOwn(catalog.plugin_commands, 'autotitler');
     },
     async autotitlerRename(scope, row) {
@@ -1308,7 +1308,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         const route = await routeFor(scope);
         // Do not block list reads for the duration of a model call.
         // The gateway runs a command inside a session and refuses one without `session_id` as not_found; that session is the lineage's owner, since a compression tip has no live session of its own there. The dashboard backend ignores it. The gateway answers `exec`, the dashboard `plugin`.
-        const result = await fenced(scope, () => env.host.requestProfile(route, 'command.dispatch', { name: 'autotitler', arg: `rename-now ${id}`, session_id: durableId(row) }, 120_000));
+        const result = await scopedRequest(scope, 'command.dispatch', { name: 'autotitler', arg: `rename-now ${id}`, session_id: durableId(row) }, route, 120_000);
         const output = (result?.type === 'exec' || result?.type === 'plugin') && typeof result.output === 'string' ? result.output.trim() : '';
         // AutoTitler replies "<first 8 id chars> <action> <title or reason>".
         const [, prefix, outcome, detail = ''] = /^(\S+)\s+(\S+)\s*([\s\S]*)$/.exec(output) || [];
@@ -1397,7 +1397,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           throw new Error('Moving requires confirmed idle status; this session is now busy.');
         }
         await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
-        const result = await fenced(scope, () => env.host.requestProfile(route, 'session.workspace.move', { session_key: id, cwd: target.path }));
+        const result = await scopedRequest(scope, 'session.workspace.move', { session_key: id, cwd: target.path }, route);
         const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/workspace`));
         if (result?.cwd !== target.path || saved?.profile !== servedProfile(scope, route) || saved?.id !== id || saved.cwd !== target.path || !saved.project) {
           throw new Error('The server did not confirm this exact session workspace move. Refresh and retry.');
@@ -1439,7 +1439,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       let dispatched = false, confirmed = false, adopted = false;
       try {
         const route = await routeFor(scope);
-        const rpc = (method, params) => fenced(scope, () => env.host.requestProfile(route, method, params));
+        const rpc = (method, params) => scopedRequest(scope, method, params, route);
         await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
         const catalog = await rpc('projects.list', {});
         if (!Array.isArray(catalog?.projects)) throw new Error('Invalid native project catalog.');

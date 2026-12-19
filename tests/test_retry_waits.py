@@ -5,7 +5,8 @@ from unittest.mock import patch
 from agent.chat_completion_wait_notice import wait_notice_text
 from agent.session_activity import bound_activity_description
 from agent.status_output import StatusOutputMixin
-from agent.turn_recovery import compute_error_backoff, interruptible_backoff_sleep
+from agent.turn_api_error import interruptible_backoff_sleep
+from agent.turn_recovery import compute_error_backoff
 from agent.turn_recovery_autorecover import ladder_notice
 
 from test_backend import backend
@@ -47,7 +48,8 @@ def sleep_through(agent, wait, label):
 	"""Runs the real backoff sleep on a fake clock, so its 30 s heartbeat stamps without waiting."""
 	clock = SimpleNamespace(now=0.0)
 	fake = SimpleNamespace(time=lambda: clock.now, sleep=lambda seconds: setattr(clock, "now", clock.now + seconds))
-	with patch("agent.turn_recovery.time", fake):
+	# Patch the clock where the API error handler's sleep is defined, including before Hermes moved it to turn_interrupt_exit.
+	with patch(f"{interruptible_backoff_sleep.__module__}.time", fake):
 		return interruptible_backoff_sleep(agent, wait, None, messages=[], conversation_history=None, api_call_count=1,
 			abort_message="synthetic", interrupt_text="synthetic", activity_label=label)
 

@@ -557,7 +557,7 @@ def xai_snapshot(payload, fetched_at):
 
 
 def native_symbols():
-	symbols = {}
+	symbols: dict = {"destination_bound": None}
 
 	def take(module, name):
 		try:
@@ -570,6 +570,15 @@ def native_symbols():
 	take("hermes_cli.auth", "read_credential_pool")
 	take("hermes_cli.inventory", "_pool_entry_route_base_url")
 	take("hermes_cli.inventory", "_pool_entry_host")
+	try:
+		from agent.allowance.route import destination_bound
+	except ModuleNotFoundError as exc:
+		if exc.name == "agent.allowance":
+			symbols["legacy_codex_route"] = True
+	except ImportError:
+		pass
+	else:
+		symbols["destination_bound"] = destination_bound
 	take("agent.account_usage", "_codex_backend_urls")
 	take("agent.account_usage", "_codex_headers")
 	take("agent.account_usage", "fetch_account_usage")
@@ -653,6 +662,29 @@ def _collect_claude_code(symbols, clock, login_reader, profile_fetcher=_fetch_cl
 
 def account_route(symbols, provider, entry):
 	return symbols["_pool_entry_route_base_url"](provider, entry), symbols["_pool_entry_host"](provider, entry)
+
+
+def codex_slot(symbols, entry, base_url, token):
+	"""Check the actual destination before any usage, credit or redemption request. A profile override alone is not a grant."""
+	from agent import account_usage_cache as cache
+
+	bound = symbols.get("destination_bound")
+	if symbols.get("legacy_codex_route"):
+		# Before Hermes added allowance routing, accept only an explicit HTTPS endpoint stored on this credential, never an ambient override.
+		url = urlsplit(base_url or "")
+		if (url.scheme != "https" or not url.hostname or url.username is not None or url.query or url.fragment
+				or base_url != getattr(entry, "base_url", None)):
+			return None, "unavailable"
+	elif bound is None or not bound("openai-codex", base_url, token):
+		return None, "unavailable"
+	# Share the picker's account and endpoint deadline even before the first good reading. The last-known snapshot API requires a prior success.
+	identity = cache._identity_id_for("openai-codex", entry)
+	if hasattr(cache, "_rate_limited_until"):
+		key = cache._key("openai-codex", identity, base_url)
+		with cache._lock:
+			if _monotonic() < cache._rate_limited_until.get(key, 0):
+				return identity, "http_429"
+	return identity, None
 
 
 _XAI_REFRESH_LOCK = threading.Lock()
@@ -817,16 +849,18 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 					reading["accounts"].append(account)
 					continue
 				base_url, host = account_route(symbols, provider, entry)
+				# Gateways can share a password without sharing quotas; merge distinct tokens by confirmed identity only after fetching.
+				identity = _token_fingerprint(token)
+				if (host, identity) in seen:
+					continue
+				seen.add((host, identity))
+				if provider == "openai-codex":
+					identity, account["error"] = codex_slot(symbols, entry, base_url, token)
 			except Exception:
 				account["error"] = "internal_error"
-				reading["accounts"].append(account)
-				continue
-			# Gateways can share a password without sharing quotas; Codex tokens for the same account are merged by Hermes's decoded identity after fetching.
-			fingerprint = _token_fingerprint(token)
-			if (host, fingerprint) in seen:
-				continue
-			seen.add((host, fingerprint))
 			reading["accounts"].append(account)
+			if account["error"]:
+				continue
 			if provider == "xai-oauth":
 				account["error"] = xai_gate(entry, base_url, token)
 				if account["error"] == "token_expired":
@@ -836,7 +870,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 				xai_plans.append((account, token))
 			credit = (base_url, token) if pool_credits and provider == "openai-codex" else None
 			slots.append((account, reading, host, credit))
-			requests.append((provider, base_url, token, fingerprint))
+			requests.append((provider, base_url, token, identity))
 	# Back off a failing token endpoint rather than retrying on every sample.
 	if xai_expired and symbols.get("load_pool") is not None and symbols.get("STATUS_EXHAUSTED") is not None and symbols.get("list_profile_names") is not None and _xai_refresh_is_serialized(symbols):
 		asked = _monotonic()
@@ -893,7 +927,12 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 				return _read_anthropic(kwargs["api_key"], own_fetch, clock)
 			if provider == "xai-oauth":
 				return TOKEN_EXPIRED if xai_expiring(kwargs["api_key"]) else xai_snapshot(own_xai(kwargs["api_key"]), clock())
-			return hermes_fetch(provider, **kwargs)
+			snapshot = hermes_fetch(provider, **kwargs)
+			# Hermes now consumes 429 before on_error. Keep only the status, not its free-form retry notice.
+			reason = getattr(snapshot, "unavailable_reason", None)
+			if isinstance(reason, str) and reason.startswith("Rate limited; retry after "):
+				return "http_429"
+			return snapshot
 		results = _fetch_accounts(fetch, requests, join_timeout) if requests else []
 		requests.clear()
 		identities = set()
@@ -925,7 +964,7 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 				account["error"] = "no_data"
 		fetch_credits = credits_fetcher or (lambda base_url, token: _fetch_codex_credits(symbols, base_url, token))
 		for account, reading, _host, credit in slots:
-			if credit is None or account not in reading["accounts"]:
+			if credit is None or account["error"] == "http_429" or account not in reading["accounts"]:
 				continue
 			with _CREDITS_LOCK:
 				due = started - _CREDITS_READ.get((home, "openai-codex", account["id"]), float("-inf")) >= CREDITS_INTERVAL_S

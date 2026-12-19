@@ -83,7 +83,7 @@ test('Move to project sits just before the divider and Project, and moves withou
 	assert.equal(button('Move to Target').getAttribute('aria-pressed'), 'true', 'the picker stays open and shows the new folder');
 	await click(button('Move to Target'));
 	const writes = mock.calls.filter(call => call[2] === 'session.workspace.move');
-	assert.equal(writes.length, 1); assert.deepEqual(writes[0][3], { session_key: 'design', cwd: '/target' });
+	assert.equal(writes.length, 1); assert.deepEqual(writes[0][3], { session_key: 'design', cwd: '/target', profile: 'default' });
 	assert.ok(!mock.calls.some(call => ['open', 'new'].includes(call[0])));
 });
 
@@ -150,7 +150,7 @@ test('compressed conversation move targets its surfaced resume tip rather than t
 	const row = { ...mock.control.rows.find(row => row.id === 'tip'), status: 'idle' };
 	await controller.moveProject(scope, row, project);
 	const write = mock.calls.find(call => call[2] === 'session.workspace.move');
-	assert.deepEqual(write[3], { session_key: 'tip', cwd: '/target' });
+	assert.deepEqual(write[3], { session_key: 'tip', cwd: '/target', profile: 'default' });
 	assert.ok(mock.calls.some(call => call[0] === 'rest' && call[1] === '/sessions/tip/workspace'));
 });
 

@@ -1323,6 +1323,29 @@ test('off-gateway opens, project reads and project creation all use the focused 
   }
 });
 
+test('a remote alias pins project writes, moves and title commands to the served profile, not the socket default', async t => {
+  const { state, routes } = focusedHost(t);
+  const route = routes.find(r => r.connectionId === 'source-b' && r.profile === 'work');
+  route.targetProfile = 'served';
+  state.focusedSessionOwner.set({ connectionId: 'source-b', profile: 'work' });
+  mock.control.runtimeProfile = 'served'; mock.control.workspaceOverride = { profile: 'served' };
+  mock.control.autotitler = true; mock.control.live = [];
+  controller = flow.createController(mock.ctx);
+  const scope = flow.captureScope(), project = { id: '/inferred', cwd: '/inferred', name: 'Inferred' };
+  await controller.updateProject(scope, project, { name: 'Registered' });
+  await controller.updateProject(scope, project, { icon: 'rocket' });
+  const row = { ...mock.control.rows.find(item => item.id === 'design'), status: 'idle' };
+  mock.control.projects.push({ id: 'target', name: 'Target', path: '/target' });
+  await controller.moveProject(scope, row, { id: 'target:/target', path: '/target' });
+  assert.equal(await controller.autotitlerAvailable(scope), true);
+  await controller.autotitlerRename(scope, row);
+  const calls = mock.calls.filter(c => c[0] === 'requestProfile');
+  for (const method of ['projects.list', 'projects.create', 'projects.update', 'projects.get', 'session.workspace.move', 'commands.catalog', 'command.dispatch']) {
+    const sent = calls.filter(c => c[2] === method);
+    assert.ok(sent.length && sent.every(c => c[1] === route && c[3].profile === 'served'), method);
+  }
+});
+
 test('a shared gateway receives the explicit profile through discovery, canonical creation and workspace confirmation', async t => {
   const { state, discover } = focusedHost(t);
   state.gatewayProfile.set('work'); state.profile.set('work');
@@ -2128,7 +2151,7 @@ test('Rename with AutoTitler dispatches rename-now for the surfaced tip and refr
   assert.equal(action.disabled, false);
   await click(action); await tick();
   const dispatch = mock.calls.filter(call => call[0] === 'requestProfile' && call[2] === 'command.dispatch');
-  assert.deepEqual(dispatch.map(call => call[3]), [{ name: 'autotitler', arg: 'rename-now tip', session_id: 'root' }], 'the command titles the tip and runs in the lineage owner\'s session');
+  assert.deepEqual(dispatch.map(call => call[3]), [{ name: 'autotitler', arg: 'rename-now tip', session_id: 'root', profile: 'default' }], 'the command titles the tip and runs in the lineage owner\'s session');
   assert.equal(dispatch[0][1].connectionId, 'source-a');
   assert.equal(row('root').querySelector('.sf-row-title').textContent, 'Regenerated title');
   assert.equal($('.sf-session-menu .sf-menu-heading').textContent, 'Regenerated title', 'the menu stays open and shows the new title');

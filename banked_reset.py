@@ -61,6 +61,9 @@ def redeem(account_id, *, limits, symbols=None, lock=_LOCK):
 		if not token or (dead is not None and getattr(entry, "last_status", None) == dead):
 			return {"status": "unavailable", "available_count": None, "windows_reset": 0}
 		base_url, _host = limits.account_route(symbols, PROVIDER, entry)
+		_, error = limits.codex_slot(symbols, entry, base_url, token)
+		if error:
+			return {"status": "unavailable", "available_count": None, "windows_reset": 0}
 		result = symbols["redeem_codex_reset_credit"](base_url=base_url, api_key=token, force=True)
 		status = getattr(result, "status", None)
 		status = status if status in STATUSES else "unavailable"
