@@ -1911,6 +1911,41 @@ test('a stale ancestor transcript cannot acknowledge Done on a compressed tip un
   assert.deepEqual(mock.control.metadata.completions, {});
 });
 
+test('a reply finishing live in the focused chat clears Done even when the SDK cannot prove the paint', async () => {
+  // A long transcript paints only its latest page and the streamed bubble keeps its first tool row ID, so the SDK check never succeeds.
+  let waits = 0;
+  mock.control.waitForReply = () => { waits++; return false; };
+  const done = token => { mock.control.metadata.completions = { design: { done_token: token, done_at: 123 } }; };
+  const complete = (session_id = 'runtime-design', extra = {}) => mock.control.listener({ type: 'message.complete', session_id, connectionId: 'source-a', profile: 'default', ...extra });
+  const marker = () => mock.control.metadata.completions?.design?.done_token ?? null;
+  plugin.register(mock.ctx);
+  root = createRoot($('#app'));
+  await act(async () => { root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, mock.control.contributions[0].render())); });
+  await tick(); await tick();
+  try {
+    done('opened after a background finish'); await refresh(); await tick();
+    assert.equal(marker(), 'opened after a background finish', 'without a live finish the SDK paint check still decides');
+    assert.ok(waits > 0);
+
+    for (const [label, before] of [
+      ['another session', () => complete('runtime-readme')],
+      ['a replayed frame', () => complete('runtime-design', { replayed: true })],
+      ['another source', () => complete('runtime-design', { connectionId: 'foreign-source' })],
+      ['a turn started after it', () => { complete(); mock.control.listener({ type: 'message.start', session_id: 'runtime-design' }); }],
+      ['a reconnect after it', () => { complete(); mock.control.listener({ type: 'gateway.reconnected' }); }],
+      ['a focus round trip after it', () => { complete(); mock.host.state.focusedStoredSessionId.set('readme'); mock.host.state.focusedStoredSessionId.set('design'); }]
+    ]) {
+      await act(async () => before()); await tick();
+      done(`after ${label}`); await refresh(); await tick();
+      assert.equal(marker(), `after ${label}`, `${label} is no evidence that the focused chat painted the reply`);
+    }
+
+    await act(async () => complete()); await tick();
+    done('watched live'); await refresh(); await tick();
+    assert.equal(marker(), null);
+  } finally { mock.control.disposers.forEach(fn => fn()); }
+});
+
 test('qualified focus serializes shared Woke and Done acknowledgments without creating Undo', async () => {
   const wake = Math.floor(Date.now() / 1000) - 1;
   mock.control.metadata.sessions.design = { state: 'active', pinned: false, woke_at: wake, updated_at: wake };

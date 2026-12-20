@@ -675,6 +675,20 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   const listingHeads = new Map();
   const foreground = sdk.atom(true);
   const wakeAcks = new Map(), doneAcks = new Map(), deleteRequests = new Map(), draftStates = new Map();
+  // A reply finishing in the focused chat is painted by its live stream, which is when native Desktop counts it read. The SDK's paint check cannot prove it there: a long transcript paints only its latest page, and a streamed bubble that folded tool calls keeps its first row ID. A new turn, a reconnect or any focus change voids this evidence.
+  let liveFinish = null;
+  const forgetLiveFinish = () => { liveFinish = null; };
+  const liveFinishWatchers = ['focusedSessionId', 'focusedStoredSessionId', 'gateway'].map(name => env.host?.state?.[name]?.subscribe?.(forgetLiveFinish)).filter(Boolean);
+  function observeEvent(event) {
+    const type = event?.type, state = env.host?.state;
+    if (/^gateway\.(ready|connected|reconnected)$/.test(type)) return forgetLiveFinish();
+    if (type === 'message.start') { if (!event.session_id || event.session_id === liveFinish?.runtime) forgetLiveFinish(); return; }
+    if (type !== 'message.complete' || event.replayed || !event.session_id || event.session_id !== state?.focusedSessionId?.get()) return;
+    const scope = env.capture();
+    if (event.connectionId != null && event.connectionId !== (scope.connectionId ?? 'local') || event.profile != null && event.profile !== scope.profile) return;
+    liveFinish = { scope, runtime: event.session_id, stored: state.focusedStoredSessionId.get() };
+  }
+  const finishedLive = (scope, row) => !!liveFinish && sameScope(liveFinish.scope, scope) && hasAlias(row, liveFinish.stored);
   // Persist pending edits so they survive Desktop's composer pruning or shutdown before the next sync.
   function draftState(scope) {
     const key = `drafts:${scope.connectionId ?? 'local'}:${scope.profile}`;
@@ -1004,8 +1018,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     }
   }
   return {
-    dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); }, check,
-    foreground, reading, searchMessages,
+    dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); liveFinish = null; liveFinishWatchers.forEach(stop => stop()); }, check,
+    foreground, reading, searchMessages, observeEvent,
     async hasDraft(scope, row) {
       check(scope);
       // Desktop's draft getter takes an ID without a source or profile; guard against reading another owner's focused composer.
@@ -1568,7 +1582,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       const key = JSON.stringify([...scopeKey(scope), durableId(row), done_token]);
       if (doneAcks.has(key)) return doneAcks.get(key);
       const work = (async () => {
-        if (stillReading && sdk.waitForBotChatReply) {
+        if (stillReading && sdk.waitForBotChatReply && !finishedLive(scope, row)) {
           // A warm runtime can bind before refresh. A folded tool bubble keeps its first row ID, so use fresh display coverage as well as the SDK's latest-row check.
           const { sessions } = await this.cards(scope, [durableId(row)], true);
           const tip = sessions.find(item => hasAlias(item, durableId(row)));
@@ -5890,6 +5904,7 @@ export default {
       if (!sdk.useGatewayActivationEpoch) activationEpoch.set(gatewayActivationEpoch());
       const type = event.type || '';
       if (/\.(delta|text|thinking|usage)$/.test(type)) return;
+      controller.observeEvent(event);
       const scope = captureScope();
       if (event.connectionId != null && event.connectionId !== (scope.connectionId ?? 'local')
         || event.profile != null && event.profile !== scope.profile) return;
