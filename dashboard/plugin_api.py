@@ -41,6 +41,7 @@ auth_refresh = _load_sibling("hermes_t3sidebar_auth_refresh", "auth_refresh.py")
 native_store = _load_sibling("hermes_t3sidebar_native_store", "native_store.py")
 session_drafts = _load_sibling("hermes_t3sidebar_session_drafts", "session_drafts.py")
 gateway_processes = _load_sibling("hermes_t3sidebar_gateway_processes", "gateway_processes.py")
+message_search = _load_sibling("hermes_t3sidebar_message_search", "message_search.py")
 
 
 _UI_BUILD = re.compile(r"^const BUILD_ID = '\$Id: ([0-9a-f]{40}|[0-9a-f]{64}) \$';$", re.MULTILINE)
@@ -1192,6 +1193,31 @@ def native_archives(profile, offset, limit):
 	return native_sessions(profile, offset, limit, (), archived_only=True)
 
 
+VOCABULARIES = message_search.Vocabularies()
+
+
+def native_message_search(profile, query):
+	db = open_session_db(profile)
+	try:
+		vocabulary, typos = VOCABULARIES.get(db.db_path)
+		lineage = db.store.lineage
+		chains = {}
+
+		# Hits in a compacted segment open the conversation's live end; the root dedupes the segments of one conversation. One walk serves every segment of a chain, since a common word hits many of them.
+		def compression_chain(session_id):
+			if session_id not in chains:
+				chain = lineage.lineage(session_id) or (session_id,)
+				ends = (chain, lineage.tip(session_id))
+				chains.update({segment: ends for segment in chain if segment not in chains})
+				chains[session_id] = ends
+			return chains[session_id]
+
+		# While the first vocabulary builds, typos go unmatched and the column asks again.
+		return {**message_search.search(db.connection, compression_chain, query, vocabulary=vocabulary), "typos": typos}
+	finally:
+		db.close()
+
+
 def native_archive(profile, session_id):
 	db = open_session_db(profile)
 	try:
@@ -1567,6 +1593,12 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			reader = cards_reader or native_cards
 			value = reader(profile, id, display_count=True) if counts else reader(profile, id)
 			return listing_response(value, profile)
+
+	@api.get("/search")
+	def get_search(request: Request, q: str = Query(..., min_length=1, max_length=200)):
+		with unavailable("native_message_search_unavailable"):
+			profile = listing_profile(request, ("q",))
+			return {**native_message_search(profile, q), "profile": profile, "query": q}
 
 	@api.get("/sessions/{session_id}/archive")
 	def get_archive(session_id: SessionId, request: Request):

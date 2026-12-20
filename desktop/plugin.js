@@ -269,6 +269,19 @@ const focusEpoch = sdk.atom(0);
 const shownPages = sdk.atom([]);
 const NO_SESSION = sdk.atom(null);
 const NO_FLAG = sdk.atom(false);
+// Message search needs a three-character word for Hermes's trigram index, so the column has nothing to show below that.
+export const SEARCH_COLUMN_MIN = 3;
+// Counted in code points, as the server counts them: an emoji is one character, not two UTF-16 units.
+export const searchable = query => typeof query === 'string' && query.split(/\s+/).some(word => [...word].length >= SEARCH_COLUMN_MIN);
+// The search column is a second pane, registered only while open; the sidebar's field and the column share the query here.
+const searchColumn = sdk.atom({ query: '', open: false });
+const SEARCH_COLUMN_PANE = 'hermes-t3sidebar:search-column';
+function setSearchColumn(patch) {
+  const current = searchColumn.get(), next = { ...current, ...patch };
+  if (next.query !== current.query || next.open !== current.open) searchColumn.set(next);
+  // Desktop's own pane Close only dismisses a pane while it stays registered, so typing or focusing again brings it back.
+  else if (next.open && host.paneVisibility?.(SEARCH_COLUMN_PANE).get() === false) host.revealPane?.(SEARCH_COLUMN_PANE);
+}
 function useShowPage(route) {
   useLayoutEffect(() => {
     shownPages.set([...shownPages.get(), route]);
@@ -935,6 +948,11 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       return value;
     }];
   }
+  async function searchMessages(scope, query) {
+    const value = await fenced(scope, () => ctx.rest(`/search?q=${encodeURIComponent(query)}`));
+    if (value?.query !== query || !Array.isArray(value?.results)) throw new Error('Invalid message search response.');
+    return value;
+  }
   async function archiveFlag(scope, route, id) {
     const value = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/archive`));
     if (value?.profile !== servedProfile(scope, route) || value?.id !== id || typeof value?.archived !== 'boolean') throw new Error('The server did not confirm the exact native archive state. Refresh and retry.');
@@ -987,7 +1005,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   return {
     dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); }, check,
-    foreground, reading,
+    foreground, reading, searchMessages,
     async hasDraft(scope, row) {
       check(scope);
       // Desktop's draft getter takes an ID without a source or profile; guard against reading another owner's focused composer.
@@ -3281,6 +3299,8 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   }, [ctx, preferenceKey, collapsed]);
   const root = useRef(null), paneTips = useRef(null);
   const search = useRef(null), rowRefs = useRef(new Map()), navigators = useRef(new Map()), focused = useRef(null), latest = useRef(null), readMarkers = useRef(new Set()), markerNotice = useRef(null);
+  // The column belongs to this field: closing the sidebar pane takes it away too.
+  useEffect(() => () => setSearchColumn({ query: '', open: false }), []);
   const key = scopeKey(scope);
   const mutation = useMutation({ mutationFn: async ({ id, payload }) => controller.mutate(scope, id, payload) });
   const opts = { refetchInterval: 5000, staleTime: 2000, retry: retrySuperseded, retryDelay: retrySupersededDelay };
@@ -3562,15 +3582,26 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
     sessions.data?.capped && { key: 'capped', summary: 'Read-only SDK browsing', detail: `Companion session listing unavailable. Read-only SDK browsing${fallbackCount}; older organized sessions cannot be recovered until the companion returns.` }
   ].filter(Boolean).sort((a, b) => !!b.error - !!a.error);
   const noMatch = !hasMatches && filtering && !sessions.isLoading;
-  const clearSearch = () => { setQuery(''); search.current?.focus(); };
+  // The column opens at the third letter and closes when the query drops below it; its × closes it without clearing, and the next keystroke or focus reopens it.
+  const editSearch = value => { setQuery(value); setSearchColumn({ query: value, open: searchable(value) }); };
+  // Focus first: its handler reads the field before React empties it, and would reopen the column after the clear.
+  const clearSearch = () => { search.current?.focus(); editSearch(''); };
   // React events from popover portals reach this ancestor; native DOM delegation would miss their tooltip triggers.
   return h(ProjectFilter.Provider, { value: project }, h('aside', { ref: root, className: 'sf', 'aria-label': 'hermes-t3sidebar', onKeyDown: event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); search.current?.focus(); }
-    if (event.key === 'Escape' && event.target === search.current) { setQuery(''); search.current?.blur(); }
+    // A first Escape only closes the column, keeping the query and its filtered list; the next one clears and leaves the field.
+    // Chromium clears a search field on Escape by default, so the first press must cancel that to keep the query.
+    if (event.key === 'Escape' && event.target === search.current) {
+      // Desktop stops a running turn on an Escape nobody handled once focus is off a field, which the blur below makes true.
+      event.preventDefault();
+      if (searchColumn.get().open) setSearchColumn({ open: false });
+      else { editSearch(''); search.current?.blur(); }
+    }
   }, onPointerOver: event => paneTips.current?.over(event), onPointerOut: event => paneTips.current?.out(event), onPointerDownCapture: () => paneTips.current?.close(),
     onFocus: event => paneTips.current?.focus(event), onBlur: () => paneTips.current?.close(), onScrollCapture: () => paneTips.current?.close() }, ...draftObservers, h('style', null, CSS),
     h('header', { className: 'sf-header' },
-      h('div', { className: 'sf-search', 'data-active': query !== '' }, icon('Search', '⌕'), h('input', { ref: search, type: 'search', placeholder: 'Search', 'aria-label': 'Search sessions', value: query, onChange: event => setQuery(event.target.value) }),
+      h('div', { className: 'sf-search', 'data-active': query !== '' }, icon('Search', '⌕'), h('input', { ref: search, type: 'search', placeholder: 'Search', 'aria-label': 'Search sessions', value: query, onChange: event => editSearch(event.target.value),
+        onFocus: event => { const value = event.target.value; if (searchable(value)) setSearchColumn({ query: value, open: true }); } }),
         query ? h(IconButton, { label: 'Clear search', name: 'X', glyph: '×', className: 'sf-clear', tipSide: 'bottom', onClick: clearSearch }) : null),
       h(sdk.Popover, { open: filterOpen, onOpenChange: setFilterOpen },
         h(sdk.PopoverTrigger, { asChild: true }, h(IconButton, { label: 'Filter sessions', name: 'ListFilter', glyph: '≡', 'data-filtered': project !== '*', tipSide: 'bottom', title: project === '*' ? 'Filter sessions' : `Filter sessions: ${selectedProject.name}` },
@@ -5731,6 +5762,100 @@ ${SEGMENTED_FALLBACK_CSS}
 /* Last, so it overrides the ellipsis each rule above keeps for older clients. */
 ${shortFade(':is(.su-tip-row>span:nth-child(2),.su-disclosure-names,.su-measure-text,.su-window-label)')}
 `;
+const SEARCH_DEBOUNCE_MS = 120, TYPO_RETRY_MS = 2000;
+const COLUMN_CSS = `
+.sf-col{display:flex;flex-direction:column;height:100%;min-height:0;min-width:240px;font:12px/1.4 var(--font-sans,inherit);color:var(--ui-text-primary);border-left:1px solid var(--ui-stroke-secondary)}
+.sf-col-head{display:flex;align-items:center;gap:6px;height:40px;flex-shrink:0;padding:6px 8px 6px 12px}
+.sf-col-title{display:flex;align-items:center;gap:6px;font-weight:500;color:var(--ui-text-secondary)}
+.sf-col-count{color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums}
+.sf-col-spin{width:11px;height:11px;border-radius:50%;border:1.5px solid var(--ui-text-quaternary,var(--ui-text-tertiary));border-top-color:var(--ui-accent);animation:sf-col-spin .8s linear infinite}
+.sf-col-head .sf-icon{margin-left:auto}
+.sf-col-body{flex:1;min-height:0;overflow:auto;padding:0 4px 8px;scrollbar-width:thin}
+.sf-col-group{display:flex;align-items:center;gap:5px;height:28px;padding:9px 8px 3px;font-size:11px;color:var(--ui-text-tertiary)}
+.sf-col-group::after{content:'';flex:1;height:1px;background:var(--ui-stroke-secondary)}
+.sf-col-item{display:block;width:100%;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.sf-col-item:hover,.sf-col-item:focus-visible{background:var(--chrome-action-hover,var(--ui-bg-quaternary));outline:none}
+.sf-col-item[data-current=true]{background:color-mix(in srgb,var(--ui-text-primary) 10%,transparent)}
+.sf-col-meta{display:flex;align-items:center;gap:6px;height:17px;color:var(--ui-text-tertiary)}
+.sf-col-meta>span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sf-col-item-title{font-size:13px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sf-col-item[data-archived=true] .sf-col-item-title{color:var(--ui-text-secondary)}
+.sf-col-snippet{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:2px;color:var(--ui-text-secondary);line-height:16px}
+.sf-col-snippet mark{background:color-mix(in srgb,var(--ui-accent) 30%,transparent);color:var(--ui-text-primary);border-radius:2px}
+.sf-col-who{color:var(--ui-text-tertiary);margin-right:4px}
+.sf-col-note{padding:10px 12px;color:var(--ui-text-tertiary)}
+@keyframes sf-col-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.sf-col-spin{animation-duration:3s}}
+`;
+const folderName = path => typeof path === 'string' && path ? path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '';
+function shortAge(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const minutes = Math.max(0, (Date.now() / 1000 - seconds) / 60);
+  return minutes < 60 ? `${Math.round(minutes)}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
+}
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function highlighted(text, terms) {
+  const words = [...new Set(terms.map(term => term.toLowerCase()).filter(Boolean))].sort((a, b) => b.length - a.length);
+  if (!words.length) return text;
+  const pattern = new RegExp(`(${words.map(escapeRegExp).join('|')})`, 'gi');
+  return text.split(pattern).map((part, index) => index % 2 ? h('mark', { key: index }, part) : part);
+}
+function SearchColumn({ controller }) {
+  const { query } = useValue(searchColumn), scope = useScope();
+  const current = useValue(host.state.focusedStoredSessionId ?? NO_SESSION);
+  const [settled, setSettled] = useState(query.trim());
+  useEffect(() => { const timer = setTimeout(() => setSettled(query.trim()), SEARCH_DEBOUNCE_MS); return () => clearTimeout(timer); }, [query]);
+  // The server builds its typo vocabulary in the background on the first search, so ask again until it is ready.
+  const result = useQuery({ queryKey: [...scopeKey(scope), 'message-search', settled], queryFn: () => controller.searchMessages(scope, settled),
+    // Earlier results stay on screen while the next query runs, but never another profile's, whose sessions this scope cannot open.
+    enabled: searchable(settled), staleTime: 30000, retry: false,
+    placeholderData: (previous, previousQuery) => previousQuery?.queryKey.slice(0, 4).join('\n') === scopeKey(scope).join('\n') ? previous : undefined,
+    refetchInterval: query => query.state.data?.typos === 'building' ? TYPO_RETRY_MS : false });
+  const data = result.data, items = data?.results ?? [];
+  const terms = data ? [...data.query.split(/\s+/), ...Object.values(data.expansions ?? {}).flat()] : [];
+  const pending = query.trim() !== settled || result.isPlaceholderData || result.isFetching && !result.isRefetching;
+  const body = useRef(null);
+  // Arrows move between results the way they move between sidebar cards; Enter opens through the button itself.
+  const move = event => {
+    const buttons = [...(body.current?.querySelectorAll('.sf-col-item') ?? [])], index = buttons.indexOf(event.target);
+    const next = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: buttons.length - 1 }[event.key];
+    if (next === undefined || index < 0 || !buttons.length) return;
+    event.preventDefault();
+    buttons[Math.max(0, Math.min(buttons.length - 1, next))].focus();
+  };
+  const open = item => void Promise.resolve().then(() => controller.open(scope, { id: item.id })).catch(error => host.notify({ kind: 'error', message: error.message }));
+  const card = item => h('button', { key: item.root, type: 'button', className: 'sf-col-item', 'data-archived': item.archived, 'data-current': item.id === current, onClick: () => open(item) },
+    h('div', { className: 'sf-col-meta' }, h('span', null, folderName(item.cwd)), h('span', null, shortAge(item.timestamp))),
+    h('div', { className: 'sf-col-item-title' }, item.title || 'Untitled session'),
+    h('div', { className: 'sf-col-snippet' }, h('span', { className: 'sf-col-who' }, item.role === 'user' ? 'You:' : 'Agent:'), highlighted(item.snippet, terms)));
+  const active = items.filter(item => !item.archived), archived = items.filter(item => item.archived);
+  return h('aside', { className: 'sf-col', 'aria-label': 'Message search', onKeyDown: event => { if (event.key === 'Escape') { event.preventDefault(); setSearchColumn({ open: false }); } } },
+    h('style', null, COLUMN_CSS),
+    h('header', { className: 'sf-col-head' },
+      h('span', { className: 'sf-col-title' }, 'In messages', pending ? h('span', { className: 'sf-col-spin', role: 'status', 'aria-label': 'Searching' }) : h('span', { className: 'sf-col-count' }, items.length)),
+      h(IconButton, { label: 'Close message search', name: 'X', glyph: '×', tipSide: 'bottom', onClick: () => setSearchColumn({ open: false }) })),
+    h('div', { ref: body, className: 'sf-col-body', onKeyDown: move },
+      result.isError ? h('div', { className: 'sf-col-note' }, `Message search failed: ${result.error.message}`) : null,
+      data && !items.length && !pending ? h('div', { className: 'sf-col-note' }, data.typos === 'building' ? 'No exact match; checking near spellings…' : 'No message mentions it.') : null,
+      ...active.map(card),
+      archived.length ? h('div', { className: 'sf-col-group' }, `Archived ${archived.length}`) : null,
+      ...archived.map(card)));
+}
+// The column docks right of the sidebar so the chat gives up the width, and leaves the layout when unregistered; Desktop keeps its spot for the next opening.
+function registerSearchColumn(ctx, controller) {
+  let close = null;
+  const sync = () => {
+    const { open } = searchColumn.get();
+    if (open && !close) {
+      host.undismissPane?.(SEARCH_COLUMN_PANE);
+      const dispose = ctx.register({ id: 'search-column', area: 'panes', title: 'Message search',
+        data: { placement: 'left', dock: { pane: 'hermes-t3sidebar:sidebar', pos: 'right' }, width: '360px' }, render: () => h(SearchColumn, { controller }) });
+      close = typeof dispose === 'function' ? dispose : null;
+    } else if (!open && close) { const dispose = close; close = null; dispose(); }
+  };
+  ctx.onDispose(searchColumn.subscribe(sync));
+  ctx.onDispose(() => { close?.(); close = null; searchColumn.set({ query: '', open: false }); });
+}
 export default {
   id: 'hermes-t3sidebar', name: 'hermes-t3sidebar', defaultEnabled: true,
   register(ctx) {
@@ -5741,6 +5866,7 @@ export default {
     const attention = cues => { const choice = readCompletionSound(ctx); if (choice !== 'none' && !readNativeSound()?.muted) for (let cue = 0; cue < cues; cue++) void sound.queue(choice); };
     ctx.register({ id: 'sidebar', area: 'panes', title: 't3sidebar', order: 0,
       data: { placement: 'left', width: '290px' }, render: () => h(HermesT3Sidebar, { ctx, controller, onAttention: attention }) });
+    registerSearchColumn(ctx, controller);
     // Chats can hide the entire shared tab strip. Reveal only on request, preserving Close and the user's layout.
     if (sdk.PALETTE_AREA && typeof host.revealPane === 'function') ctx.register({ id: 'show-sidebar', area: sdk.PALETTE_AREA,
       data: { id: 'hermes-t3sidebar.show', label: 'Show T3 sidebar', keywords: ['t3sidebar', 'sessions'], run: () => host.revealPane('hermes-t3sidebar:sidebar') } });

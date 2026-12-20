@@ -66,7 +66,7 @@
 
 ![New session menu with searchable projects, colored icons and workspace paths](docs/images/new-session.png)
 
-- Search sessions or filter by project without changing workspace.
+- Search sessions or filter by project without changing workspace; a column beside the sidebar searches message text, typos included.
 
 ![Project filter menu with search, All projects and project choices](docs/images/filter.png)
 

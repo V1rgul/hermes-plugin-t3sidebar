@@ -33,7 +33,8 @@ Sending a prompt to a snoozed or parked session (a steer sent during a turn coun
 
 ## Search, filter and new sessions
 
-- Search covers loaded sessions only; when older history can still be loaded, **Browse older sessions** is offered.
+- Search filters the loaded sessions instantly by title, preview, folder and branch; when older history can still be loaded, **Browse older sessions** is offered.
+- A word of three letters or more also opens **In messages**, a column between the sidebar and the chat that searches what you and the agent wrote in every session, archived ones under their own heading. Tool output, cron jobs and subagents are left out. Parts of words match, and once the first search has read the history, a near spelling finds the word you meant, ranked below exact matches. The column closes when the query drops below three letters, on its ×, or on Escape, which keeps the query; a second Escape clears it. ↑/↓ move between results.
 - The filter button selects a project; the new-session button opens a project picker and creates the session in that folder. Home is not offered, because the public SDK cannot select a detached workspace.
 
 ## Keyboard

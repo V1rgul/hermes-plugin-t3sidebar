@@ -183,6 +183,10 @@ export const ctx = {
   async rest(path, options) {
     calls.push(['rest', path, options]); if (control.backendMissing) throw new Error('404 backend not enabled');
     if (path.startsWith('/drafts')) return draftsRoute(path, options);
+    if (path.startsWith('/search?')) {
+      const query = new URLSearchParams(path.slice('/search?'.length)).get('q');
+      return { profile: host.state.profile.get() || 'default', query, typos: 'ready', results: [], expansions: {}, ...clone(control.search?.(query) ?? {}) };
+    }
     if (path === '/usage/limits/redeem') return clone(typeof control.redeemResult === 'function' ? await control.redeemResult(options?.body) : control.redeemResult ?? { status: 'reset', available_count: 1, windows_reset: 2, profile: host.state.profile.get() || 'default' });
     // The backend renews the login, then reads every account again; a test changes `usageLimits` in `authRefreshResult` to play that reading.
     if (path === '/usage/limits/auth-refresh') return clone(typeof control.authRefreshResult === 'function' ? await control.authRefreshResult(options?.body) : control.authRefreshResult ?? { status: 'refreshed', profile: host.state.profile.get() || 'default' });
