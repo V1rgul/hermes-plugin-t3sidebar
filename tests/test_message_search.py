@@ -48,6 +48,10 @@ class MessageSearch(unittest.TestCase):
 			db.set_session_hidden("secret", True)
 			db.append_message("rotate", "tool", "elastic tool output", tool_call_id="call-1")
 			db.append_message("rotate", "user", "Continue where you left off on the elastic task.", display_kind="hidden")
+			# Hermes's own user-role injections, tagged and, from older stores, untagged; a message sent mid-turn is the person's.
+			db.append_message("rotate", "user", "[IMPORTANT: Background process proc_1 completed] elastic reindex", display_kind="process_complete")
+			db.append_message("rotate", "user", "[IMPORTANT: Background process proc_2 completed] elastic snapshot")
+			db.append_message("rotate", "user", "Also rotate the beats keystore", display_kind="steer")
 			# Many typo hits against a single exact one.
 			db.create_session("many", "desktop")
 			for index in range(30):
@@ -71,6 +75,23 @@ class MessageSearch(unittest.TestCase):
 		self.assertEqual([r["id"] for r in self.search("elastic it")["results"]], ["rotate"])
 		self.assertEqual(self.search("ki"), {"results": [], "truncated": False, "searchable": False, "expansions": {}})
 
+	def test_a_path_segment_is_no_word_start(self):
+		self.assertEqual(search_module._quality("cd /home/hermes/Git", "her"), 1)
+		self.assertEqual(search_module._quality("open config.yaml", "yaml"), 1)
+		self.assertEqual(search_module._quality("Hermes is up", "her"), 2)
+		self.assertEqual(search_module._quality("ask her first", "her"), 3)
+		text = "cd /home/hermes/Git " + "and more words " * 30 + "then ask her first"
+		self.assertIn("ask her first", search_module.snippet(text, ["her"]), "the snippet shows the occurrence that ranked it")
+
+	def test_each_kind_of_match_lists_the_newest_first_whatever_its_hit_count(self):
+		with closing(sqlite3.connect(self.db_path)) as connection, connection:
+			# "many" has thirty whole-word "token" messages, older than rotate's single one.
+			connection.execute("UPDATE messages SET timestamp = 1000 WHERE session_id = 'many'")
+			connection.execute("UPDATE messages SET timestamp = 2000 WHERE session_id = 'rotate'")
+		results = self.search("token")["results"]
+		self.assertEqual([r["id"] for r in results][:2], ["rotate", "many"])
+		self.assertEqual(results[0]["timestamp"], 2000)
+
 	def test_parts_of_words_match_and_whole_words_rank_first(self):
 		self.assertEqual({r["id"] for r in self.search("lastic")["results"]}, {"rotate", "old", "tip"})
 		self.assertEqual({r["quality"] for r in self.search("lastic")["results"]}, {1})
@@ -82,6 +103,9 @@ class MessageSearch(unittest.TestCase):
 		self.assertNotIn("secret", {r["id"] for r in results})
 		self.assertEqual(self.search("output")["results"], [])
 		self.assertEqual(self.search("left off")["results"], [], "model-only scaffolding the person never saw")
+		self.assertEqual(self.search("reindex")["results"], [], "a tagged background notification")
+		self.assertEqual(self.search("snapshot")["results"], [], "an untagged one from an older store")
+		self.assertEqual([r["id"] for r in self.search("keystore")["results"]], ["rotate"], "a message sent mid-turn")
 
 	def test_a_compressed_conversation_is_one_result_opening_its_live_end(self):
 		result = next(r for r in self.search("elastic")["results"] if r["root"] == "root")

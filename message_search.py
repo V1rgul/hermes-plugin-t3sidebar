@@ -7,7 +7,6 @@ Words shorter than three characters cannot use the index; they only narrow the r
 Typos are caught by expanding each word into nearby words of the conversation vocabulary, then searching those too; such matches rank below real ones. Hermes's own word-index vocabulary is no use here: it holds millions of terms, mostly from tool output, and takes seconds to read.
 """
 from collections import Counter
-import math
 from pathlib import Path
 import re
 import sqlite3
@@ -19,9 +18,12 @@ CANDIDATE_LIMIT = 2000
 SNIPPET_CHARS = 240
 # Sources the sidebar never lists; the trigram index already leaves out cron and subagents.
 HIDDEN_SOURCES = ("cron", "tool", "oneshot", "kanban", "subagent")
-# What the person saw in a listed session: Hermes marks model-only scaffolding (resume prompts) as hidden, and its own search skips it too.
-VISIBLE_MESSAGES = ("m.role IN ('user', 'assistant') AND (m.active = 1 OR m.compacted = 1) AND COALESCE(m.display_kind, '') <> 'hidden' "
-	f"AND s.hidden = 0 AND s.source NOT IN ({','.join('?' * len(HIDDEN_SOURCES))})")
+# Words the person or the agent wrote in a listed session. Hermes injects user-role messages of its own (background process and delegation results, model switches, resume prompts) and tags them with a display kind; of the tagged ones only a message sent mid-turn ("steer") and a refused one are the person's. Older stores left those injections untagged, so their fixed openings catch them.
+INJECTED_PREFIXES = ("[IMPORTANT: Background process", "[ASYNC DELEGATION BATCH COMPLETE", "[CONTEXT COMPACTION", "[SYSTEM:")
+VISIBLE_MESSAGES = ("m.role IN ('user', 'assistant') AND (m.active = 1 OR m.compacted = 1) "
+	"AND (m.display_kind IS NULL OR m.display_kind IN ('steer', 'content_refused')) "
+	+ "".join(f"AND m.content NOT LIKE '{prefix}%' " for prefix in INJECTED_PREFIXES)
+	+ f"AND s.hidden = 0 AND s.source NOT IN ({','.join('?' * len(HIDDEN_SOURCES))})")
 # Reading the conversation text takes seconds, so the vocabulary is rebuilt in the background at most this often, and only while searches happen.
 VOCABULARY_MAX_AGE = 1800
 # A word seen in one message only is mostly a typo itself or a one-off identifier, and keeping them would multiply the vocabulary by ten.
@@ -36,21 +38,30 @@ def query_words(query):
 	return [word.lower() for word in _WORD.findall(query or "")]
 
 
+# Whole word, word start, anywhere. A path segment or file extension is no word start, or "her" would rank every /home/hermes path with the word itself. The snippet uses the same edges, so it shows the occurrence that ranked the result.
+_EDGES = (r"(?<![\w/\\.]){}(?![\w/\\])", r"(?<![\w/\\.]){}", "{}")
+
+
 def _quality(text, word):
 	"""3 for a whole word, 2 for a word start, 1 for a substring, 0 when absent."""
 	escaped = re.escape(word)
-	if re.search(rf"(?<!\w){escaped}(?!\w)", text, re.IGNORECASE):
-		return 3
-	if re.search(rf"(?<!\w){escaped}", text, re.IGNORECASE):
-		return 2
-	return 1 if word in text.lower() else 0
+	for quality, edge in zip((3, 2, 1), _EDGES):
+		if re.search(edge.format(escaped), text, re.IGNORECASE):
+			return quality
+	return 0
+
+
+def _first_occurrence(text, words):
+	for edge in _EDGES:
+		found = [match.start() for word in words if (match := re.search(edge.format(re.escape(word)), text, re.IGNORECASE))]
+		if found:
+			return min(found)
+	return 0
 
 
 def snippet(text, words):
 	flat = " ".join(text.split())
-	lower = flat.lower()
-	starts = [i for i in (lower.find(word) for word in words) if i >= 0]
-	first = min(starts) if starts else 0
+	first = _first_occurrence(flat, words)
 	start = 0 if first < 60 else flat.rfind(" ", 0, first - 40) + 1
 	cut = flat[start:start + SNIPPET_CHARS]
 	return ("…" if start else "") + cut + ("…" if start + SNIPPET_CHARS < len(flat) else "")
@@ -157,7 +168,7 @@ def _word_quality(text, word, expansions):
 	return TYPO_QUALITY
 
 
-def search(connection, lineage, query, limit=50, now=None, vocabulary=None):
+def search(connection, lineage, query, limit=50, vocabulary=None):
 	"""Sessions whose messages contain every word (or a near spelling of it), best first; `lineage` maps a session to its compression chain, root first, and its live tip."""
 	words = query_words(query)
 	indexed = [word for word in words if len(word) >= 3]
@@ -169,7 +180,6 @@ def search(connection, lineage, query, limit=50, now=None, vocabulary=None):
 		"JOIN messages AS m ON m.id = f.rowid JOIN sessions AS s ON s.id = m.session_id "
 		f"WHERE messages_fts_trigram MATCH ? AND {VISIBLE_MESSAGES} "
 		"ORDER BY f.rowid DESC LIMIT ?", (_match_expression(indexed, expansions), *HIDDEN_SOURCES, CANDIDATE_LIMIT)).fetchall()
-	now = time.time() if now is None else now
 	sessions = {}
 	for message_id, session_id, role, content, timestamp in rows:
 		text = content or ""
@@ -180,19 +190,17 @@ def search(connection, lineage, query, limit=50, now=None, vocabulary=None):
 		quality = min(qualities)
 		entry = sessions.setdefault(chain[0], {"root": chain[0], "id": tip, "chain": chain, "hits": 0, "best": None})
 		entry["hits"] += 1
-		# A whole-word match beats a partial one, which beats a typo; then your own words beat the agent's; then the newer message.
-		rank = (quality, role == "user", timestamp or 0)
+		# The session shows its best kind of match, its latest message of that kind.
+		rank = (quality, timestamp or 0)
 		if entry["best"] is None or rank > entry["best"][0]:
 			entry["best"] = (rank, message_id, role, text, timestamp)
 	ranked = []
 	highlight = [*words, *(term for terms in expansions.values() for term in terms)]
 	for entry in sessions.values():
-		(quality, mine, timestamp), message_id, role, text, _ = entry["best"]
-		age_days = max(0.0, (now - (timestamp or 0)) / 86400)
-		score = quality * 10 + 2 * math.log2(1 + entry["hits"]) + (1.5 if mine else 0) + 4 / (1 + math.log10(1 + age_days))
-		ranked.append(((quality, score), entry["chain"], {"id": entry["id"], "root": entry["root"], "message_id": message_id, "role": role, "timestamp": timestamp,
+		(quality, timestamp), message_id, role, text, _ = entry["best"]
+		ranked.append(((quality, timestamp, entry["hits"]), entry["chain"], {"id": entry["id"], "root": entry["root"], "message_id": message_id, "role": role, "timestamp": timestamp,
 			"hits": entry["hits"], "quality": quality, "snippet": snippet(text, highlight)}))
-	# The match tier first, so many typo hits never outrank one exact match; the score orders each tier.
+	# Kind of match first (whole word, word start, inside a word, near spelling), so a typo never outranks a real match; then the newest, as the sidebar orders sessions; the hit count only breaks ties.
 	ranked.sort(key=lambda item: item[0], reverse=True)
 	ranked = ranked[:limit]
 	ids = list({session for _, chain, item in ranked for session in (*chain, item["id"])})

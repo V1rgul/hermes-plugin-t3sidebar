@@ -5782,6 +5782,7 @@ const COLUMN_CSS = `
 .sf-col-item[data-archived=true] .sf-col-item-title{color:var(--ui-text-secondary)}
 .sf-col-snippet{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:2px;color:var(--ui-text-secondary);line-height:16px}
 .sf-col-snippet mark{background:color-mix(in srgb,var(--ui-accent) 30%,transparent);color:var(--ui-text-primary);border-radius:2px}
+.sf-col-snippet mark[data-near]{background:color-mix(in srgb,var(--ui-orange,#d97706) 30%,transparent)}
 .sf-col-who{color:var(--ui-text-tertiary);margin-right:4px}
 .sf-col-note{padding:10px 12px;color:var(--ui-text-tertiary)}
 @keyframes sf-col-spin{to{transform:rotate(360deg)}}
@@ -5794,11 +5795,16 @@ function shortAge(seconds) {
   return minutes < 60 ? `${Math.round(minutes)}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
 }
 const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// `terms` maps each lower-cased term to the typed word it spells near, or to null for a typed word itself.
 function highlighted(text, terms) {
-  const words = [...new Set(terms.map(term => term.toLowerCase()).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const words = [...terms.keys()].filter(Boolean).sort((a, b) => b.length - a.length);
   if (!words.length) return text;
   const pattern = new RegExp(`(${words.map(escapeRegExp).join('|')})`, 'gi');
-  return text.split(pattern).map((part, index) => index % 2 ? h('mark', { key: index }, part) : part);
+  return text.split(pattern).map((part, index) => {
+    if (!(index % 2)) return part;
+    const typed = terms.get(part.toLowerCase());
+    return typed ? h('mark', { key: index, 'data-near': true, title: `Near spelling of “${typed}”` }, part) : h('mark', { key: index }, part);
+  });
 }
 function SearchColumn({ controller }) {
   const { query } = useValue(searchColumn), scope = useScope();
@@ -5812,7 +5818,9 @@ function SearchColumn({ controller }) {
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey.slice(0, 4).join('\n') === scopeKey(scope).join('\n') ? previous : undefined,
     refetchInterval: query => query.state.data?.typos === 'building' ? TYPO_RETRY_MS : false });
   const data = result.data, items = data?.results ?? [];
-  const terms = data ? [...data.query.split(/\s+/), ...Object.values(data.expansions ?? {}).flat()] : [];
+  // Typed words win over a near spelling that happens to equal another typed word.
+  const terms = new Map(Object.entries(data?.expansions ?? {}).flatMap(([typed, near]) => near.map(term => [term.toLowerCase(), typed])));
+  for (const word of data?.query.toLowerCase().split(/\s+/) ?? []) terms.set(word, null);
   const pending = query.trim() !== settled || result.isPlaceholderData || result.isFetching && !result.isRefetching;
   const body = useRef(null);
   // Arrows move between results the way they move between sidebar cards; Enter opens through the button itself.
