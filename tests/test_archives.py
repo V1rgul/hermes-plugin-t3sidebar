@@ -89,12 +89,9 @@ class NativeArchives(unittest.TestCase):
 	def test_exact_cards_cover_archived_lineages_and_active_rows_read_only(self):
 		with closing(native_fixture(self.db_path)) as db:
 			db.create_session("root", "desktop", model_config={"provider": "old"})
-			db.append_message("root", "user", "previous question")
-			db.append_message("root", "assistant", "old answer still painted")
 			db.update_token_counts("root", input_tokens=100, output_tokens=20, absolute=True)
 			db.end_session("root", "compression")
 			db.create_session("tip", "desktop", parent_session_id="root", model_config={"provider": "actual-provider"})
-			db.append_message("tip", "assistant", "new answer not yet painted")
 			db.update_token_counts("tip", input_tokens=200, output_tokens=30, absolute=True)
 			self.assertTrue(db.set_session_archived("root", True, notify=False))
 			# Native id_query is a substring match: "root" also matches this unrelated row.
@@ -115,15 +112,7 @@ class NativeArchives(unittest.TestCase):
 			self.assertIs(cards["root"]["archived"], True)
 			self.assertEqual((cards["root"]["provider"], cards["root"]["total_tokens"]), ("actual-provider", 350))
 			self.assertIs(cards["rooted"]["archived"], False)
-			self.assertNotIn("live_message_count", cards["rooted"])
-			self.assertEqual(client.get("/cards?id=rooted&display_count=1").json()["sessions"][0]["live_message_count"], 2)
-			# The old two-row transcript would satisfy the new tip's one-row count without showing its answer.
-			for sid in ("root", "tip"):
-				compressed = client.get(f"/cards?id={sid}&display_count=1").json()["sessions"][0]
-				self.assertEqual(compressed["id"], "tip")
-				self.assertNotIn("live_message_count", compressed)
-			self.assertEqual(client.get("/cards?id=rooted&id=root&display_count=1").status_code, 422)
-			for query in ("", "?id=", "?id=../x", "?id=a&offset=0", "?" + "&".join(f"id=s{i}" for i in range(backend.CARD_IDS_MAX + 1))):
+			for query in ("", "?id=", "?id=../x", "?id=a&offset=0", "?id=a&display_count=1", "?" + "&".join(f"id=s{i}" for i in range(backend.CARD_IDS_MAX + 1))):
 				self.assertEqual(client.get(f"/cards{query}").status_code, 422, query)
 		self.assertEqual(self.db_path.read_bytes(), before)
 

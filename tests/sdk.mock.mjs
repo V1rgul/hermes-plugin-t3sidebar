@@ -12,7 +12,6 @@ const activation = atom(epoch);
 export const useGatewayActivationEpoch = () => useValue(activation);
 export const PALETTE_AREA = 'palette';
 export const gatewayActivationEpoch = () => epoch;
-export const waitForBotChatReply = async (...args) => control.waitForReply ? control.waitForReply(...args) : true;
 export const calls = [];
 export const control = {};
 // Desktop plugin storage is synchronous and survives component unmounts.
@@ -224,9 +223,7 @@ export const ctx = {
       // Exact aliases, archived rows included; internal sources stay hidden as in the native listings.
       const sessions = [...control.rows, ...(control.extra || [])].filter(row => !['cron', 'tool', 'oneshot', 'kanban'].includes(row.source)
         && [row.id, row._lineage_root_id, ...(row._lineage_ids || [])].some(id => ids.includes(id)));
-      const cards = clone(sessions);
-      if (path.includes('&display_count=1') && cards.length === 1 && !cards[0]._lineage_root_id && !cards[0]._lineage_ids?.length) cards[0].live_message_count = control.displayCount ?? 2;
-      return { profile: host.state.profile.get(), sessions: cards };
+      return { profile: host.state.profile.get(), sessions: clone(sessions) };
     }
     if (path.startsWith('/sessions?') || path.startsWith('/archives?')) {
       const archives = path.startsWith('/archives?');

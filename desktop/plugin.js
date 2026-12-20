@@ -675,20 +675,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   const listingHeads = new Map();
   const foreground = sdk.atom(true);
   const wakeAcks = new Map(), doneAcks = new Map(), deleteRequests = new Map(), draftStates = new Map();
-  // A reply finishing in the focused chat is painted by its live stream, which is when native Desktop counts it read. The SDK's paint check cannot prove it there: a long transcript paints only its latest page, and a streamed bubble that folded tool calls keeps its first row ID. A new turn, a reconnect or any focus change voids this evidence.
-  let liveFinish = null;
-  const forgetLiveFinish = () => { liveFinish = null; };
-  const liveFinishWatchers = ['focusedSessionId', 'focusedStoredSessionId', 'gateway'].map(name => env.host?.state?.[name]?.subscribe?.(forgetLiveFinish)).filter(Boolean);
-  function observeEvent(event) {
-    const type = event?.type, state = env.host?.state;
-    if (/^gateway\.(ready|connected|reconnected)$/.test(type)) return forgetLiveFinish();
-    if (type === 'message.start') { if (!event.session_id || event.session_id === liveFinish?.runtime) forgetLiveFinish(); return; }
-    if (type !== 'message.complete' || event.replayed || !event.session_id || event.session_id !== state?.focusedSessionId?.get()) return;
-    const scope = env.capture();
-    if (event.connectionId != null && event.connectionId !== (scope.connectionId ?? 'local') || event.profile != null && event.profile !== scope.profile) return;
-    liveFinish = { scope, runtime: event.session_id, stored: state.focusedStoredSessionId.get() };
-  }
-  const finishedLive = (scope, row) => !!liveFinish && sameScope(liveFinish.scope, scope) && hasAlias(row, liveFinish.stored);
   // Persist pending edits so they survive Desktop's composer pruning or shutdown before the next sync.
   function draftState(scope) {
     const key = `drafts:${scope.connectionId ?? 'local'}:${scope.profile}`;
@@ -1018,8 +1004,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     }
   }
   return {
-    dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); liveFinish = null; liveFinishWatchers.forEach(stop => stop()); }, check,
-    foreground, reading, searchMessages, observeEvent,
+    dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); }, check,
+    foreground, reading, searchMessages,
     async hasDraft(scope, row) {
       check(scope);
       // Desktop's draft getter takes an ID without a source or profile; guard against reading another owner's focused composer.
@@ -1098,10 +1084,10 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       }
       return { sessions, has_more };
     },
-    async cards(scope, ids, displayCount = false) {
+    async cards(scope, ids) {
       const ticket = generation;
       readTicket(scope, ticket);
-      const query = ids.map(id => `id=${encodeURIComponent(id)}`).join('&') + (displayCount ? '&display_count=1' : '');
+      const query = ids.map(id => `id=${encodeURIComponent(id)}`).join('&');
       const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/cards?${query}`)));
       const value = qualified(answer(), scope, route);
       readTicket(scope, ticket);
@@ -1581,18 +1567,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       if (!done_token) return;
       const key = JSON.stringify([...scopeKey(scope), durableId(row), done_token]);
       if (doneAcks.has(key)) return doneAcks.get(key);
-      const work = (async () => {
-        if (stillReading && sdk.waitForBotChatReply && !finishedLive(scope, row)) {
-          // A warm runtime can bind before refresh. A folded tool bubble keeps its first row ID, so use fresh display coverage as well as the SDK's latest-row check.
-          const { sessions } = await this.cards(scope, [durableId(row)], true);
-          const tip = sessions.find(item => hasAlias(item, durableId(row)));
-          if (!tip || !stillReading()) return false;
-          const owner = { connectionId: scope.connectionId ?? 'local', profile: scope.profile, id: tip.resolved_id || tip.id };
-          const count = tip.live_message_count;
-          if (!await sdk.waitForBotChatReply(owner, Number.isSafeInteger(count) && count > 0 ? count : Infinity, stillReading, 4000) || !stillReading()) return false;
-        }
-        return this.mutate(scope, durableId(row), { action: 'ack_done', done_token }, stillReading);
-      })();
+      // Opening the chat reads its reply, as native Desktop counts unread. The SDK's paint check (waitForBotChatReply) cannot confirm ordinary chats: Desktop paints only the latest page of a long transcript, and a bubble that folds tool calls keeps its first row ID.
+      const work = this.mutate(scope, durableId(row), { action: 'ack_done', done_token }, stillReading);
       doneAcks.set(key, work);
       try { return await work; } finally { doneAcks.delete(key); }
     },
@@ -3428,9 +3404,6 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
     if (message) setActionError(current => current === message ? '' : current);
   }, []);
   useEffect(clearMarkerNotice, [activeId, clearMarkerNotice]);
-  // Allow one recovery poll for a late transcript, then wait for a new focus visit, runtime or completion instead of probing forever.
-  const missedReply = useRef(null);
-  useEffect(() => { missedReply.current = null; }, [activeId, focusedRuntime, gateway, foreground]);
   useEffect(() => {
     // An in-flight ack still has a visible token in the cache; deduplicate it until the token disappears so a later recurrence can be acknowledged.
     if (metadata.data) for (const key of readMarkers.current) {
@@ -3452,13 +3425,11 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
       for (const marker of markers) {
         if (!selected()) return;
         const key = JSON.stringify([durableId(row), marker.label, marker.token]);
-        if (marker.label === 'Done' && missedReply.current?.key === key && missedReply.current.attempts >= 2) continue;
         if (readMarkers.current.has(key)) continue;
         readMarkers.current.add(key);
         try {
           if (await marker.ack() === false) {
             readMarkers.current.delete(key);
-            if (marker.label === 'Done' && selected()) missedReply.current = { key, attempts: missedReply.current?.key === key ? missedReply.current.attempts + 1 : 1 };
             return;
           }
           clearMarkerNotice();
@@ -5912,7 +5883,6 @@ export default {
       if (!sdk.useGatewayActivationEpoch) activationEpoch.set(gatewayActivationEpoch());
       const type = event.type || '';
       if (/\.(delta|text|thinking|usage)$/.test(type)) return;
-      controller.observeEvent(event);
       const scope = captureScope();
       if (event.connectionId != null && event.connectionId !== (scope.connectionId ?? 'local')
         || event.profile != null && event.profile !== scope.profile) return;

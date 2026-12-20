@@ -17,7 +17,7 @@ Sending a prompt to a snoozed or parked session (a steer sent during a turn coun
 
 ## Cards
 
-- **Badges:** orange **Input** (a question or approval), purple **Woke**, blue Working, then green **Done** for a completed turn, in that order of priority. Done is recorded by the backend, so every client sees the same state, also after Desktop was closed; it is not set for a turn that ends while a background process or a subagent result will still wake the session.
+- **Badges:** orange **Input** (a question or approval), purple **Woke**, blue Working, then green **Done** for a completed turn, in that order of priority. Done is recorded by the backend, so every client sees the same state, also after Desktop was closed; it is not set for a turn that ends while a background process or a subagent result will still wake the session. Opening the session in a focused window clears it, as it clears Desktop's own unread dot.
 - A provider mark and the total token count (whole thousands, `1.2M` for millions) appear when known.
 - An unsent draft gives the card a dim yellow background and a small orange pencil. Drafts are synced through the backend every 30 seconds between Desktop clients; only text is synced, not attachments. A draft for a session that does not exist yet shows as its own card; opening it starts the session in the draft's folder.
 - Empty, untitled sessions stay hidden unless they hold a draft.
