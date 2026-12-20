@@ -197,6 +197,8 @@ class DraftChange(BaseModel):
 	session_id: str = Field(pattern=SESSION_ID_PATTERN, max_length=256)
 	# Blank text is the draft deletion signal.
 	text: Annotated[str, Field(strict=True, max_length=session_drafts.MAX_TEXT_LENGTH)]
+	# A reopened draft must not retire an edit the opening client had not seen.
+	retire_through: Annotated[int, Field(strict=True, ge=0)] | None = None
 	# Used when reopening without session history; omission preserves the draft's stored folder.
 	cwd: Annotated[str, Field(strict=True, min_length=1, max_length=4096)] | None = None
 	# edited_at and sent_at are epoch seconds on the same client clock; only their difference matters.
@@ -1147,7 +1149,7 @@ def exact_rows(db, sid, excluded, include_archived=False):
 CARD_IDS_MAX = 50
 
 
-def native_cards(profile, session_ids):
+def native_cards(profile, session_ids, *, display_count=False):
 	"""Cards for open sessions whose stored history lies beyond the sidebar's loaded pages, archived ones included."""
 	excluded = [*usage_history.internal_listing_sources(), "cron"]
 	db = open_session_db(profile)
@@ -1159,7 +1161,12 @@ def native_cards(profile, session_ids):
 			for row in exact_rows(db, sid, excluded, include_archived=True):
 				rows[row.get("_lineage_root_id") or row["id"]] = row
 				covered.update(value for value in row_aliases(row) if value)
-		return {"sessions": card_rows(db, rows.values())}
+		cards = card_rows(db, rows.values())
+		# The display projection scans messages. Only a focused completion needs it, never a listing or runtime poll.
+		# Desktop paints ancestors too, but display_count covers one segment. On a lineage require the SDK's latest-row evidence instead.
+		if display_count and len(cards) == 1 and not any(alias and alias != cards[0]["id"] for alias in row_aliases(cards[0])):
+			cards[0]["live_message_count"] = db.store.messages.display_count(cards[0]["id"])
+		return {"sessions": cards}
 	finally:
 		db.close()
 
@@ -1551,10 +1558,14 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	@api.get("/cards")
 	def get_cards(request: Request, id: list[str] = Query(..., min_length=1, max_length=CARD_IDS_MAX)):
 		with unavailable("native_card_listing_unavailable"):
-			profile = listing_profile(request, ("id",))
+			profile = listing_profile(request, ("id", "display_count"))
+			counts = request.query_params.getlist("display_count")
+			if counts and (counts != ["1"] or len(id) != 1):
+				raise HTTPException(422, "Expected one session for the display count")
 			if not all(re.fullmatch(SESSION_ID_PATTERN, sid) for sid in id):
 				raise HTTPException(422, "invalid_session_id")
-			value = (cards_reader or native_cards)(profile, id)
+			reader = cards_reader or native_cards
+			value = reader(profile, id, display_count=True) if counts else reader(profile, id)
 			return listing_response(value, profile)
 
 	@api.get("/sessions/{session_id}/archive")

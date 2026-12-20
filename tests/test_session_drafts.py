@@ -73,6 +73,15 @@ class DraftSync(unittest.TestCase):
 		quiet = self.sync(since=other["cursor"])
 		self.assertEqual((quiet["cursor"], quiet["reset"], quiet["drafts"]), (2, False, []))
 
+	def test_handoff_only_retires_the_copy_seen_before_opening(self):
+		first = self.sync(changes=[{"session_id": "a", "text": "original"}])
+		self.now += 1
+		newer = self.sync(changes=[{"session_id": "a", "text": "from another window"}])
+		self.now += 1
+		retire = {"session_id": "a", "text": "", "retire_through": first["cursor"]}
+		self.assertEqual(self.texts(self.sync(newer["cursor"], [retire])), {"a": "from another window"})
+		self.assertEqual(self.texts(self.sync(changes=[{**retire, "retire_through": newer["cursor"]}])), {"a": None})
+
 	def test_deletion_reaches_other_clients_as_a_marker(self):
 		cursor = self.sync(changes=[{"session_id": "a", "text": "x", "cwd": "/w"}])["cursor"]
 		self.sync(since=cursor, changes=[{"session_id": "a", "text": " \n"}])

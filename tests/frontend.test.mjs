@@ -9,6 +9,7 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import * as mock from './sdk.mock.mjs';
 import plugin, * as flow from '../desktop/plugin.js';
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
+dom.window.document.hasFocus = () => true;
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, MouseEvent: dom.window.MouseEvent, KeyboardEvent: dom.window.KeyboardEvent, IS_REACT_ACT_ENVIRONMENT: true });
 const { createRoot } = await import('react-dom/client');
 let root, controller;
@@ -1853,6 +1854,63 @@ test('server-owned completion shows Done with unread=false and clears only after
   assert.deepEqual(acknowledgments[0][2].body, { action: 'ack_done', done_token: 'backend-turn-1' });
 });
 
+test('provisional selection, reconnect and a background window cannot consume shared markers', async t => {
+  const wake = Math.floor(Date.now() / 1000) - 1;
+  mock.control.metadata.sessions.readme = { state: 'active', pinned: false, woke_at: wake, updated_at: wake };
+  mock.control.metadata.completions = { readme: { done_token: 'not-yet-read', done_at: wake } };
+  const acks = () => mock.calls.filter(call => call[2]?.body?.action?.startsWith('ack_')).map(call => call[2].body.action);
+  const state = mock.host.state;
+  mock.control.afterOpen = () => state.focusedSessionId.set(null);
+  await mount();
+  await click(row('readme').querySelector('.sf-open'));
+  assert.deepEqual(acks(), [], 'a selected history preview is not a resumed session');
+  await act(async () => { state.gateway.set('connecting'); state.focusedSessionId.set('runtime-readme'); }); await tick();
+  assert.deepEqual(acks(), []);
+  const original = document.hasFocus;
+  t.after(() => { document.hasFocus = original; });
+  document.hasFocus = () => false;
+  await act(async () => { window.dispatchEvent(new Event('blur')); state.gateway.set('open'); }); await tick();
+  assert.deepEqual(acks(), []);
+  document.hasFocus = original;
+  await act(async () => window.dispatchEvent(new Event('focus'))); await tick(); await tick();
+  assert.deepEqual(acks(), ['ack_wake', 'ack_done']);
+});
+
+test('a warm runtime with a stale transcript keeps Done until folded rows cover the fresh display count', async () => {
+  const calls = [];
+  let painted = 2;
+  mock.control.rows.find(row => row.id === 'design').message_count = painted;
+  mock.control.displayCount = 5;
+  mock.control.waitForReply = (owner, count, focused) => { calls.push(owner); return painted >= count && focused(); };
+  mock.control.metadata.completions = { design: { done_token: 'new reply', done_at: 123 } };
+  await mount();
+  assert.equal(mock.control.metadata.completions.design?.done_token, 'new reply');
+  assert.deepEqual(calls[0], { connectionId: 'source-a', profile: 'default', id: 'design' });
+  for (let poll = 0; poll < 4; poll++) await refresh();
+  assert.ok(calls.length <= 2, 'an unchanged stale transcript must not generate a request on every poll');
+  assert.equal(mock.control.metadata.completions.design?.done_token, 'new reply');
+  painted = 5;
+  await act(async () => mock.host.state.focusedStoredSessionId.set('readme')); await tick();
+  await act(async () => mock.host.state.focusedStoredSessionId.set('design')); await tick();
+  await refresh(); await tick();
+  assert.deepEqual(mock.control.metadata.completions, {});
+});
+
+test('a stale ancestor transcript cannot acknowledge Done on a compressed tip until its new reply appears', async () => {
+  mock.host.state.focusedStoredSessionId.set('root');
+  mock.host.state.focusedSessionId.set('root');
+  mock.control.metadata.completions = { root: { done_token: 'after-compression', done_at: 123 } };
+  mock.control.displayCount = 1;
+  let latest = false;
+  mock.control.waitForReply = (owner, count, focused) => focused() && (2 >= count || latest && owner.id === 'tip');
+  await mount();
+  assert.equal(mock.control.metadata.completions.root?.done_token, 'after-compression');
+  latest = true;
+  await act(async () => mock.host.state.focusedStoredSessionId.set('readme')); await tick();
+  await act(async () => mock.host.state.focusedStoredSessionId.set('root')); await tick();
+  assert.deepEqual(mock.control.metadata.completions, {});
+});
+
 test('qualified focus serializes shared Woke and Done acknowledgments without creating Undo', async () => {
   const wake = Math.floor(Date.now() / 1000) - 1;
   mock.control.metadata.sessions.design = { state: 'active', pinned: false, woke_at: wake, updated_at: wake };
@@ -2241,12 +2299,36 @@ async function refreshDrafts() {
   await tick();
 }
 
-test('composer presence is boolean-only, text-trimmed, read-only and exact open-tip addressed', async () => {
+test('compressed sessions read, sync and discard the durable composer rather than a stale tip stash', async () => {
+  const scope = flow.captureScope(), item = mock.control.rows.find(row => row.id === 'tip');
+  mock.host.state.focusedStoredSessionId.set('tip');
+  mock.host.state.focusedSessionId.set('root');
+  mock.control.mountedDrafts.root = 'current words';
+  mock.control.drafts.tip = 'stale words';
+  await mount(); await tick();
+  assert.equal(await controller.draftPreview(scope, item), 'current words');
+  await act(async () => controller.syncDrafts(scope));
+  assert.deepEqual(mock.control.serverDrafts.filter(draft => draft.text).map(draft => draft.text), ['current words']);
+  await act(async () => controller.discardDraft(scope, item)); await tick();
+  assert.equal(mock.control.mountedDrafts.root, '');
+  assert.equal(await controller.hasDraft(scope, item), false);
+  delete mock.control.mountedDrafts.root;
+  await act(async () => mock.host.state.focusedStoredSessionId.set('readme')); await tick();
+  await act(async () => controller.syncDrafts(scope));
+  assert.equal(await controller.hasDraft(scope, item), false, 'the obsolete tip stash is not an edit after leaving');
+  mock.control.mountedDrafts.root = '';
+  await act(async () => mock.host.state.focusedStoredSessionId.set('tip')); await tick();
+  await act(async () => controller.syncDrafts(scope));
+  assert.equal(mock.control.mountedDrafts.root, '');
+  assert.deepEqual(mock.control.serverDrafts.filter(draft => draft.text), []);
+});
+
+test('composer presence falls back to the tip when no durable composer answers', async () => {
   controller = flow.createController(mock.ctx); const scope = flow.captureScope();
   const item = { id: 'old', resolved_id: 'tip', _lineage_root_id: 'root', _lineage_ids: ['root', 'old', 'tip'] };
   mock.control.drafts.tip = 'SYNTHETIC private draft';
   assert.equal(await controller.hasDraft(scope, item), true);
-  assert.deepEqual(mock.calls, [['getDraft', 'tip']]);
+  assert.deepEqual(mock.calls, [['getDraft', 'root'], ['getDraft', 'tip']]);
   mock.control.mountedDrafts.tip = ' \n\t ';
   assert.equal(await controller.hasDraft(scope, item), false, 'mounted whitespace overrides nonempty stash');
   mock.control.mountedDrafts.tip = '';

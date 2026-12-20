@@ -154,6 +154,22 @@ test('compressed conversation move targets its surfaced resume tip rather than t
 	assert.ok(mock.calls.some(call => call[0] === 'rest' && call[1] === '/sessions/tip/workspace'));
 });
 
+test('compressed move retries only a pre-dispatch canonical revision refusal against the owner', async () => {
+	const project = target(), scope = captureScope(), keys = [];
+	const host = { ...mock.host, requestProfile(route, method, params) {
+		if (method === 'session.workspace.move') {
+			keys.push(params.session_key);
+			if (params.session_key === 'tip') throw new Error('Session revision unavailable; reopen the session before editing metadata');
+		}
+		return mock.host.requestProfile(route, method, params);
+	} };
+	controller = createController(mock.ctx, mock.queryClient, { host, capture: captureScope });
+	mock.control.live = [];
+	await controller.moveProject(scope, { ...mock.control.rows.find(row => row.id === 'tip'), status: 'idle' }, project);
+	assert.deepEqual(keys, ['tip', 'root']);
+	assert.ok(mock.calls.some(call => call[1] === '/sessions/tip/workspace'));
+});
+
 test('move refuses busy, unknown, unsaved and missing project targets before mutation', async () => {
 	const project = target(), scope = captureScope(); controller = createController(mock.ctx);
 	for (const row of [{ id: 'design', status: 'working' }, { id: 'design', status: 'unknown' }, { id: 'design', status: 'idle', _liveOnly: true }]) await assert.rejects(controller.moveProject(scope, row, project), /confirmed idle/);

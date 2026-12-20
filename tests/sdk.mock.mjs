@@ -12,6 +12,7 @@ const activation = atom(epoch);
 export const useGatewayActivationEpoch = () => useValue(activation);
 export const PALETTE_AREA = 'palette';
 export const gatewayActivationEpoch = () => epoch;
+export const waitForBotChatReply = async (...args) => control.waitForReply ? control.waitForReply(...args) : true;
 export const calls = [];
 export const control = {};
 // Desktop plugin storage is synchronous and survives component unmounts.
@@ -49,6 +50,7 @@ function draftsRoute(path, options) {
     changed.add(change.session_id);
     const edited_at = Date.now() / 1000 - Math.min(Math.max(body.sent_at - change.edited_at, 0), 30);
     const current = drafts.find(draft => draft.session_id === change.session_id);
+    if (current && current.seq > change.retire_through) continue;
     if (current && current.edited_at > edited_at) continue;
     const row = { session_id: change.session_id, text: change.text.trim() ? change.text : null, cwd: change.cwd ?? current?.cwd ?? null,
       edited_at, seq: ++control.draftSeq, project: current?.project ?? null };
@@ -150,11 +152,13 @@ export const host = {
   openSession(id, options) {
     calls.push(['open', id, options]);
     if (control.openError) throw new Error('fixture open unavailable');
+    if (options.awaitHydration && options.expectHistory === false) control.mountedDrafts[id] ??= control.drafts[id] ?? '';
     for (const row of control.rows) if (row.id === id || row._lineage_root_id === id || row._lineage_ids?.includes(id)) row.unread = false;
     host.state.focusedStoredSessionId.set(id); host.state.focusedSessionOwner.set(options.route ?? { connectionId: host.state.connectionId.get(), profile: options.profile || host.state.profile.get() }); control.afterOpen?.();
   },
   newChat(route) {
     calls.push(['new', route]);
+    control.mountedDrafts.new ??= control.drafts.new ?? '';
     host.state.focusedStoredSessionId.set(null); host.state.activeSessionId.set(null); host.state.focusedSessionId.set(null);
     host.state.focusedSessionOwner.set(route);
   },
@@ -216,7 +220,9 @@ export const ctx = {
       // Exact aliases, archived rows included; internal sources stay hidden as in the native listings.
       const sessions = [...control.rows, ...(control.extra || [])].filter(row => !['cron', 'tool', 'oneshot', 'kanban'].includes(row.source)
         && [row.id, row._lineage_root_id, ...(row._lineage_ids || [])].some(id => ids.includes(id)));
-      return { profile: host.state.profile.get(), sessions: clone(sessions) };
+      const cards = clone(sessions);
+      if (path.includes('&display_count=1') && cards.length === 1 && !cards[0]._lineage_root_id && !cards[0]._lineage_ids?.length) cards[0].live_message_count = control.displayCount ?? 2;
+      return { profile: host.state.profile.get(), sessions: cards };
     }
     if (path.startsWith('/sessions?') || path.startsWith('/archives?')) {
       const archives = path.startsWith('/archives?');

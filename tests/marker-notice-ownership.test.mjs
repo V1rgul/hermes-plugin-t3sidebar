@@ -7,6 +7,7 @@ import * as mock from './sdk.mock.mjs';
 import { createController, HermesT3Sidebar } from '../desktop/plugin.js';
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost' });
+dom.window.document.hasFocus = () => true;
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, IS_REACT_ACT_ENVIRONMENT: true });
 const { createRoot } = await import('react-dom/client');
 const rest = mock.ctx.rest;

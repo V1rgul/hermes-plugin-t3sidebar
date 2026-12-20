@@ -660,6 +660,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   let disposed = false, writing = false, generation = 0;
   let pendingRoutes = null, archiveHead = null;
   const listingHeads = new Map();
+  const foreground = sdk.atom(true);
   const wakeAcks = new Map(), doneAcks = new Map(), deleteRequests = new Map(), draftStates = new Map();
   // Persist pending edits so they survive Desktop's composer pruning or shutdown before the next sync.
   function draftState(scope) {
@@ -672,9 +673,10 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     const validKnown = entry => entry && (entry.text === null || typeof entry.text === 'string') && optional(entry.cwd, 'string') && Number.isFinite(entry.edited_at) &&
       optional(entry.seen, 'string') && optional(entry.project, 'object') && !Array.isArray(entry.project);
     const validPending = change => change && typeof change.text === 'string' && Number.isFinite(change.edited_at) && optional(change.cwd, 'string') &&
+      (change.retire_through === undefined || Number.isSafeInteger(change.retire_through) && change.retire_through >= 0) &&
       (change.discarded === undefined || typeof change.discarded === 'string');
     // Retain verified deletions for the controller's lifetime so in-flight work cannot resurrect drafts; later edits on another client stay hidden here.
-    const state = { key, running: null, settled: null, unsaved: false, unshown: false, reads: 0, deleted: new Set(),
+    const state = { key, running: null, settled: null, unsaved: false, unshown: false, reads: 0, deleted: new Set(), durableComposers: new Set(),
       cursor: Number.isSafeInteger(stored?.cursor) && stored.cursor >= 0 ? stored.cursor : 0,
       known: new Map(entries(stored?.known).filter(([, entry]) => validKnown(entry))),
       pending: new Map(entries(stored?.pending).filter(([, change]) => validPending(change))) };
@@ -709,9 +711,17 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   const draftKeyFor = (state, target) => target.ids?.find(id => state.known.has(id) || state.pending.has(id)) ?? target.key;
   // Desktop prunes local drafts for sessions without stored history, so an empty composer on entry is not proof of deletion.
   async function reconcileDraft(scope, state, target, { mounted = () => false, entering = false, current = () => true, left = false } = {}) {
-    const raw = await readComposer(scope, target.address, left);
+    let address = target.address;
+    // Migration can leave an obsolete tip stash behind. Once the root answered, an empty root on departure is a clear.
+    const fallback = target.fallback && !state.durableComposers.has(address);
+    let raw = await readComposer(scope, address, left && !fallback);
+    if (raw === null && fallback && current()) {
+      address = target.fallback;
+      raw = await readComposer(scope, address, left);
+    }
     if (!current()) return true;
     if (raw === null) return !entering;
+    if (target.fallback && address === target.address && mounted()) state.durableComposers.add(address);
     const key = draftKeyFor(state, target), local = raw.trim() ? raw : '', localHash = draftHash(local);
     if (state.deleted.has(key)) return true;
     const known = state.known.get(key), pending = state.pending.get(key);
@@ -720,16 +730,18 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       if (pending && !pending.cwd && target.cwd) { pending.cwd = target.cwd; state.unsaved = state.unshown = true; }
       return true;
     }
-    if (!pending && known && (known.seen === localHash || known.seen == null && !local || entering && known.text !== null && (!local || known.seen == null))) {
+    // Desktop may already have restored an interrupted send. An unseen, occupied editor is a local edit, not a stale copy.
+    if (raw && !local && (pending ? pending.text : known?.text)) return true;
+    if (!pending && known && (known.seen === localHash || !local && (known.seen == null || entering && known.text !== null))) {
       if (!mounted()) return true;
-      if (!(await writeComposer(scope, target.address, known.text ?? ''))) return false;
+      if (!(await writeComposer(scope, address, known.text ?? ''))) return false;
       known.seen = draftHash(known.text ?? '');
       state.unsaved = true;
       return true;
     }
-    if (entering && !local && pending?.text) return !mounted() || writeComposer(scope, target.address, pending.text);
+    if (entering && !local && pending?.text) return !mounted() || writeComposer(scope, address, pending.text);
     // A failed clear can leave discarded text in Desktop; do not sync it back as a new edit.
-    if (local && pending?.discarded === localHash) return !mounted() || writeComposer(scope, target.address, '');
+    if (local && pending?.discarded === localHash) return !mounted() || writeComposer(scope, address, '');
     state.pending.set(key, { text: local, cwd: target.cwd ?? pending?.cwd ?? known?.cwd ?? null, edited_at: Date.now() / 1000 });
     state.unsaved = state.unshown = true;
     return true;
@@ -747,9 +759,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     const pending = state.pending.get(id), known = state.known.get(id), hash = draftHash(text);
     return pending ? pending.text === '' && pending.discarded === hash : known?.text === null && known.seen === hash;
   }
-  function dropDraft(state, id, cwd = null, local = null) {
+  function dropDraft(state, id, cwd = null, local = null, retireThrough) {
     const text = local?.trim() && local || state.pending.get(id)?.text || state.known.get(id)?.text;
-    if (text) state.pending.set(id, { text: '', cwd, edited_at: Date.now() / 1000, discarded: draftHash(text) });
+    if (text) state.pending.set(id, { text: '', cwd, edited_at: Date.now() / 1000, discarded: draftHash(text), retire_through: retireThrough });
   }
   function forgetDrafts(scope, ids) {
     const state = draftState(scope);
@@ -768,6 +780,12 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     if (typeof composer?.getDraft !== 'function' || !address) return null;
     try { const text = await fenced(scope, () => composer.getDraft(address)); return typeof text === 'string' ? text : left && text === null ? '' : null; }
     catch (_) { check(scope); return null; }
+  }
+  // Desktop keys the queue and stash by lineage root. An unlisted or legacy surface may only answer for its tip.
+  async function rowDraft(scope, row) {
+    const root = durableId(row), tip = row.resolved_id || row.id;
+    const text = await readComposer(scope, root);
+    return text === null && root !== tip && !draftState(scope).durableComposers.has(root) ? { id: tip, text: await readComposer(scope, tip) } : { id: root, text };
   }
   // Desktop's setter only reaches mounted composers; callers must retry after mount.
   async function writeComposer(scope, address, text) {
@@ -818,6 +836,16 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   function onGateway(scope) {
     const state = env.host.state;
     return !state?.gatewayProfile || (scope.connectionId === state.connectionId.get() && scope.profile === (state.gatewayProfile.get() || 'default'));
+  }
+  // Stored selection can precede resume, and remains selected in background windows. Runtime and stored IDs need not be equal.
+  function reading(scope, row) {
+    if (disposed || !foreground.get() || !ownsFocus(scope) || !sameScope(scope, env.capture())) return false;
+    const state = env.host.state;
+    const id = state.focusedStoredSessionId.get(), runtime = state.focusedSessionId?.get();
+    const primary = runtime === state.activeSessionId?.get();
+    return hasAlias(row, id) && (!state.focusedSessionId || !!runtime) &&
+      (!primary || !shownPages.get().length) && env.host.paneVisibility?.(primary ? 'workspace' : `session-tile:${id}`).get() !== false &&
+      ((scope.connectionId ?? 'local') !== (state.connectionId.get() ?? 'local') || state.gateway.get() === 'open');
   }
   // The socket may finish switching during a multi-step creation without moving the focused tile.
   const dispatch = (scope, route, fn) => fenced(scope, () => {
@@ -959,6 +987,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   return {
     dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); }, check,
+    foreground, reading,
     async hasDraft(scope, row) {
       check(scope);
       // Desktop's draft getter takes an ID without a source or profile; guard against reading another owner's focused composer.
@@ -971,18 +1000,17 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       };
       if (!ownerMatches()) return false;
       try {
-        const present = await fenced(scope, async () => {
-          const text = await composer.getDraft(id);
-          return typeof text === 'string' && text.trim().length > 0 && !(!hasAlias(row, env.host.state?.focusedStoredSessionId?.get()) && deletedCopy(draftState(scope), id, text));
-        });
-        return ownerMatches() && present;
+        const { id: address, text } = await rowDraft(scope, row);
+        check(scope);
+        return ownerMatches() && typeof text === 'string' && text.trim().length > 0 &&
+          !(!hasAlias(row, env.host.state?.focusedStoredSessionId?.get()) && deletedCopy(draftState(scope), address, text));
       } catch (_) { check(scope); return false; }
     },
     async draftPreview(scope, row) {
       check(scope);
-      const state = draftState(scope), id = row.resolved_id || row.id;
+      const state = draftState(scope);
       const foreign = hasAlias(row, env.host.state?.focusedStoredSessionId?.get()) && !ownsFocus(scope);
-      const local = row._draftOnly || foreign ? null : await readComposer(scope, id);
+      const { id, text: local } = row._draftOnly || foreign ? {} : await rowDraft(scope, row);
       check(scope);
       let text = local?.trim() && !deletedCopy(state, id, local) ? local : null;
       for (const alias of text ? [] : aliases(row)) {
@@ -1038,10 +1066,10 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       }
       return { sessions, has_more };
     },
-    async cards(scope, ids) {
+    async cards(scope, ids, displayCount = false) {
       const ticket = generation;
       readTicket(scope, ticket);
-      const query = ids.map(id => `id=${encodeURIComponent(id)}`).join('&');
+      const query = ids.map(id => `id=${encodeURIComponent(id)}`).join('&') + (displayCount ? '&display_count=1' : '');
       const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/cards?${query}`)));
       const value = qualified(answer(), scope, route);
       readTicket(scope, ticket);
@@ -1074,7 +1102,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       if (ticket !== generation) throw new SupersededRead('Superseded metadata read.');
       return validState(value);
     },
-    async mutate(scope, id, payload) {
+    async mutate(scope, id, payload, stillReading) {
       check(scope);
       if (writing) throw new WriterBusy('Another hermes-t3sidebar change is still saving.');
       writing = true; generation++;
@@ -1087,6 +1115,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       let confirmed = false;
       try {
         await client.cancelQueries({ queryKey: native ? scopeKey(scope) : key, exact: !native }); check(scope);
+        if (stillReading && !stillReading()) return false;
         if (native) {
           const route = await routeFor(scope), archived = payload.action === 'archive';
           const before = await archiveFlag(scope, route, id);
@@ -1168,7 +1197,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           const sent = [...state.pending].filter(sendable).slice(0, DRAFT_SYNC_BATCH);
           for (const [id] of sent) tried.add(id);
           const body = { since: state.cursor, sent_at: Date.now() / 1000,
-            changes: sent.map(([session_id, change]) => ({ session_id, text: change.text, edited_at: change.edited_at, ...(change.cwd ? { cwd: change.cwd } : {}) })) };
+            changes: sent.map(([session_id, change]) => ({ session_id, text: change.text, edited_at: change.edited_at, ...(change.cwd ? { cwd: change.cwd } : {}),
+              ...(change.retire_through !== undefined ? { retire_through: change.retire_through } : {}) })) };
           const value = await fenced(scope, () => ctx.rest('/drafts/sync', { method: 'POST', body }));
           if (value?.profile !== servedProfile(scope, route) || !Number.isSafeInteger(value.cursor) || value.cursor < 0 || typeof value.reset !== 'boolean' ||
             !Array.isArray(value.drafts) || !value.drafts.every(validDraft)) throw new Error('Invalid current-profile drafts response.');
@@ -1240,7 +1270,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       if (!text) throw new Error('This draft is no longer saved. Refresh and retry.');
       const cwd = state.pending.get(id)?.cwd ?? state.known.get(id)?.cwd ?? null;
       const source = () => JSON.stringify([state.pending.has(id) ? state.pending.get(id).text : state.known.get(id)?.text, state.pending.get(id)?.cwd ?? state.known.get(id)?.cwd ?? null]);
-      const copied = source();
+      const copied = source(), retireThrough = state.cursor;
       let created = null;
       if (cwd) {
         check(scope);
@@ -1255,15 +1285,16 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         check(scope);
       }
       const address = created ? created.stored_session_id : 'new';
+      const { focusedStoredSessionId, activeSessionId, focusedSessionId } = env.host.state;
+      const selected = () => ownsFocus(scope) && (created ? focusedStoredSessionId.get() === address :
+        !focusedStoredSessionId.get() && !activeSessionId.get() && !focusedSessionId?.get());
       let written = false;
       for (let attempt = 0; attempt < 20; attempt++) {
-        if (!created) {
-          const fresh = () => ownsFocus(scope) && !env.host.state.focusedStoredSessionId.get() && !env.host.state.activeSessionId.get();
-          if (!fresh()) throw new Error('Draft selection changed; the original stays saved.');
-          const existing = await fenced(scope, () => env.host.composer.getDraft(address));
-          if (!fresh() || existing) throw new Error('Draft selection changed or the composer is occupied; the original stays saved.');
-        }
-        written = await writeComposer(scope, address, text);
+        if (!selected()) throw new Error('Draft selection changed; the original stays saved.');
+        const existing = await fenced(scope, () => env.host.composer.getDraft(address));
+        if (!selected() || existing && existing !== text) throw new Error('Draft selection changed or the composer is occupied; the original stays saved.');
+        // null means no mounted editor answered. Even an identical stash needs a mounted acknowledgment before retiring its source.
+        if (existing === '' || existing === text) written = await writeComposer(scope, address, text);
         if (written) break;
         await new Promise(resolve => setTimeout(resolve, 100));
       }
@@ -1271,14 +1302,15 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       // After the new composer accepts the draft, a scope switch must not leave the original copy able to overwrite edits there.
       if (created) state.pending.set(created.stored_session_id, { text, cwd, edited_at: Date.now() / 1000 });
       // An edit to the source draft’s text or folder during the handoff is newer than the copy.
-      if (source() === copied) dropDraft(state, id, cwd);
+      if (source() === copied) dropDraft(state, id, cwd, null, retireThrough);
       publishDrafts(scope, state);
       this.flushDrafts(scope);
     },
     async discardDraft(scope, row) {
       const state = draftState(scope);
-      for (const id of aliases(row)) dropDraft(state, id, null, row._draftOnly ? null : await readComposer(scope, id));
-      if (!row._draftOnly && ownsFocus(scope) && hasAlias(row, env.host.state?.focusedStoredSessionId?.get())) await writeComposer(scope, row.resolved_id || row.id, '');
+      const local = row._draftOnly ? null : await rowDraft(scope, row);
+      for (const id of aliases(row)) dropDraft(state, id, null, local?.id === id ? local.text : null);
+      if (local && ownsFocus(scope) && hasAlias(row, env.host.state?.focusedStoredSessionId?.get())) await writeComposer(scope, local.id, '');
       publishDrafts(scope, state);
       refreshCardDrafts(scope);
       this.flushDrafts(scope);
@@ -1397,7 +1429,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
           throw new Error('Moving requires confirmed idle status; this session is now busy.');
         }
         await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
-        const result = await scopedRequest(scope, 'session.workspace.move', { session_key: id, cwd: target.path }, route);
+        const move = session_key => scopedRequest(scope, 'session.workspace.move', { session_key, cwd: target.path }, route);
+        let result;
+        try { result = await move(id); }
+        catch (error) {
+          // Canonical attach records the logical owner's revision but does not remap session_key. Only this local refusal precedes dispatch.
+          if (id === durableId(row) || error?.message !== 'Session revision unavailable; reopen the session before editing metadata') throw error;
+          result = await move(durableId(row));
+        }
         const saved = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/workspace`));
         if (result?.cwd !== target.path || saved?.profile !== servedProfile(scope, route) || saved?.id !== id || saved.cwd !== target.path || !saved.project) {
           throw new Error('The server did not confirm this exact session workspace move. Refresh and retry.');
@@ -1496,26 +1535,43 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         }
       }
     },
-    async ackWake(scope, row) {
+    async ackWake(scope, row, stillReading) {
       const woke_at = row.meta?.woke_at;
       if (!(Number.isFinite(woke_at) && woke_at > 0)) return;
       const key = JSON.stringify([...scopeKey(scope), durableId(row), woke_at]);
       if (wakeAcks.has(key)) return wakeAcks.get(key);
-      const work = this.mutate(scope, durableId(row), { action: 'ack_wake', woke_at });
+      const work = this.mutate(scope, durableId(row), { action: 'ack_wake', woke_at }, stillReading);
       wakeAcks.set(key, work);
       try { return await work; } finally { wakeAcks.delete(key); }
     },
-    async ackDone(scope, row) {
+    async ackDone(scope, row, stillReading) {
       const done_token = row.completion?.done_token;
       if (!done_token) return;
       const key = JSON.stringify([...scopeKey(scope), durableId(row), done_token]);
       if (doneAcks.has(key)) return doneAcks.get(key);
-      const work = this.mutate(scope, durableId(row), { action: 'ack_done', done_token });
+      const work = (async () => {
+        if (stillReading && sdk.waitForBotChatReply) {
+          // A warm runtime can bind before refresh. A folded tool bubble keeps its first row ID, so use fresh display coverage as well as the SDK's latest-row check.
+          const { sessions } = await this.cards(scope, [durableId(row)], true);
+          const tip = sessions.find(item => hasAlias(item, durableId(row)));
+          if (!tip || !stillReading()) return false;
+          const owner = { connectionId: scope.connectionId ?? 'local', profile: scope.profile, id: tip.resolved_id || tip.id };
+          const count = tip.live_message_count;
+          if (!await sdk.waitForBotChatReply(owner, Number.isSafeInteger(count) && count > 0 ? count : Infinity, stillReading, 4000) || !stillReading()) return false;
+        }
+        return this.mutate(scope, durableId(row), { action: 'ack_done', done_token }, stillReading);
+      })();
       doneAcks.set(key, work);
       try { return await work; } finally { doneAcks.delete(key); }
     },
     async open(scope, row) {
-      if (row._draftOnly) return this.openDraft(scope, row);
+      if (row._draftOnly) {
+        // A follow-up can belong to history outside both paginated lists. Only a successful exact miss permits recreation.
+        const { sessions } = await this.cards(scope, [row.id]);
+        if (!sessions.length) return this.openDraft(scope, row);
+        if (sessions.length !== 1 || !hasAlias(sessions[0], row.id)) throw new Error('Could not confirm the original conversation. The draft stays saved.');
+        row = sessions[0];
+      }
       try {
         const route = onGateway(scope) ? undefined : await routeFor(scope);
         await openSession(scope, row.resolved_id || row.id, route);
@@ -1525,9 +1581,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         throw error;
       }
       // An open may resolve before selection, or front a different owner's same-ID tile. The focused-row effect handles delayed selection.
-      const selected = () => ownsFocus(scope) && hasAlias(row, env.host.state.focusedStoredSessionId.get());
-      if (selected()) await this.ackWake(scope, row);
-      if (selected()) await this.ackDone(scope, row);
+      const selected = () => reading(scope, row);
+      if (row.meta?.woke_at && selected()) await this.ackWake(scope, row, selected);
+      if (row.completion?.done_token && selected()) await this.ackDone(scope, row, selected);
       check(scope); refresh(scope, { queryKey: [...scopeKey(scope), 'sessions'] });
     },
     projects: scope => projectsFor(scope),
@@ -2671,8 +2727,8 @@ function useDraftFocus({ controller, scope, rows, focusedId, focus, lastSend }) 
   latest.current = rows;
   const targetFor = useCallback(id => {
     const row = latest.current.find(item => hasAlias(item, id));
-    if (row?._draftOnly) return null;
-    return row ? { key: durableId(row), ids: aliases(row), address: row.resolved_id || row.id, cwd: typeof row.cwd === 'string' && row.cwd ? row.cwd : null }
+    const tip = row?.resolved_id || row?.id;
+    return row ? { key: durableId(row), ids: aliases(row), address: durableId(row), fallback: tip !== durableId(row) ? tip : null, cwd: typeof row.cwd === 'string' && row.cwd ? row.cwd : null }
       : { key: id, ids: [id], address: id, cwd: null };
   }, []);
   focus.current = () => focusedId ? targetFor(focusedId) : null;
@@ -3302,7 +3358,8 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
     return [...previous].every(id => ids.has(id)) ? previous : new Set([...previous].filter(id => ids.has(id)));
   }), [emptyCandidates]);
   const ownsActive = ownsScope(activeOwner, scope);
-  useDraftFocus({ controller, scope, rows, focusedId: ownsActive ? activeId : null, focus: draftFocus, lastSend });
+  // Until the first listing arrives, the selected tip can name a stale stash rather than the mounted lineage composer.
+  useDraftFocus({ controller, scope, rows, focusedId: loaded && ownsActive ? activeId : null, focus: draftFocus, lastSend });
   const tokens = useMemo(() => searchTokens(query), [query]);
   const searchIndex = useMemo(() => new WeakMap(), [classified]);
   const sections = useMemo(() => Object.fromEntries(SECTIONS.map(section => [section,
@@ -3318,12 +3375,28 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   latest.current = { rows, sections, visible, metadata: metadata.data, disabled: !metadata.data || metadata.isError || sessions.data?.capped || !archives.data || archives.isError || mutation.isPending };
   const shownThread = useRef(activeId);
   shownThread.current = activeId;
+  const foreground = useValue(controller.foreground), focusedRuntime = useValue(host.state.focusedSessionId ?? NO_SESSION), gateway = useValue(host.state.gateway);
+  useLayoutEffect(() => {
+    const doc = root.current.ownerDocument, view = doc.defaultView;
+    const update = () => controller.foreground.set(doc.hasFocus());
+    update();
+    view.addEventListener('focus', update);
+    view.addEventListener('blur', update);
+    return () => {
+      view.removeEventListener('focus', update);
+      view.removeEventListener('blur', update);
+      controller.foreground.set(false);
+    };
+  }, [controller]);
   const clearMarkerNotice = useCallback(() => {
     const message = markerNotice.current;
     markerNotice.current = null;
     if (message) setActionError(current => current === message ? '' : current);
   }, []);
   useEffect(clearMarkerNotice, [activeId, clearMarkerNotice]);
+  // Allow one recovery poll for a late transcript, then wait for a new focus visit, runtime or completion instead of probing forever.
+  const missedReply = useRef(null);
+  useEffect(() => { missedReply.current = null; }, [activeId, focusedRuntime, gateway, foreground]);
   useEffect(() => {
     // An in-flight ack still has a visible token in the cache; deduplicate it until the token disappears so a later recurrence can be acknowledged.
     if (metadata.data) for (const key of readMarkers.current) {
@@ -3335,20 +3408,30 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
     const meta = row && metadata.data.sessions[durableId(row)];
     const completion = row && metadata.data.completions?.[durableId(row)];
     if (!row) return;
+    const selected = () => shownThread.current === activeId && controller.reading(scope, row);
     const markers = [
-      meta?.woke_at > 0 && { label: 'Woke', token: meta.woke_at, ack: () => controller.ackWake(scope, { ...row, meta }) },
-      completion?.done_token && { label: 'Done', token: completion.done_token, ack: () => controller.ackDone(scope, { ...row, completion }) }
+      meta?.woke_at > 0 && { label: 'Woke', token: meta.woke_at, ack: () => controller.ackWake(scope, { ...row, meta }, selected) },
+      completion?.done_token && { label: 'Done', token: completion.done_token, ack: () => controller.ackDone(scope, { ...row, completion }, selected) }
     ].filter(Boolean);
     // The metadata writer rejects overlapping acknowledgments; retry a skipped one on metadata refresh.
     void (async () => {
       for (const marker of markers) {
+        if (!selected()) return;
         const key = JSON.stringify([durableId(row), marker.label, marker.token]);
+        if (marker.label === 'Done' && missedReply.current?.key === key && missedReply.current.attempts >= 2) continue;
         if (readMarkers.current.has(key)) continue;
         readMarkers.current.add(key);
-        try { await marker.ack(); clearMarkerNotice(); }
+        try {
+          if (await marker.ack() === false) {
+            readMarkers.current.delete(key);
+            if (marker.label === 'Done' && selected()) missedReply.current = { key, attempts: missedReply.current?.key === key ? missedReply.current.attempts + 1 : 1 };
+            return;
+          }
+          clearMarkerNotice();
+        }
         catch (error) {
           readMarkers.current.delete(key);
-          if (error instanceof WriterBusy) return;
+          if (error instanceof WriterBusy || error instanceof SupersededRead) return;
           if (!sameScope(scope, captureScope())) return;
           // A late background failure must not overwrite an unrelated foreground error or show up on a different thread.
           if (shownThread.current !== activeId) return;
@@ -3359,7 +3442,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
         }
       }
     })();
-  }, [activeId, activeOwner, metadata.data, metadata.dataUpdatedAt, metadata.isError, mutation.isPending, rows, controller, scope]);
+  }, [activeId, activeOwner, focusedRuntime, gateway, foreground, metadata.data, metadata.dataUpdatedAt, metadata.isError, mutation.isPending, rows, controller, scope]);
   const refresh = () => { try { controller.check(scope); void client.invalidateQueries({ queryKey: key }); } catch (_) {  } };
   const closePage = useCallback(() => {
     const previous = beforePage.current, owner = previous?.owner;

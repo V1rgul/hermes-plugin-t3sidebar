@@ -93,8 +93,9 @@ class DraftStore:
 				sid = change["session_id"]
 				edited_at = now - min(max(sent_at - float(change["edited_at"]), 0.0), SYNC_SLOT_SECONDS)
 				changed.append(sid)
-				current = connection.execute("SELECT edited_at FROM session_drafts WHERE session_id = ?", (sid,)).fetchone()
-				if current is not None and current["edited_at"] > edited_at:
+				current = connection.execute("SELECT edited_at, seq FROM session_drafts WHERE session_id = ?", (sid,)).fetchone()
+				# Handoff dates the deletion after hydration, not when the source was read. Compare in the same transaction as the write.
+				if current is not None and (current["edited_at"] > edited_at or current["seq"] > change.get("retire_through", seq)):
 					continue
 				seq += 1
 				connection.execute("""
