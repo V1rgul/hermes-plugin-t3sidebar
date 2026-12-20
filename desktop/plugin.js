@@ -5795,8 +5795,9 @@ const COLUMN_CSS = `
 .sf-col-item-title{font-size:13px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sf-col-item[data-archived=true] .sf-col-item-title{color:var(--ui-text-secondary)}
 .sf-col-snippet{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:2px;color:var(--ui-text-secondary);line-height:16px}
-.sf-col-snippet mark{background:color-mix(in srgb,var(--ui-accent) 30%,transparent);color:var(--ui-text-primary);border-radius:2px}
-.sf-col-snippet mark[data-near]{background:color-mix(in srgb,var(--ui-orange,#d97706) 30%,transparent)}
+.sf-col-snippet mark{padding:0 2px;background:color-mix(in srgb,var(--ui-accent) 50%,transparent);color:var(--ui-text-primary);border-radius:3px}
+.sf-col-snippet mark[data-match=word]{box-shadow:inset 0 0 0 1px var(--ui-accent)}
+.sf-col-snippet mark[data-match=near]{background:color-mix(in srgb,var(--ui-text-primary) 10%,transparent)}
 .sf-col-who{color:var(--ui-text-tertiary);margin-right:4px}
 .sf-col-note{padding:10px 12px;color:var(--ui-text-tertiary)}
 @keyframes sf-col-spin{to{transform:rotate(360deg)}}
@@ -5809,15 +5810,22 @@ function shortAge(seconds) {
   return minutes < 60 ? `${Math.round(minutes)}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
 }
 const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-// `terms` maps each lower-cased term to the typed word it spells near, or to null for a typed word itself.
+// Word edges as the server ranks them: a path separator or a dot before a match makes it part of a longer token, not a word of its own.
+const JOINS_BEFORE = /[\p{L}\p{N}_/\\.]/u, JOINS_AFTER = /[\p{L}\p{N}_/\\]/u;
+// `terms` maps each lower-cased term to the typed word it spells near, or to null for a typed word itself. Highlights follow the ranking: a typed word standing alone gets the accent and a frame, inside a longer word the accent alone, a near spelling only a neutral tint, so the eye lands on the surest match.
 function highlighted(text, terms) {
   const words = [...terms.keys()].filter(Boolean).sort((a, b) => b.length - a.length);
   if (!words.length) return text;
   const pattern = new RegExp(`(${words.map(escapeRegExp).join('|')})`, 'gi');
+  let offset = 0;
   return text.split(pattern).map((part, index) => {
+    const start = offset;
+    offset += part.length;
     if (!(index % 2)) return part;
     const typed = terms.get(part.toLowerCase());
-    return typed ? h('mark', { key: index, 'data-near': true, title: `Near spelling of “${typed}”` }, part) : h('mark', { key: index }, part);
+    if (typed) return h('mark', { key: index, 'data-match': 'near', title: `Near spelling of “${typed}”` }, part);
+    const whole = !JOINS_BEFORE.test(text[start - 1] ?? '') && !JOINS_AFTER.test(text[offset] ?? '');
+    return h('mark', { key: index, 'data-match': whole ? 'word' : 'part' }, part);
   });
 }
 function SearchColumn({ controller }) {
