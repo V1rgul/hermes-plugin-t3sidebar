@@ -110,17 +110,17 @@ test('the column × keeps the query; focus or the next keystroke reopens it', as
 	} finally { panes.restore(); }
 });
 
-test('a typed word and its near spelling are highlighted apart', async () => {
+test('a typed word alone, inside a longer word or a path, and a near spelling are highlighted apart', async () => {
 	mock.control.search = query => query === 'tokn rotate' ? {
 		expansions: { tokn: ['token'] },
-		results: [{ id: 'design', root: 'design', role: 'user', snippet: 'Rotate the token now', title: 'Sidebar layout', archived: false, cwd: '/projects/hermes-t3sidebar', timestamp: Date.now() / 1000, quality: 0.5, hits: 1 }]
+		results: [{ id: 'design', root: 'design', role: 'user', snippet: 'Rotate the token, rotated in /rotate/keys.rotate', title: 'Sidebar layout', archived: false, cwd: '/projects/hermes-t3sidebar', timestamp: Date.now() / 1000, quality: 0.5, hits: 1 }]
 	} : {};
 	const panes = await setup();
 	try {
 		await type('tokn rotate');
 		await mountPane('search-column', panes.live.get('search-column'), '#column');
 		await tick(200);
-		assert.deepEqual(all('.sf-col-snippet mark').map(mark => [mark.textContent, mark.dataset.near ?? null]), [['Rotate', null], ['token', 'true']]);
+		assert.deepEqual(all('.sf-col-snippet mark').map(mark => [mark.textContent, mark.dataset.match]), [['Rotate', 'word'], ['token', 'near'], ['rotate', 'part'], ['rotate', 'part'], ['rotate', 'part']]);
 	} finally { panes.restore(); }
 });
 
@@ -141,7 +141,7 @@ test('results list active sessions, then archived ones under their heading, high
 		assert.deepEqual(items.map(item => item.querySelector('.sf-col-item-title').textContent), ['Sidebar layout', 'SDK inventory']);
 		assert.equal($('.sf-col-group').textContent, 'Archived 1');
 		assert.ok($('.sf-col-group').compareDocumentPosition(items[1]) & window.Node.DOCUMENT_POSITION_FOLLOWING, 'the archived result sits under its heading');
-		assert.deepEqual(all('.sf-col-snippet mark').map(mark => [mark.textContent, mark.dataset.near ?? null]), [['elastic', 'true'], ['elastic', 'true']], 'the corrected word is highlighted as a near spelling');
+		assert.deepEqual(all('.sf-col-snippet mark').map(mark => [mark.textContent, mark.dataset.match]), [['elastic', 'near'], ['elastic', 'near']], 'the corrected word is highlighted as a near spelling');
 		assert.equal(all('.sf-col-snippet mark')[0].title, 'Near spelling of “elastik”');
 		assert.equal(items[0].dataset.current, 'true', 'the open session is marked');
 		items[0].focus();
