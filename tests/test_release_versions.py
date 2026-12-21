@@ -31,7 +31,8 @@ class ReleaseVersions(unittest.TestCase):
 			app = FastAPI()
 			with _plugin_api_mount_lock:
 				self.assertTrue(_mount_one_plugin_api(app, entries[0], enabled_set={name}, disabled_set=set()), entries[0])
-			self.assertIn(f"/api/plugins/{name}/state", app.openapi()["paths"])
+			for route in ("state", "search", "search/excerpt"):
+				self.assertIn("get", app.openapi()["paths"][f"/api/plugins/{name}/{route}"])
 
 
 if __name__ == "__main__":

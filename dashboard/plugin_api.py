@@ -1208,7 +1208,12 @@ def native_message_search(profile, query):
 			return chains[session_id]
 
 		# While the first vocabulary builds, typos go unmatched and the column asks again.
-		return {**message_search.search(db.connection, compression_chain, query, vocabulary=vocabulary), "typos": typos}
+		result = message_search.search(db.connection, compression_chain, query, vocabulary=vocabulary)
+		# Search already resolved each tip and its chain, so a single card projection needs no rich listing pages.
+		items = result["results"]
+		for item, card in zip(items, card_rows(db, items)):
+			item.update(card)
+		return {**result, "typos": typos}
 	finally:
 		db.close()
 
@@ -1590,6 +1595,20 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 		with unavailable("native_message_search_unavailable"):
 			profile = listing_profile(request, ("q",))
 			return {**native_message_search(profile, q), "profile": profile, "query": q}
+
+	@api.get("/search/excerpt")
+	def get_excerpt(request: Request, message_id: int = Query(..., le=2**63 - 1, ge=-(2**63)), q: str = Query(..., min_length=1, max_length=200)):
+		with unavailable("native_message_search_unavailable"):
+			profile = listing_profile(request, ("message_id", "q"))
+			db = open_session_db(profile)
+			try:
+				vocabulary, _ = VOCABULARIES.get(db.db_path)
+				passage = message_search.excerpt(db.connection, message_id, q, vocabulary)
+				if passage is None:
+					raise HTTPException(404, "message_not_found")
+				return passage
+			finally:
+				db.close()
 
 	@api.get("/sessions/{session_id}/archive")
 	def get_archive(session_id: SessionId, request: Request):

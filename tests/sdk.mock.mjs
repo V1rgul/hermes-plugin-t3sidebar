@@ -182,6 +182,10 @@ export const ctx = {
   async rest(path, options) {
     calls.push(['rest', path, options]); if (control.backendMissing) throw new Error('404 backend not enabled');
     if (path.startsWith('/drafts')) return draftsRoute(path, options);
+    if (path.startsWith('/search/excerpt?')) {
+      const params = new URLSearchParams(path.slice('/search/excerpt?'.length));
+      return clone(await control.excerpt?.(params.get('message_id'), params.get('q')) ?? { text: `wide ${params.get('q')} passage`, lead: false, tail: false, open: {} });
+    }
     if (path.startsWith('/search?')) {
       const query = new URLSearchParams(path.slice('/search?'.length)).get('q');
       return { profile: host.state.profile.get() || 'default', query, typos: 'ready', results: [], expansions: {}, ...clone(control.search?.(query) ?? {}) };

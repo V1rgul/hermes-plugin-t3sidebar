@@ -15,7 +15,10 @@ import time
 
 # The newest hits only: a common word otherwise reads tens of thousands of rows, and old matches rank low anyway.
 CANDIDATE_LIMIT = 2000
-SNIPPET_CHARS = 240
+# Match the native listing's trusted epoch window so a corrupt date cannot pin the session in the future.
+_EPOCH_WINDOW = "BETWEEN 0 AND 4200000000"
+SNIPPET_CHARS = 360
+PASSAGE_CHARS = 1200
 # Sources the sidebar never lists; the trigram index already leaves out cron and subagents.
 HIDDEN_SOURCES = ("cron", "tool", "oneshot", "kanban", "subagent")
 # Words the person or the agent wrote in a listed session. Hermes injects user-role messages of its own (background process and delegation results, model switches, resume prompts) and tags them with a display kind; of the tagged ones only a message sent mid-turn ("steer") and a refused one are the person's. Older stores left those injections untagged, so their fixed openings catch them.
@@ -23,7 +26,9 @@ INJECTED_PREFIXES = ("[IMPORTANT: Background process", "[ASYNC DELEGATION BATCH 
 VISIBLE_MESSAGES = ("m.role IN ('user', 'assistant') AND (m.active = 1 OR m.compacted = 1) "
 	"AND (m.display_kind IS NULL OR m.display_kind IN ('steer', 'content_refused')) "
 	+ "".join(f"AND m.content NOT LIKE '{prefix}%' " for prefix in INJECTED_PREFIXES)
-	+ f"AND s.hidden = 0 AND s.source NOT IN ({','.join('?' * len(HIDDEN_SOURCES))})")
+	+ f"AND s.hidden = 0 AND s.source NOT IN ({','.join('?' * len(HIDDEN_SOURCES))}) "
+	# A delegated child can carry its parent's source; Hermes's index leaves it out by this marker, and so must a lookup by message ID.
+	"AND (CASE WHEN json_valid(s.model_config) THEN json_extract(s.model_config, '$._delegate_from') END) IS NULL")
 # Reading the conversation text takes seconds, so the vocabulary is rebuilt in the background at most this often, and only while searches happen.
 VOCABULARY_MAX_AGE = 1800
 # A word seen in one message only is mostly a typo itself or a one-off identifier, and keeping them would multiply the vocabulary by ten.
@@ -59,12 +64,56 @@ def _first_occurrence(text, words):
 	return 0
 
 
-def snippet(text, words):
-	flat = " ".join(text.split())
-	first = _first_occurrence(flat, words)
-	start = 0 if first < 60 else flat.rfind(" ", 0, first - 40) + 1
-	cut = flat[start:start + SNIPPET_CHARS]
-	return ("…" if start else "") + cut + ("…" if start + SNIPPET_CHARS < len(flat) else "")
+def _open_spans(prefix):
+	if not prefix:
+		return {}
+	if prefix.count("```") and len(re.findall(r"^```", prefix, re.MULTILINE)) % 2:
+		return {"fence": True}
+	code = bold = False
+	for marker in re.findall(r"\\.|`|\*\*", prefix.rpartition("\n")[2]):
+		if marker == "`":
+			code = not code
+		elif marker == "**" and not code:
+			bold = not bold
+	return {"code": code, "bold": bold} if code or bold else {}
+
+
+def _window(text, words, size):
+	lines = (" ".join(line.split()) for line in text.splitlines())
+	text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+	first = _first_occurrence(text, words)
+	start = max(0, first - size // 3)
+	if start and not text[start - 1].isspace():
+		# Leave room before the match even on an unbroken path.
+		boundary = re.search(r"\s", text[start:first - 45])
+		if boundary:
+			start += boundary.end()
+	# Preserve a real line start for the renderer even if the preceding paragraph was cut.
+	if start and text[start - 1] == "\n":
+		start -= 1
+	end = start + size
+	if end < len(text) and not text[end].isspace():
+		space = max(text.rfind(" ", first, end), text.rfind("\n", first, end))
+		if space > first:
+			end = space
+	return {"text": text[start:end].rstrip(), "lead": start > 0, "tail": end < len(text), "open": _open_spans(text[:start])}, first - start
+
+
+def _expansions(words, vocabulary):
+	return {word: terms for word in dict.fromkeys(words) if (terms := expand(word, vocabulary))}
+
+
+def _terms(words, expansions):
+	return [*words, *(term for terms in expansions.values() for term in terms)]
+
+
+def excerpt(connection, message_id, query, vocabulary=None):
+	row = connection.execute("SELECT m.content FROM messages m JOIN sessions s ON s.id = m.session_id "
+		f"WHERE m.id = ? AND {VISIBLE_MESSAGES}", (message_id, *HIDDEN_SOURCES)).fetchone()
+	if not row:
+		return None
+	words = query_words(query)
+	return _window(row[0], _terms(words, _expansions(words, vocabulary)), PASSAGE_CHARS)[0]
 
 
 def edit_distance(a, b, limit):
@@ -174,7 +223,7 @@ def search(connection, lineage, query, limit=50, vocabulary=None):
 	indexed = [word for word in words if len(word) >= 3]
 	if not indexed:
 		return {"results": [], "truncated": False, "searchable": False, "expansions": {}}
-	expansions = {word: terms for word in dict.fromkeys(indexed) if (terms := expand(word, vocabulary))}
+	expansions = _expansions(indexed, vocabulary)
 	rows = connection.execute(
 		"SELECT m.id, m.session_id, m.role, m.content, m.timestamp FROM messages_fts_trigram f "
 		"JOIN messages AS m ON m.id = f.rowid JOIN sessions AS s ON s.id = m.session_id "
@@ -188,32 +237,44 @@ def search(connection, lineage, query, limit=50, vocabulary=None):
 			continue
 		chain, tip = lineage(session_id)
 		quality = min(qualities)
-		entry = sessions.setdefault(chain[0], {"root": chain[0], "id": tip, "chain": chain, "hits": 0, "best": None})
-		entry["hits"] += 1
-		# The session shows its best kind of match, its latest message of that kind.
-		rank = (quality, timestamp or 0)
-		if entry["best"] is None or rank > entry["best"][0]:
-			entry["best"] = (rank, message_id, role, text, timestamp)
-	ranked = []
-	highlight = [*words, *(term for terms in expansions.values() for term in terms)]
-	for entry in sessions.values():
-		(quality, timestamp), message_id, role, text, _ = entry["best"]
-		ranked.append(((quality, timestamp, entry["hits"]), entry["chain"], {"id": entry["id"], "root": entry["root"], "message_id": message_id, "role": role, "timestamp": timestamp,
-			"hits": entry["hits"], "quality": quality, "snippet": snippet(text, highlight)}))
-	# Kind of match first (whole word, word start, inside a word, near spelling), so a typo never outranks a real match; then the newest, as the sidebar orders sessions; the hit count only breaks ties.
-	ranked.sort(key=lambda item: item[0], reverse=True)
-	ranked = ranked[:limit]
-	ids = list({session for _, chain, item in ranked for session in (*chain, item["id"])})
+		entry = sessions.setdefault(chain[0], {"root": chain[0], "id": tip, "chain": chain, "matches": []})
+		entry["matches"].append((quality, timestamp or 0, message_id, role, text))
+	# Only the best message ranks a session; extra hits break ties, never outrank a better or newer match.
+	for item in sessions.values():
+		item["matches"].sort(reverse=True)
+	ranked = sorted(sessions.values(), key=lambda item: (*item["matches"][0][:2], len(item["matches"])), reverse=True)[:limit]
+	ids = list({session for item in ranked for session in (*item["chain"], item["id"])})
 	meta = {}
 	for start in range(0, len(ids), 500):
 		chunk = ids[start:start + 500]
 		marks = ",".join("?" * len(chunk))
-		meta.update((row[0], row[1:]) for row in connection.execute(f"SELECT id, title, archived, cwd, source FROM sessions WHERE id IN ({marks})", chunk))
+		# Native last_active uses the fresher of the tip's heartbeat and latest message, not necessarily a matching one.
+		records = connection.execute(f"""
+			SELECT s.id, s.title, s.archived, s.cwd, s.source,
+				COALESCE((SELECT MAX(t) FROM (
+					SELECT s.last_activity_at AS t UNION ALL
+					SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id AND m.timestamp {_EPOCH_WINDOW}
+				) WHERE t {_EPOCH_WINDOW}), CASE WHEN s.started_at {_EPOCH_WINDOW} THEN s.started_at END)
+			FROM sessions s WHERE s.id IN ({marks})
+		""", chunk)
+		meta.update((row[0], row[1:]) for row in records)
 	results = []
-	for _, chain, item in ranked:
-		title, _, cwd, source = meta.get(item["id"], (None, 0, None, None))
+	highlight = _terms(words, expansions)
+	for item in ranked:
+		chain = item["chain"]
+		title, _, cwd, source, last_active = meta.get(item["id"], (None,) * 5)
 		# As the sidebar lists a compressed conversation: archived by its root, named by the nearest titled segment.
 		title = title or next((meta[s][0] for s in reversed(chain) if s in meta and meta[s][0]), None)
 		archived = meta.get(item["root"], (None, 0))[1]
-		results.append({**item, "title": title, "archived": bool(archived), "cwd": cwd, "source": source})
+		# Deduplicate the displayed text after ranking, so repeats neither displace older distinct excerpts nor lose their hits.
+		excerpts, seen = [], set()
+		for quality, timestamp, message_id, role, text in item["matches"]:
+			preview, first = _window(text, highlight, SNIPPET_CHARS)
+			context = preview["text"][max(0, first - 45):first + 45].lower().replace("\n", " ")
+			if context in seen:
+				continue
+			seen.add(context)
+			excerpts.append({"message_id": message_id, "role": role, "timestamp": timestamp, "quality": quality, **preview})
+		results.append({"id": item["id"], "root": item["root"], "_lineage_ids": chain, "title": title, "archived": bool(archived),
+			"cwd": cwd, "source": source, "last_active": last_active, "hits": len(item["matches"]), "excerpts": excerpts})
 	return {"results": results, "truncated": len(rows) == CANDIDATE_LIMIT, "searchable": True, "expansions": expansions}

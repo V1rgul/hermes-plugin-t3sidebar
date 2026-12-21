@@ -275,6 +275,7 @@ export const SEARCH_COLUMN_MIN = 3;
 export const searchable = query => typeof query === 'string' && query.split(/\s+/).some(word => [...word].length >= SEARCH_COLUMN_MIN);
 // The search column is a second pane, registered only while open; the sidebar's field and the column share the query here.
 const searchColumn = sdk.atom({ query: '', open: false });
+const searchCards = sdk.atom(null);
 const SEARCH_COLUMN_PANE = 'hermes-t3sidebar:search-column';
 function setSearchColumn(patch) {
   const current = searchColumn.get(), next = { ...current, ...patch };
@@ -953,6 +954,11 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     if (value?.query !== query || !Array.isArray(value?.results)) throw new Error('Invalid message search response.');
     return value;
   }
+  async function searchExcerpt(scope, messageId, query) {
+    const value = await fenced(scope, () => ctx.rest(`/search/excerpt?message_id=${encodeURIComponent(messageId)}&q=${encodeURIComponent(query)}`));
+    if (typeof value?.text !== 'string') throw new Error('Invalid message excerpt response.');
+    return value;
+  }
   async function archiveFlag(scope, route, id) {
     const value = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/archive`));
     if (value?.profile !== servedProfile(scope, route) || value?.id !== id || typeof value?.archived !== 'boolean') throw new Error('The server did not confirm the exact native archive state. Refresh and retry.');
@@ -1005,7 +1011,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   return {
     dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); }, check,
-    foreground, reading, searchMessages,
+    foreground, reading, searchMessages, searchExcerpt,
     async hasDraft(scope, row) {
       check(scope);
       // Desktop's draft getter takes an ID without a source or profile; guard against reading another owner's focused composer.
@@ -1645,7 +1651,7 @@ const CSS = `
 @property --sf-floor-cards{syntax:'<integer>';inherits:false;initial-value:0}
 /* Card geometry: --sf-card-content (two text lines), --sf-card-padding and --sf-card-margin (vertical, per side). Defaults are fallbacks rather than declarations, so :root, a theme or any ancestor can set them; the stride used by windowing and shelf minimums derives from them. */
 .sf{--sf-card-stride:calc(var(--sf-card-content,40px) + 2 * var(--sf-card-padding,6px) + 2 * var(--sf-card-margin,1px))}
-.sf{position:relative;isolation:isolate;display:flex;flex-direction:column;height:100%;min-height:0;min-width:220px;font:12px/1.4 var(--font-sans,inherit);color:var(--ui-text-primary)}
+.sf{position:relative;isolation:isolate;display:flex;flex-direction:column;height:100%;min-height:0;min-width:0;font:12px/1.4 var(--font-sans,inherit);color:var(--ui-text-primary)}
 .sf *{box-sizing:border-box}.sf button,.sf input,.sf select{font:inherit}.sf button{cursor:pointer}.sf button:disabled{cursor:default;opacity:.4}
 .sf button:focus-visible,.sf input:focus-visible,.sf select:focus-visible{outline:2px solid var(--ui-accent);outline-offset:-2px}
 .sf-header{padding:6px 12px;display:flex;align-items:center;gap:5px;height:40px;flex-shrink:0}.sf-icon{display:inline-flex;flex-shrink:0;align-items:center;justify-content:center;width:27px;height:27px;padding:4px;border:0;border-radius:4px;color:var(--ui-text-tertiary);background:transparent}
@@ -1872,6 +1878,8 @@ function statusIcon(status, glyph = status, paused = false) {
 }
 // Tabler v3.44.0 (MIT), the Desktop SDK's own icon family; these glyphs are not exported by the SDK.
 const BUNDLED_ICONS = {
+  User: ['M8 7a4 4 0 1 0 8 0a4 4 0 0 0 -8 0', 'M6 21v-2a4 4 0 0 1 4 -4h4a4 4 0 0 1 4 4v2'],
+  Bot: ['M12 8V4H8', 'M6 8h12a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z', 'M2 14h2', 'M20 14h2', 'M15 13v2', 'M9 13v2'],
   // Lucide (lucide-react 0.577.0) square-parking and square-parking-off (ISC), the rounded square written as a path.
   SquareParking: ['M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2', 'M9 17V7h4a3 3 0 0 1 0 6H9'],
   SquareParkingOff: ['M3.6 3.6A2 2 0 0 1 5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-.59 1.41', 'M3 8.7V19a2 2 0 0 0 2 2h10.3', 'm2 2 20 20', 'M13 13a3 3 0 1 0 0-6H9v2', 'M9 17v-2.3'],
@@ -2839,53 +2847,22 @@ function useTitleReveal() {
   }, [stop, glide]);
   return { title, enter, leave };
 }
-// Only the menu owner mounts a popover; a closed instance on every card makes large list mounts expensive.
-function SessionRow({ row, active, focusUnresolved, hidden, draftPresent, lastSend, controller, scope, mutate, filterProject, deleteSession, disabled, onFocus, onNavigate, rowRef, age, menu, setMenu, holdMenu, presetTime, snoozeDetail, workingDetails, showTokens }) {
-  const menuOpen = menu?.kind === 'actions' && menu.open, snoozeOpen = menu?.kind === 'snooze' && menu.open;
+function cardAge(row, active, now) {
+  return row.section === 'snoozed' ? snoozeRemaining(row.meta.wake_at, now) : cardStatus(row, active) ? null : relative(row.activity, now);
+}
+// Both panes render the same two lines, but only shelf cards own menus and draft queries.
+function useCardHeader({ row, active, age, showTokens, workingDetails, hidden = false, hasDraft = false, lastSend }) {
   const reveal = useTitleReveal();
-  const openMenu = kind => setMenu({ key: row.key, kind, open: true });
-  const setOpen = kind => open => setMenu(current => current?.key === row.key && current.kind === kind ? { ...current, open } : current);
-  useEffect(() => holdMenu(row.key), [holdMenu, row.key]);
-  const element = useRef(null);
-  useLayoutEffect(() => {
-    if (!menu?.open) return;
-    if (hidden) setOpen(menu.kind)(false);
-    else element.current?.scrollIntoView?.({ block: 'nearest' });
-  }, []);
-  useEffect(() => { if (hidden && menu?.open) setOpen(menu.kind)(false); }, [hidden]);
-  const withMenu = (kind, trigger, content) => menu?.kind !== kind ? trigger : h(sdk.Popover, { open: menu.open && !hidden, onOpenChange: setOpen(kind) },
-    h(sdk.PopoverTrigger, { asChild: true }, trigger), h(sdk.PopoverContent, { align: 'start', side: 'right', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': kind === 'snooze' ? 'Snooze session' : 'Session actions' }, content()));
-  const bare = kind => menu?.kind === kind ? {} : { onClick: () => openMenu(kind) };
-  const ref = useCallback(element => rowRef(row.key, element), [rowRef, row.key]);
-  const draft = useSessionDraft({ row, active, hidden: hidden || row.newSession, controller, scope });
-  // The synced draft can lag a composer edit by one sync interval, so it must not override the focused composer’s result.
-  const hasDraft = (row.newSession ? draftPresent : draft.data === true && !draft.isError) || !active && row.drafted;
-  const attention = row.status === 'waiting', snoozed = row.section === 'snoozed', badge = snoozed ? null : cardStatus(row, active);
-  // From the park itself, not the shelf: a parked session waiting for an answer shows in Ready and must still offer Unpark.
-  const isParked = row.archived !== true && parked(row.meta);
-  // Parking replaces the snooze trigger, so its menu would otherwise reappear on its own after Unpark.
-  useEffect(() => { if (isParked && menu?.kind === 'snooze' && menu.open) setOpen('snooze')(false); }, [isParked]);
+  const snoozed = row.section === 'snoozed', badge = snoozed ? null : cardStatus(row, active);
   const tokens = showTokens ? compactTokens(row) : null, provider = providerMark(row.provider);
   // Keep distinct React keys for age and status so the motion refs receive the outgoing node instead of React reusing it.
   const timeKind = badge || 'age', snoozeRunning = snoozed && isWorking(row);
   const motion = useMetaMotion({ time: timeKind, draft: hasDraft, running: snoozeRunning, tokens, age, hidden, sentAt: () => lastSend?.current?.key === row.key ? lastSend.current.at : 0 });
-  const open = () => Promise.resolve().then(() => controller.open(scope, row)).catch(error => host.notify({ kind: 'error', message: error.message }));
-  const keyDown = event => {
-    if (event.target !== event.currentTarget) return;
-    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); openMenu('actions'); }
-    else if (event.key === 'Enter' && event.shiftKey) { event.preventDefault(); if (!disabled && (row.archived === true || row.status === 'idle')) void mutate(row, { action: row.archived === true ? 'unarchive' : 'archive', advance: row.archived !== true }); }
-    else onNavigate(event, row.key);
-  };
-  const details = [row.cwd, focusUnresolved && 'Focused session ID matches; gateway not confirmed', row.git_branch, row.status === 'waiting' ? 'Waiting for approval or answer' : isWorking(row) ? workingDetails && workingDetail(row) || 'working' : row.status, hasDraft && 'Unsent draft'].filter(Boolean);
-  return h('div', { ref: element, className: 'sf-row', 'data-menu-open': menuOpen || snoozeOpen, 'data-current': active, 'data-focus-unresolved': focusUnresolved || undefined, 'data-has-draft': hasDraft, 'data-working': isWorking(row), 'data-unread': row.archived !== true && (!!(!active && row.completion?.done_token) || row.unread === true || row.woke) || attention, 'data-dimmed': SHELVES.includes(row.section), 'data-session-id': row.key,
-    onPointerEnter: reveal.enter, onPointerLeave: reveal.leave,
-    onContextMenu: event => { event.preventDefault(); openMenu('actions'); } },
-    h('button', { type: 'button', className: 'sf-open', ref, 'aria-current': active ? 'page' : undefined,
-      'aria-label': `${sessionTitle(row)}${attention ? ', waiting for approval or answer' : ''}${row.status === 'unknown' ? ', status unknown' : ''}`,
-      // The shared tooltip is anchored to a proxy, so it cannot describe the focused card for assistive technology.
-      'aria-description': details.join(', ') || undefined,
-      onClick: open, onFocus: () => onFocus(row.key), onBlur: () => onFocus(null), onKeyDown: keyDown,
-      ...sharedTip([sessionTitle(row), ...details].join('\n'), 'right', ROW_TIP_DELAY_MS, row.cwd ? 1 : 0) },
+  return {
+    props: { 'data-current': active, 'data-working': isWorking(row), 'data-dimmed': SHELVES.includes(row.section),
+      'data-unread': row.archived !== true && (!!(!active && row.completion?.done_token) || row.unread === true || row.woke) || row.status === 'waiting',
+      onPointerEnter: reveal.enter, onPointerLeave: reveal.leave },
+    content: h(Fragment, null,
       h('span', { className: 'sf-card-meta', ref: motion.line },
         h('span', { className: 'sf-project' },
           h('span', { className: 'sf-project-icon', 'aria-hidden': true, style: { color: row.project?.color || undefined } }, projectMark(row.project)),
@@ -2900,8 +2877,19 @@ function SessionRow({ row, active, focusUnresolved, hidden, draftPresent, lastSe
             : snoozed ? h('span', { className: 'sf-snooze-duration', 'data-roll': true, ref: motion.age }, age)
             : h('span', { key: 'age', className: 'sf-age', 'data-roll': true, ref: motion.ageTime }, age)),
         hasDraft ? h('span', { className: 'sf-draft-mark', ref: motion.draft, role: 'img', 'aria-label': 'Unsent draft' }, icon('Pencil', '✎')) : null),
-      h('span', { className: 'sf-row-title', ref: reveal.title }, sessionTitle(row))),
-    h('div', { className: 'sf-hover', 'data-sf-tip-anchor': true },
+      h('span', { className: 'sf-row-title', ref: reveal.title }, sessionTitle(row)))
+  };
+}
+// Sidebar cards and search results share their hover actions and session menu; only the owner of the menu state differs.
+function cardActions({ row, menu, openMenu, setOpen, hidden = false, disabled, scope, controller, mutate, presetTime, snoozeDetail, filterProject, deleteSession, hasDraft = false }) {
+  const menuOpen = menu?.kind === 'actions' && menu.open, snoozeOpen = menu?.kind === 'snooze' && menu.open;
+  const withMenu = (kind, trigger, content) => menu?.kind !== kind ? trigger : h(sdk.Popover, { open: menu.open && !hidden, onOpenChange: setOpen(kind) },
+    h(sdk.PopoverTrigger, { asChild: true }, trigger), h(sdk.PopoverContent, { align: 'start', side: 'right', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': kind === 'snooze' ? 'Snooze session' : 'Session actions' }, content()));
+  const bare = kind => menu?.kind === kind ? {} : { onClick: () => openMenu(kind) };
+  // From the park itself, not the shelf: a parked session waiting for an answer shows in Ready and must still offer Unpark.
+  const isParked = row.archived !== true && parked(row.meta);
+  return [
+    h('div', { key: 'hover', className: 'sf-hover', 'data-sf-tip-anchor': true },
       // Unpark acts at once: a parked session has no wake time to show or change, and choosing one again starts from Ready.
       isParked ? h(IconButton, { label: 'Unpark session', name: 'SquareParkingOff', glyph: 'P', disabled, tip: 'card', onClick: () => void mutate(row, { action: 'restore' }) })
       : row.archived !== true ? withMenu('snooze', h(IconButton, { label: 'Snooze session', name: 'Alarm', glyph: '◷', disabled, 'aria-haspopup': 'dialog', 'aria-expanded': snoozeOpen, tip: 'card', ...bare('snooze') }),
@@ -2909,8 +2897,50 @@ function SessionRow({ row, active, focusUnresolved, hidden, draftPresent, lastSe
       h(sdk.Button, { type: 'button', variant: 'ghost', size: 'xs', className: 'sf-icon sf-archive', 'aria-label': row.archived === true ? 'Unarchive session' : 'Archive session', disabled: disabled || (row.archived !== true && row.status !== 'idle'),
         ...sharedTip(row.archived === true ? 'Unarchive session' : 'Archive session'),
         onClick: () => void mutate(row, { action: row.archived === true ? 'unarchive' : 'archive' }) }, icon(row.archived === true ? 'ArchiveRestore' : 'Archive', '▤'), row.archived === true ? 'Unarchive' : 'Archive')),
-    withMenu('actions', h(IconButton, { className: 'sf-context-trigger', label: `Actions for ${sessionTitle(row)}`, title: null, name: 'Ellipsis', glyph: '…', 'aria-haspopup': 'dialog', 'aria-expanded': menuOpen, ...bare('actions') }),
-      () => h(RowActions, { row, scope, controller, filterProject, deleteSession, mutate, disabled, hasDraft, close: () => setOpen('actions')(false) })));
+    h(Fragment, { key: 'actions' }, withMenu('actions', h(IconButton, { className: 'sf-context-trigger', label: `Actions for ${sessionTitle(row)}`, title: null, name: 'Ellipsis', glyph: '…', 'aria-haspopup': 'dialog', 'aria-expanded': menuOpen, ...bare('actions') }),
+      () => h(RowActions, { row, scope, controller, filterProject, deleteSession, mutate, disabled, hasDraft, close: () => setOpen('actions')(false) })))
+  ];
+}
+// Only the menu owner mounts a popover; a closed instance on every card makes large list mounts expensive.
+function SessionRow({ row, active, focusUnresolved, hidden, draftPresent, lastSend, controller, scope, mutate, filterProject, deleteSession, disabled, onFocus, onNavigate, rowRef, age, menu, setMenu, holdMenu, presetTime, snoozeDetail, workingDetails, showTokens }) {
+  const menuOpen = menu?.kind === 'actions' && menu.open, snoozeOpen = menu?.kind === 'snooze' && menu.open;
+  const openMenu = kind => setMenu({ key: row.key, kind, open: true });
+  const setOpen = kind => open => setMenu(current => current?.key === row.key && current.kind === kind ? { ...current, open } : current);
+  useEffect(() => holdMenu(row.key), [holdMenu, row.key]);
+  const element = useRef(null);
+  useLayoutEffect(() => {
+    if (!menu?.open) return;
+    if (hidden) setOpen(menu.kind)(false);
+    else element.current?.scrollIntoView?.({ block: 'nearest' });
+  }, []);
+  useEffect(() => { if (hidden && menu?.open) setOpen(menu.kind)(false); }, [hidden]);
+  const ref = useCallback(element => rowRef(row.key, element), [rowRef, row.key]);
+  const draft = useSessionDraft({ row, active, hidden: hidden || row.newSession, controller, scope });
+  // The synced draft can lag a composer edit by one sync interval, so it must not override the focused composer’s result.
+  const hasDraft = (row.newSession ? draftPresent : draft.data === true && !draft.isError) || !active && row.drafted;
+  const attention = row.status === 'waiting';
+  const isParked = row.archived !== true && parked(row.meta);
+  // Parking replaces the snooze trigger, so its menu would otherwise reappear on its own after Unpark.
+  useEffect(() => { if (isParked && menu?.kind === 'snooze' && menu.open) setOpen('snooze')(false); }, [isParked]);
+  const header = useCardHeader({ row, active, age, showTokens, workingDetails, hidden, hasDraft, lastSend });
+  const open = () => Promise.resolve().then(() => controller.open(scope, row)).catch(error => host.notify({ kind: 'error', message: error.message }));
+  const keyDown = event => {
+    if (event.target !== event.currentTarget) return;
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); openMenu('actions'); }
+    else if (event.key === 'Enter' && event.shiftKey) { event.preventDefault(); if (!disabled && (row.archived === true || row.status === 'idle')) void mutate(row, { action: row.archived === true ? 'unarchive' : 'archive', advance: row.archived !== true }); }
+    else onNavigate(event, row.key);
+  };
+  const details = [row.cwd, focusUnresolved && 'Focused session ID matches; gateway not confirmed', row.git_branch, row.status === 'waiting' ? 'Waiting for approval or answer' : isWorking(row) ? workingDetails && workingDetail(row) || 'working' : row.status, hasDraft && 'Unsent draft'].filter(Boolean);
+  return h('div', { ref: element, className: 'sf-row', ...header.props, 'data-menu-open': menuOpen || snoozeOpen, 'data-focus-unresolved': focusUnresolved || undefined, 'data-has-draft': hasDraft, 'data-session-id': row.key,
+    onContextMenu: event => { event.preventDefault(); openMenu('actions'); } },
+    h('button', { type: 'button', className: 'sf-open', ref, 'aria-current': active ? 'page' : undefined,
+      'aria-label': `${sessionTitle(row)}${attention ? ', waiting for approval or answer' : ''}${row.status === 'unknown' ? ', status unknown' : ''}`,
+      // The shared tooltip is anchored to a proxy, so it cannot describe the focused card for assistive technology.
+      'aria-description': details.join(', ') || undefined,
+      onClick: open, onFocus: () => onFocus(row.key), onBlur: () => onFocus(null), onKeyDown: keyDown,
+      ...sharedTip([sessionTitle(row), ...details].join('\n'), 'right', ROW_TIP_DELAY_MS, row.cwd ? 1 : 0) },
+      header.content),
+    ...cardActions({ row, menu, openMenu, setOpen, hidden, disabled, scope, controller, mutate, presetTime, snoozeDetail, filterProject, deleteSession, hasDraft }));
 }
 // TanStack Query shares unchanged nested values, but derived lineage arrays can be rebuilt; comparing only visible fields can leave handlers with stale row data.
 function sameCard(a, b) {
@@ -3290,7 +3320,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const root = useRef(null), paneTips = useRef(null);
   const search = useRef(null), rowRefs = useRef(new Map()), navigators = useRef(new Map()), focused = useRef(null), latest = useRef(null), readMarkers = useRef(new Set()), markerNotice = useRef(null);
   // The column belongs to this field: closing the sidebar pane takes it away too.
-  useEffect(() => () => setSearchColumn({ query: '', open: false }), []);
+  useLayoutEffect(() => () => { searchCards.set(null); setSearchColumn({ query: '', open: false }); }, []);
   const key = scopeKey(scope);
   const mutation = useMutation({ mutationFn: async ({ id, payload }) => controller.mutate(scope, id, payload) });
   const opts = { refetchInterval: 5000, staleTime: 2000, retry: retrySuperseded, retryDelay: retrySupersededDelay };
@@ -3490,11 +3520,15 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const focusRow = useCallback(id => { focused.current = id; }, []);
   const rowRef = useCallback((id, element) => { if (element) rowRefs.current.set(id, element); else rowRefs.current.delete(id); }, []);
   const disabled = latest.current.disabled;
+  // The pane shares classification, the poll clock and the card actions, never a filtered or differently scoped set of rows.
+  useLayoutEffect(() => {
+    searchCards.set({ scope, classified, now, activeId: ownsActive ? activeId : null, showTokens, workingDetails, mutate, filterProject: selectProject, deleteSession: setDeleteTarget, presetTime, disabled, project, runtimeUnknown: !runtimeKnown || runtimeStale });
+  }, [scope, classified, now, ownsActive, activeId, showTokens, workingDetails, mutate, selectProject, presetTime, disabled, project, runtimeKnown, runtimeStale]);
   const renderRow = row => {
     const active = ownsActive && hasAlias(row, activeId);
     const owned = menu?.key === row.key ? menu : null;
     // Pass formatted ages instead of the poll clock so unchanged cards can skip renders.
-    const age = row.section === 'snoozed' ? snoozeRemaining(row.meta.wake_at, now) : cardStatus(row, active) ? null : relative(row.activity, now);
+    const age = cardAge(row, active, now);
     const snoozeDetail = owned?.kind === 'snooze' && row.meta.state === 'snoozed' ? snoozePreciseRemaining(row.meta.wake_at, now) : null;
     return h(MemoSessionRow, { key: row.key, row, menu: owned, setMenu, holdMenu, scope, controller, mutate, hidden: isClosed(row.section), filterProject: selectProject, deleteSession: setDeleteTarget, disabled: disabled || row._liveOnly,
       draftPresent: row.newSession && emptyDrafts.has(draftIdentity(row)), lastSend,
@@ -5747,61 +5781,312 @@ ${SEGMENTED_FALLBACK_CSS}
 /* Last, so it overrides the ellipsis each rule above keeps for older clients. */
 ${shortFade(':is(.su-tip-row>span:nth-child(2),.su-disclosure-names,.su-measure-text,.su-window-label)')}
 `;
-const SEARCH_DEBOUNCE_MS = 120, TYPO_RETRY_MS = 2000;
+const SEARCH_DEBOUNCE_MS = 120, TYPO_RETRY_MS = 2000, VISIBLE_EXCERPTS = 5, UNFOLDED_EXCERPTS = 15;
+// Long hover opens the whole passage after ROW_TIP_DELAY_MS on a line, then follows the pointer from line to line; this long away from every line closes it.
+const TIP_OFF_MS = 500, TIP_AIM_MS = 150;
+// A fetched passage outlives the host's cache default so prefetched neighbours wait for the pointer, and is dropped after a while unused.
+const PASSAGE_CACHE_MS = 10 * 60000;
 const COLUMN_CSS = `
-.sf-col{display:flex;flex-direction:column;height:100%;min-height:0;min-width:240px;font:12px/1.4 var(--font-sans,inherit);color:var(--ui-text-primary);border-left:1px solid var(--ui-stroke-secondary)}
-.sf-col-head{display:flex;align-items:center;gap:6px;height:40px;flex-shrink:0;padding:6px 8px 6px 12px}
+/* The plugin root isolates its repaints, so the column's own layer must sit above the chat for the passage beside it to show. */
+.sf.sf-col{z-index:1;border-left:1px solid var(--ui-stroke-secondary)}
+.sf-col-head{display:flex;align-items:center;gap:6px;height:40px;flex-shrink:0;padding:6px 8px 6px 16px}
 .sf-col-title{display:flex;align-items:center;gap:6px;font-weight:500;color:var(--ui-text-secondary)}
 .sf-col-count{color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums}
 .sf-col-spin{width:11px;height:11px;border-radius:50%;border:1.5px solid var(--ui-text-quaternary,var(--ui-text-tertiary));border-top-color:var(--ui-accent);animation:sf-col-spin .8s linear infinite}
 .sf-col-head .sf-icon{margin-left:auto}
-.sf-col-body{flex:1;min-height:0;overflow:auto;padding:0 4px 8px;scrollbar-width:thin}
-.sf-col-group{display:flex;align-items:center;gap:5px;height:28px;padding:9px 8px 3px;font-size:11px;color:var(--ui-text-tertiary)}
+/* The list fades out under the header and at the bottom only while results are hidden there. */
+.sf-col-body{overscroll-behavior:auto;padding:0 6px 8px;--top:0px;--bottom:0px;mask-image:linear-gradient(transparent,#000 var(--top),#000 calc(100% - var(--bottom)),transparent)}
+.sf-col-group{display:flex;align-items:center;gap:5px;height:28px;padding:9px 10px 3px;font-size:11px;color:var(--ui-text-tertiary)}
 .sf-col-group::after{content:'';flex:1;height:1px;background:var(--ui-stroke-secondary)}
-.sf-col-item{display:block;width:100%;padding:6px 8px;border:0;border-radius:6px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.sf-col-item:hover,.sf-col-item:focus-visible{background:var(--chrome-action-hover,var(--ui-bg-quaternary));outline:none}
-.sf-col-item[data-current=true]{background:color-mix(in srgb,var(--ui-text-primary) 10%,transparent)}
-.sf-col-meta{display:flex;align-items:center;gap:6px;height:17px;color:var(--ui-text-tertiary)}
-.sf-col-meta>span:first-child{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sf-col-item-title{font-size:13px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sf-col-item[data-archived=true] .sf-col-item-title{color:var(--ui-text-secondary)}
-.sf-col-snippet{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:2px;color:var(--ui-text-secondary);line-height:16px}
-.sf-col-snippet mark{padding:0 2px;background:color-mix(in srgb,var(--ui-accent) 50%,transparent);color:var(--ui-text-primary);border-radius:3px}
-.sf-col-snippet mark[data-match=word]{box-shadow:inset 0 0 0 1px var(--ui-accent)}
-.sf-col-snippet mark[data-match=near]{background:color-mix(in srgb,var(--ui-text-primary) 10%,transparent)}
-.sf-col-who{color:var(--ui-text-tertiary);margin-right:4px}
+.sf-row.sf-col-card{height:auto;padding:0 0 var(--sf-card-padding,6px)}
+.sf-col-item{display:block;width:100%;padding:0 10px;border:0;border-radius:inherit;background:transparent;color:inherit;text-align:left}
+.sf-col-item .sf-open{height:calc(var(--sf-card-stride) - 2 * var(--sf-card-margin,1px))}
+/* Results are not a reading queue: every title keeps the primary colour, archived ones included; their heading marks them. */
+.sf-col-card .sf-row-title{color:var(--ui-text-primary)}
+/* One 18px row per excerpt, so heights come from row counts and never from a measurement taken before the pane has a size. */
+.sf-col-lines{position:relative;display:block;height:calc(var(--rows) * 18px);overflow:hidden;transition:height .22s ease;scroll-snap-type:y proximity;scrollbar-width:thin;--top:0px;--bottom:0px;mask-image:linear-gradient(transparent,#000 var(--top),#000 calc(100% - var(--bottom)),transparent)}
+.sf-col-lines[data-resting]{overflow-y:auto}
+.sf-col-line{display:flex;align-items:center;gap:6px;height:18px;min-width:0;color:var(--ui-text-tertiary);scroll-snap-align:start}
+.sf-col-lines:not([data-open=true]) .sf-col-line[data-extra]{visibility:hidden;transition:visibility 0s .22s}
+.sf-col-lines[data-open=true] .sf-col-line[data-extra]{animation:sf-col-fade .22s ease both}
+.sf-col-who{display:flex;align-items:center;justify-content:center;flex:none;width:14px;height:16px}
+.sf-col-who svg{width:13px;height:13px}
+/* A line fades only on an edge that hides text, never an ellipsis. */
+.sf-col-text{--l:#000;--r:#000;flex:1;min-width:0;overflow:hidden;white-space:nowrap;line-height:16px;color:var(--ui-text-secondary);mask-image:linear-gradient(to right,var(--l),#000 5px,#000 calc(100% - 5px),var(--r))}
+.sf-col-text[data-lead]{--l:transparent}
+.sf-col-text[data-cut]{--r:transparent}
+.sf-col-text>span{display:inline-block}
+:is(.sf-col-text,.sf-col-tip) mark{padding:0 2px;background:color-mix(in srgb,var(--ui-accent) 50%,transparent);color:var(--ui-text-primary);border-radius:3px}
+:is(.sf-col-text,.sf-col-tip) mark[data-match=word]{box-shadow:inset 0 0 0 1px var(--ui-accent)}
+:is(.sf-col-text,.sf-col-tip) mark[data-match=near]{background:color-mix(in srgb,var(--ui-text-primary) 10%,transparent)}
+:is(.sf-col-text,.sf-col-tip) strong{font-weight:600;color:color-mix(in srgb,var(--ui-text-primary) 88%,var(--ui-text-secondary))}
+:is(.sf-col-text,.sf-col-tip) code{font:11px/1 var(--font-mono,ui-monospace,monospace);padding:1px 3px;border-radius:3px;background:color-mix(in srgb,var(--ui-text-primary) 8%,transparent)}
+.sf-col-link{color:color-mix(in srgb,var(--ui-accent) 65%,var(--ui-text-primary));text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--ui-accent) 40%,transparent);text-underline-offset:2px}
+a.sf-col-link:hover{text-decoration-color:currentColor}
+.sf-col-quote{font-style:italic}
+.sf-col-br{display:inline-flex;margin:0 5px;opacity:.55;color:var(--ui-text-tertiary);vertical-align:-1px}
+.sf-col-sep{display:inline-block;width:1px;height:10px;margin:0 6px;vertical-align:-1px;background:var(--ui-stroke-secondary)}
+/* Centred and as wide as the card, so a pointer resting mid-column reaches it; the accent marks it as an action. */
+.sf-col-card .sf-col-more{display:flex;align-items:center;justify-content:center;gap:4px;width:calc(100% - 20px);margin:1px 10px 0;padding:2px 0;border:0;border-radius:4px;background:transparent;color:color-mix(in srgb,var(--ui-accent) 85%,var(--ui-text-primary));font-size:11px;font-weight:500;line-height:16px}
+.sf-col-more:hover,.sf-col-more:focus-visible{background:color-mix(in srgb,var(--ui-accent) 10%,transparent);color:color-mix(in srgb,var(--ui-accent) 55%,var(--ui-text-primary))}
+.sf-col-chevron{display:flex;flex:none;transition:transform .22s ease}
+.sf-col-chevron svg{width:12px;height:12px}
+.sf-col-more[aria-expanded=true] .sf-col-chevron{transform:rotate(180deg)}
 .sf-col-note{padding:10px 12px;color:var(--ui-text-tertiary)}
+/* The passage opens like the plugin's menus, glides to the next line with its pointer, and fades out; the frame carries the pointer and the bridge outside it, so only its inner area scrolls. */
+@property --sf-tip-arrow{syntax:'<length>';inherits:true;initial-value:12px}
+.sf-col-tip{position:fixed;z-index:60;width:max-content;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-elevated,var(--ui-bg-quaternary));color:var(--ui-text-secondary);font:12px/16px var(--font-sans,inherit);overflow-wrap:anywhere;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:top .14s cubic-bezier(.2,.7,.3,1),--sf-tip-arrow .14s cubic-bezier(.2,.7,.3,1);animation:sf-col-tip-in .15s cubic-bezier(.2,.7,.3,1)}
+.sf-col-tip[data-closing]{animation:sf-col-tip-out .12s ease-in forwards;pointer-events:none}
+.sf-col-tip::before,.sf-col-tip::after{content:'';position:absolute;top:var(--sf-tip-arrow);left:-6px;border:6px solid transparent;border-left:0;border-right-color:var(--ui-stroke-secondary)}
+.sf-col-tip::after{left:-5px;border-right-color:var(--ui-bg-elevated,var(--ui-bg-quaternary))}
+.sf-col-tip-bridge{position:absolute;top:0;bottom:0;left:-14px;width:14px}
+.sf-col-tip-scroll{max-height:min(440px,calc(100vh - 10px));overflow-y:auto;scrollbar-width:thin;padding:8px 10px;border-radius:inherit}
+.sf-col-tip-body{display:block;animation:sf-col-fade .14s ease-out}
+.sf-col-tip-meta{float:right;display:flex;align-items:center;gap:4px;margin:0 0 2px 10px;color:var(--ui-text-tertiary);font-size:11px;font-variant-numeric:tabular-nums}
+.sf-col-tip-meta svg{width:12px;height:12px}
+.sf-col-gap{display:block;height:5px}
 @keyframes sf-col-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.sf-col-spin{animation-duration:3s}}
+@keyframes sf-col-fade{from{opacity:0}}
+@keyframes sf-col-tip-in{from{opacity:0;transform:translateX(-6px)}}
+@keyframes sf-col-tip-out{to{opacity:0}}
+@media (prefers-reduced-motion:reduce){.sf-col-spin{animation-duration:3s}.sf-col-lines,.sf-col-chevron,.sf-col-tip{transition:none}.sf-col-line,.sf-col-tip,.sf-col-tip-body{animation:none!important}}
 `;
-const folderName = path => typeof path === 'string' && path ? path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '';
-function shortAge(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '';
-  const minutes = Math.max(0, (Date.now() / 1000 - seconds) / 60);
-  return minutes < 60 ? `${Math.round(minutes)}m` : minutes < 1440 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
-}
 const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // Word edges as the server ranks them: a path separator or a dot before a match makes it part of a longer token, not a word of its own.
 const JOINS_BEFORE = /[\p{L}\p{N}_/\\.]/u, JOINS_AFTER = /[\p{L}\p{N}_/\\]/u;
-// `terms` maps each lower-cased term to the typed word it spells near, or to null for a typed word itself. Highlights follow the ranking: a typed word standing alone gets the accent and a frame, inside a longer word the accent alone, a near spelling only a neutral tint, so the eye lands on the surest match.
-function highlighted(text, terms) {
+function searchHighlights(data) {
+  // Typed words win over a near spelling that happens to equal another typed word.
+  const terms = new Map(Object.entries(data?.expansions ?? {}).flatMap(([typed, near]) => near.map(term => [term.toLowerCase(), typed])));
+  for (const word of data?.query.toLowerCase().split(/\s+/) ?? []) terms.set(word, null);
   const words = [...terms.keys()].filter(Boolean).sort((a, b) => b.length - a.length);
-  if (!words.length) return text;
-  const pattern = new RegExp(`(${words.map(escapeRegExp).join('|')})`, 'gi');
-  let offset = 0;
-  return text.split(pattern).map((part, index) => {
-    const start = offset;
-    offset += part.length;
-    if (!(index % 2)) return part;
-    const typed = terms.get(part.toLowerCase());
-    if (typed) return h('mark', { key: index, 'data-match': 'near', title: `Near spelling of “${typed}”` }, part);
-    const whole = !JOINS_BEFORE.test(text[start - 1] ?? '') && !JOINS_AFTER.test(text[offset] ?? '');
-    return h('mark', { key: index, 'data-match': whole ? 'word' : 'part' }, part);
+  const pattern = words.length ? new RegExp(`(${words.map(escapeRegExp).join('|')})`, 'gi') : null;
+  return { terms, pattern, matches: text => !!pattern && new RegExp(pattern.source, 'i').test(text) };
+}
+const TABLE_RULE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+// Markdown on one line: block markers count only at a real line start (a window's first line usually starts mid-line), inline spans keep their meaning, and a line break becomes a mark.
+function excerptSegments(text, open = {}, lead = false, matches = () => false) {
+  const lines = [];
+  let fence = !!open.fence;
+  text.split('\n').forEach((raw, n) => {
+    const atStart = n > 0 || !lead;
+    if (atStart && /^\s*```/.test(raw)) { fence = !fence; return; }
+    if (fence) { lines.push([{ t: raw, s: { c: 1 } }]); return; }
+    if (atStart && TABLE_RULE.test(raw)) return;
+    let line = raw, base = {}, bullet = false, m;
+    if (atStart && (m = /^#{1,6}\s+(.*)$/.exec(line))) { base = { b: 1 }; line = m[1]; }
+    else if (atStart && (m = /^>\s?(.*)$/.exec(line))) { base = { q: 1 }; line = m[1]; }
+    if (atStart && (m = /^[-*+]\s+(?:\[[ xX]\]\s+)?(.*)$/.exec(line))) { bullet = true; line = m[1]; }
+    const carried = n === 0 ? { ...open, lead } : {}, trimmed = line.trim();
+    // A table row keeps its cells apart, also one cut by the window's start or end.
+    if ((atStart && /^\|.*\|/.test(trimmed)) || (n === 0 && lead && trimmed.endsWith('|') && trimmed.includes(' | '))) {
+      const cells = trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|').map(cell => cell.trim());
+      lines.push(cells.flatMap((cell, i) => [...(i ? [{ kind: 'sep' }] : []), ...inlineSegments(cell, base, i ? {} : carried, matches)]));
+      return;
+    }
+    if (!trimmed && !bullet) { lines.push(null); return; }
+    lines.push([...(bullet ? [{ t: '• ', s: {} }] : []), ...inlineSegments(line, base, carried, matches)]);
+  });
+  // A blank line separates paragraphs: one break on a line, a small gap in the passage, never an empty line.
+  const out = [];
+  for (const segments of lines) {
+    if (!segments) { if (out.length && out.at(-1).kind !== 'gap') out.push({ kind: 'gap' }); continue; }
+    if (out.length && out.at(-1).kind !== 'gap') out.push({ kind: 'br' });
+    out.push(...segments);
+  }
+  return out;
+}
+// Link addresses can hold balanced parentheses (Kibana URLs), and a window can end inside one.
+function linkEnd(text, from) {
+  let depth = 0;
+  for (let i = from; i < text.length; i++) {
+    if (/\s/.test(text[i])) return -1;
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')') { if (!depth) return i; depth--; }
+  }
+  return text.length;
+}
+// A link shows its own formatted text, or its address when only the address holds the match, which would otherwise vanish.
+function linkSegments(label, href, style, matches) {
+  if (!matches(label) && matches(href)) return [{ t: href, s: { ...style, a: 1 }, href }];
+  return inlineSegments(label, style, {}, matches).map(segment => segment.kind ? segment : { ...segment, s: { ...segment.s, a: 1 }, href });
+}
+function inlineSegments(line, base, carried, matches) {
+  // A span carried in from before the window is trusted only if this line closes it.
+  const odd = marker => (line.split(marker).length - 1) % 2 === 1;
+  const st = { ...base, b: base.b || (carried.bold && odd('**')) ? 1 : 0, c: carried.code && odd('`') ? 1 : 0, i: 0, x: 0 };
+  const segments = [];
+  let buffer = '', i = 0;
+  const flush = () => { if (buffer) { segments.push({ t: buffer, s: { ...st } }); buffer = ''; } };
+  // A window starting inside a link's text has lost its '[': the text up to '](' is still that link.
+  const cut = carried.lead && /^([^[\]]*)\]\(/.exec(line), cutEnd = cut ? linkEnd(line, cut[0].length) : -1;
+  if (cutEnd > 0) { segments.push(...linkSegments(cut[1], line.slice(cut[0].length, cutEnd), st, matches)); i = cutEnd + 1; }
+  while (i < line.length) {
+    const ch = line[i], rest = line.slice(i);
+    let m;
+    if (st.c) { if (ch === '`') { flush(); st.c = 0; } else buffer += ch; i++; continue; }
+    if (ch === '\\' && /[\\`*_~[\]()#|>-]/.test(line[i + 1] || '')) { buffer += line[i + 1]; i += 2; continue; }
+    if (ch === '`') { flush(); st.c = 1; i++; continue; }
+    if (rest.startsWith('**')) { flush(); st.b ^= 1; i += 2; continue; }
+    if (rest.startsWith('~~')) { flush(); st.x ^= 1; i += 2; continue; }
+    if ((m = /^\[([^\]]+)\]\(/.exec(rest))) {
+      const end = linkEnd(line, i + m[0].length);
+      if (end > 0) { flush(); segments.push(...linkSegments(m[1], line.slice(i + m[0].length, end), st, matches)); i = end + 1; continue; }
+    }
+    if ((m = /^(?:https?|file):\/\/[^\s<>\]]+/.exec(rest)) && !/\w/.test(line[i - 1] || '')) {
+      // A bare address keeps balanced parentheses, not a closing one or punctuation that belongs to the sentence.
+      let href = m[0];
+      while (/[.,;:]$/.test(href) || href.endsWith(')') && (href.match(/\(/g) || []).length < (href.match(/\)/g) || []).length) href = href.slice(0, -1);
+      flush(); segments.push({ t: href, s: { ...st, a: 1 }, href }); i += href.length; continue;
+    }
+    // Single-star emphasis only when it opens on a word and a closing star follows on the line, so paths and globs stay literal.
+    if (ch === '*' && !st.i && /\w/.test(line[i + 1] || '') && !/\w/.test(line[i - 1] || '')) {
+      const close = line.indexOf('*', i + 2);
+      if (close > 0 && line[close - 1] !== ' ' && line[close + 1] !== '*') { flush(); st.i = 1; i++; continue; }
+    }
+    if (ch === '*' && st.i && line[i - 1] !== ' ') { flush(); st.i = 0; i++; continue; }
+    buffer += ch; i++;
+  }
+  flush();
+  return segments;
+}
+// Desktop denies popups; its bridge opens a link in the system browser.
+function openLink(event, href) {
+  if (typeof sdk.openExternalLink !== 'function') return;
+  event.preventDefault();
+  sdk.openExternalLink(href);
+}
+const EXCERPT_STYLES = [['c', 'code'], ['i', 'em'], ['x', 's'], ['b', 'strong']];
+// Highlights run on the rendered text, so a match inside bold, code or a link is still marked. A typed word standing alone gets the accent and a frame, inside a longer word the accent alone, a near spelling only a neutral tint.
+function renderExcerpt(segments, { terms, pattern }, passage = false) {
+  const plain = segments.map(segment => segment.kind ? '\n' : segment.t).join(''), ranges = [];
+  if (pattern) for (const m of plain.matchAll(new RegExp(pattern.source, 'gi'))) {
+    if (!m[0]) continue;
+    const start = m.index, end = start + m[0].length, typed = terms.get(m[0].toLowerCase());
+    ranges.push({ start, end, props: typed ? { 'data-match': 'near', title: `Near spelling of “${typed}”` }
+      : { 'data-match': !JOINS_BEFORE.test(plain[start - 1] ?? '') && !JOINS_AFTER.test(plain[end] ?? '') ? 'word' : 'part' } });
+  }
+  let pos = 0;
+  return segments.map((segment, key) => {
+    if (segment.kind) {
+      pos++;
+      if (segment.kind === 'sep') return h('span', { key, className: 'sf-col-sep', 'aria-hidden': true });
+      if (!passage) return h('span', { key, className: 'sf-col-br', 'aria-hidden': true }, sdk.Codicon ? h(sdk.Codicon, { name: 'newline', size: 10 }) : '↵');
+      return segment.kind === 'gap' ? h('span', { key, className: 'sf-col-gap' }) : h('br', { key });
+    }
+    const parts = [];
+    for (let i = 0; i < segment.t.length;) {
+      const at = pos + i, range = ranges.find(r => at >= r.start && at < r.end);
+      const next = range ? Math.min(range.end - pos, segment.t.length) : Math.min(segment.t.length, ...ranges.map(r => r.start - pos).filter(x => x > i));
+      parts.push(range ? h('mark', { key: i, ...range.props }, segment.t.slice(i, next)) : segment.t.slice(i, next));
+      i = next;
+    }
+    pos += segment.t.length;
+    let node = h(Fragment, null, ...parts);
+    for (const [flag, tag] of EXCERPT_STYLES) if (segment.s[flag]) node = h(tag, null, node);
+    if (segment.s.a) node = passage && segment.href ? h('a', { className: 'sf-col-link', href: segment.href, target: '_blank', rel: 'noopener noreferrer', onClick: event => openLink(event, segment.href) }, node) : h('span', { className: 'sf-col-link' }, node);
+    if (segment.s.q) node = h('span', { className: 'sf-col-quote' }, node);
+    return h(Fragment, { key }, node);
   });
 }
+// Each line rests with its first highlight at its centre, even if that leaves blank space before a short start. Positions are measured on the laid-out text and kept per element, but a zero measurement (a pane laid out before it has a size) is never kept. All reads come before all writes.
+const lineCentres = new WeakMap();
+function centreLines(root, remeasure = false) {
+  if (!root) return;
+  const jobs = [];
+  for (const text of root.querySelectorAll('.sf-col-text')) {
+    const inner = text.firstElementChild, width = text.clientWidth;
+    if (!inner || !width) continue;
+    let centre = remeasure ? undefined : lineCentres.get(text);
+    if (centre === undefined) {
+      const box = inner.getBoundingClientRect(), mark = inner.querySelector('mark')?.getBoundingClientRect();
+      if (!box.width) continue;
+      centre = mark ? mark.left - box.left + mark.width / 2 : width / 2;
+      lineCentres.set(text, centre);
+    }
+    jobs.push([text, inner, centre - width / 2, width, inner.scrollWidth]);
+  }
+  for (const [text, inner, offset, width, full] of jobs) {
+    inner.style.transform = offset ? `translateX(${-offset}px)` : '';
+    // Fade only an edge that hides text: blank space before a short start needs none.
+    text.toggleAttribute('data-lead', offset > 0.5 || (text.dataset.windowLead === 'true' && offset > -0.5));
+    text.toggleAttribute('data-cut', full - offset > width + 0.5 || text.dataset.windowTail === 'true');
+  }
+}
+// Inside an unfolded list a fade covers only a line partly scrolled out, so whole lines at either edge stay crisp.
+function lineEdges(list) {
+  if (!list) return;
+  const top = list.scrollTop, bottom = top + list.clientHeight;
+  let fadeTop = 0, fadeBottom = 0;
+  for (const line of list.children) {
+    const a = line.offsetTop, b = a + line.offsetHeight;
+    if (a < top - 0.5 && b > top + 0.5) fadeTop = b - top;
+    if (a < bottom - 0.5 && b > bottom + 0.5) fadeBottom = bottom - a;
+  }
+  list.style.setProperty('--top', `${fadeTop}px`);
+  list.style.setProperty('--bottom', `${fadeBottom}px`);
+}
+function bodyEdges(body) {
+  if (!body) return;
+  body.style.setProperty('--top', body.scrollTop > 1 ? '16px' : '0px');
+  body.style.setProperty('--bottom', body.scrollTop + body.clientHeight < body.scrollHeight - 1 ? '16px' : '0px');
+}
+function SearchResult({ item, loaded, sidebar, highlights, open, onLinesScroll }) {
+  // A session missing from the sidebar's loaded rows is not running (runtime rows are always listed), unless the runtime itself cannot be trusted right now.
+  const row = loaded ?? { ...item, key: item.root, _lineage_root_id: item.root, meta: DEFAULT_META, section: item.archived ? 'archived' : 'active', activity: seconds(item.last_active), status: sidebar?.runtimeUnknown ? 'unknown' : 'idle' };
+  const active = hasAlias(row, sidebar?.activeId);
+  const header = useCardHeader({ row, active, age: cardAge(row, active, sidebar?.now), hasDraft: !active && row.drafted,
+    showTokens: sidebar?.showTokens ?? true, workingDetails: sidebar?.workingDetails });
+  const [expanded, setExpanded] = useState(false), [menu, setMenu] = useState(null), list = useRef(null), listId = useId();
+  const excerpts = item.excerpts ?? EMPTY_ROWS;
+  const lines = useMemo(() => excerpts.map(excerpt => renderExcerpt(excerptSegments(excerpt.text, excerpt.open, excerpt.lead, highlights.matches), highlights)), [excerpts, highlights]);
+  useEffect(() => {
+    const element = list.current;
+    if (!element) return;
+    if (!expanded) { element.removeAttribute('data-resting'); return; }
+    // The list scrolls only once grown, so no scrollbar flashes during the height animation.
+    const timer = setTimeout(() => { element.setAttribute('data-resting', ''); lineEdges(element); }, reducedMotion() ? 0 : 230);
+    return () => clearTimeout(timer);
+  }, [expanded]);
+  // Folding scrolls back first, so the five lines it keeps are the first five.
+  const toggle = () => { if (expanded) list.current?.scrollTo?.({ top: 0, behavior: reducedMotion() ? 'auto' : 'smooth' }); setExpanded(!expanded); };
+  const setOpen = kind => isOpen => setMenu(current => current?.kind === kind ? { ...current, open: isOpen } : current);
+  // Parking replaces the snooze trigger, so its menu would otherwise reappear on its own after Unpark.
+  const isParked = row.archived !== true && parked(row.meta);
+  useEffect(() => { if (isParked && menu?.kind === 'snooze' && menu.open) setOpen('snooze')(false); }, [isParked]);
+  const snoozeDetail = menu?.kind === 'snooze' && row.meta.state === 'snoozed' ? snoozePreciseRemaining(row.meta.wake_at, sidebar?.now) : null;
+  return h('div', { className: 'sf-row sf-col-card', ...header.props, 'data-dimmed': undefined, 'data-unread': undefined, 'data-menu-open': !!menu?.open,
+    onContextMenu: sidebar?.mutate ? event => { event.preventDefault(); setMenu({ kind: 'actions', open: true }); } : undefined },
+    h('button', { type: 'button', className: 'sf-col-item', onClick: () => open(item), 'aria-current': active ? 'page' : undefined },
+      h('span', { className: 'sf-open' }, header.content),
+      h('span', { ref: list, id: listId, className: 'sf-col-lines', 'data-open': expanded, style: { '--rows': Math.min(excerpts.length, expanded ? UNFOLDED_EXCERPTS : VISIBLE_EXCERPTS) }, onScroll: event => { lineEdges(event.currentTarget); onLinesScroll(); } },
+        excerpts.map((excerpt, index) => h('span', { key: excerpt.message_id ?? index, className: 'sf-col-line', 'data-extra': index >= VISIBLE_EXCERPTS || undefined, 'data-message': excerpt.message_id },
+          h('span', { className: 'sf-col-who', role: 'img', 'aria-label': excerpt.role === 'user' ? 'You' : 'Agent', title: excerpt.role === 'user' ? 'You' : 'Agent' }, icon(excerpt.role === 'user' ? 'User' : 'Bot', excerpt.role === 'user' ? '◉' : '◆')),
+          h('span', { className: 'sf-col-text', 'data-window-lead': !!excerpt.lead, 'data-window-tail': !!excerpt.tail }, h('span', null, lines[index])))))),
+    excerpts.length > VISIBLE_EXCERPTS ? h('button', { type: 'button', className: 'sf-col-more', 'aria-expanded': expanded, 'aria-controls': listId, onClick: toggle },
+      h('span', { className: 'sf-col-chevron', 'aria-hidden': true }, icon('ChevronDown', '⌄')), expanded ? 'Show fewer' : `+${excerpts.length - VISIBLE_EXCERPTS} more`) : null,
+    ...(sidebar?.mutate ? cardActions({ row, menu, openMenu: kind => setMenu({ kind, open: true }), setOpen,
+      disabled: sidebar.disabled || row._liveOnly, scope: sidebar.scope, controller: sidebar.controller, mutate: sidebar.mutate, presetTime: sidebar.presetTime, snoozeDetail, filterProject: sidebar.filterProject, deleteSession: sidebar.deleteSession }) : EMPTY_ROWS));
+}
+// The whole passage of the hovered line, beside the column: the line's own window at once, the server's wider one as soon as it arrives.
+function ExcerptTip({ id, shown, closing, highlights, tipRef, now, passage, onPointerEnter, onPointerLeave }) {
+  const excerpt = shown.excerpt, user = excerpt.role === 'user', source = passage ?? excerpt;
+  return h('div', { ref: tipRef, id, className: 'sf-col-tip', role: 'tooltip', 'data-closing': closing || undefined, onPointerEnter, onPointerLeave },
+    h('span', { className: 'sf-col-tip-bridge', 'aria-hidden': true }),
+    h('div', { className: 'sf-col-tip-scroll' },
+      h('div', { key: shown.id, className: 'sf-col-tip-body' },
+        h('span', { className: 'sf-col-tip-meta' }, icon(user ? 'User' : 'Bot', user ? '◉' : '◆'), `${user ? 'You' : 'Agent'} · ${relative(excerpt.timestamp, now)}`),
+        renderExcerpt(excerptSegments(source.text, source.open, source.lead, highlights.matches), highlights, true))));
+}
 function SearchColumn({ controller }) {
-  const { query } = useValue(searchColumn), scope = useScope();
-  const current = useValue(host.state.focusedStoredSessionId ?? NO_SESSION);
+  const { query } = useValue(searchColumn), scope = useScope(), snapshot = useValue(searchCards), client = useQueryClient();
+  const sidebar = snapshot && sameScope(snapshot.scope, scope) ? { ...snapshot, controller } : null;
+  // Index the unfiltered shelves only while the column is mounted, not on every keystroke or clock tick.
+  const classified = sidebar?.classified;
+  const byAlias = useMemo(() => {
+    const index = new Map();
+    if (classified) for (const section of SECTIONS) for (const row of classified[section]) for (const id of aliases(row)) index.set(id, row);
+    return index;
+  }, [classified]);
   const [settled, setSettled] = useState(query.trim());
   useEffect(() => { const timer = setTimeout(() => setSettled(query.trim()), SEARCH_DEBOUNCE_MS); return () => clearTimeout(timer); }, [query]);
   // The server builds its typo vocabulary in the background on the first search, so ask again until it is ready.
@@ -5811,36 +6096,154 @@ function SearchColumn({ controller }) {
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey.slice(0, 4).join('\n') === scopeKey(scope).join('\n') ? previous : undefined,
     refetchInterval: query => query.state.data?.typos === 'building' ? TYPO_RETRY_MS : false });
   const data = result.data, items = data?.results ?? [];
-  // Typed words win over a near spelling that happens to equal another typed word.
-  const terms = new Map(Object.entries(data?.expansions ?? {}).flatMap(([typed, near]) => near.map(term => [term.toLowerCase(), typed])));
-  for (const word of data?.query.toLowerCase().split(/\s+/) ?? []) terms.set(word, null);
+  const highlights = useMemo(() => searchHighlights(data), [data]);
   const pending = query.trim() !== settled || result.isPlaceholderData || result.isFetching && !result.isRefetching;
-  const body = useRef(null);
+  const body = useRef(null), column = useRef(null), tipRef = useRef(null);
+  const excerptsById = useMemo(() => new Map(items.flatMap(item => (item.excerpts ?? EMPTY_ROWS).map(excerpt => [String(excerpt.message_id), excerpt]))), [items]);
+  // Passages are cached per message for the column's scope and query; neighbours are fetched ahead so moving down feels instant.
+  const passageQuery = id => ({ queryKey: [...scopeKey(scope), 'message-excerpt', data?.query, id], queryFn: () => controller.searchExcerpt(scope, id, data.query), staleTime: Infinity, gcTime: PASSAGE_CACHE_MS, retry: false });
+  const [shownState, setShown] = useState(null), [closing, setClosing] = useState(false), tipId = useId();
+  // A passage belongs to the query that showed it; a new query hides it at once rather than fetching it again with other words.
+  const shown = shownState?.query === data?.query ? shownState : null;
+  const passage = useQuery({ ...passageQuery(shown?.id), enabled: !!shown });
+  // Pointer state lives outside React: it changes on every move and only its outcome (which line is shown) renders.
+  const hover = useRef({ active: false, armed: null, line: null, overTip: false, on: 0, off: 0, aim: 0, close: 0, anchor: null, last: null });
+  const show = line => {
+    const state = hover.current, excerpt = excerptsById.get(line.dataset.message);
+    if (!excerpt) return;
+    clearTimeout(state.close); state.close = 0;
+    state.line?.removeAttribute('aria-describedby');
+    line.setAttribute('aria-describedby', tipId);
+    state.line = line; state.active = true;
+    setClosing(false); setShown({ id: line.dataset.message, excerpt, line, query: data.query });
+    for (const near of [line.previousElementSibling, line.nextElementSibling]) if (near?.dataset.message) void client.prefetchQuery(passageQuery(near.dataset.message));
+  };
+  const deactivate = () => {
+    const state = hover.current;
+    for (const timer of ['on', 'off', 'aim']) { clearTimeout(state[timer]); state[timer] = 0; }
+    const wasOpen = state.active;
+    state.line?.removeAttribute('aria-describedby');
+    Object.assign(state, { active: false, armed: null, line: null, overTip: false, anchor: null });
+    if (!wasOpen) return;
+    if (reducedMotion()) { setShown(null); return; }
+    setClosing(true);
+    clearTimeout(state.close);
+    state.close = setTimeout(() => { state.close = 0; setShown(null); setClosing(false); }, 120);
+  };
+  // Menu-style aim: while the pointer heads from the shown line towards the passage, lines it crosses do not take over, so its links stay reachable.
+  const aiming = (x, y) => {
+    const state = hover.current, tip = tipRef.current?.getBoundingClientRect();
+    if (!state.anchor || !tip || x <= state.anchor.x) return false;
+    const a = state.anchor, b = { x: tip.left, y: tip.top - 20 }, c = { x: tip.left, y: tip.bottom + 20 };
+    const side = (p, q) => (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+    const d1 = side(a, b), d2 = side(b, c), d3 = side(c, a);
+    return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
+  };
+  const overLine = (line, x, y) => {
+    const state = hover.current;
+    if (state.overTip) return;
+    clearTimeout(state.off); state.off = 0;
+    if (!state.active) {
+      if (line === state.armed) return;
+      state.armed = line; clearTimeout(state.on);
+      state.on = setTimeout(() => { state.on = 0; show(line); state.anchor = { x, y }; }, ROW_TIP_DELAY_MS);
+      return;
+    }
+    if (line === state.line) { clearTimeout(state.aim); state.aim = 0; state.anchor = { x, y }; return; }
+    clearTimeout(state.aim); state.aim = 0;
+    // Heading for the passage: switch only if the pointer settles on this line instead.
+    if (aiming(x, y)) { state.aim = setTimeout(() => { state.aim = 0; if (!state.overTip && state.last?.line === line) { show(line); state.anchor = { x: state.last.x, y: state.last.y }; } }, TIP_AIM_MS); return; }
+    show(line); state.anchor = { x, y };
+  };
+  const offLines = () => {
+    const state = hover.current;
+    clearTimeout(state.on); clearTimeout(state.aim); state.on = state.aim = 0; state.armed = null;
+    if (state.active && !state.overTip && !state.off) state.off = setTimeout(deactivate, TIP_OFF_MS);
+  };
+  const pointerMove = event => {
+    const line = event.target.closest?.('.sf-col-line');
+    hover.current.last = { x: event.clientX, y: event.clientY, line };
+    if (line) overLine(line, event.clientX, event.clientY); else offLines();
+  };
+  const tipEnter = () => { const state = hover.current; state.overTip = true; clearTimeout(state.off); clearTimeout(state.aim); state.off = state.aim = 0; };
+  const tipLeave = event => {
+    hover.current.overTip = false;
+    const target = event.relatedTarget?.nodeType ? event.relatedTarget : null, line = target?.closest?.('.sf-col-line');
+    if (line && column.current?.contains(line)) overLine(line, event.clientX, event.clientY);
+    else if (target && column.current?.contains(target)) offLines();
+    else deactivate();
+  };
+  // Beside the line's own end, over the column's scrollbar, with the pointer on the line's middle wherever the passage has to sit.
+  const place = (fresh = false) => {
+    const tip = tipRef.current, line = hover.current.line;
+    if (!tip || !line) return;
+    const r = line.getBoundingClientRect(), left = r.right + 8;
+    if (fresh) tip.style.transition = 'none';
+    // The width decides how the passage wraps, so it is set before the height is read.
+    Object.assign(tip.style, { left: `${left}px`, maxWidth: `${Math.max(200, Math.min(480, (globalThis.innerWidth || Infinity) - left - 8))}px` });
+    const top = Math.max(4, Math.min(r.top - 6, (globalThis.innerHeight || Infinity) - tip.offsetHeight - 4));
+    tip.style.top = `${top}px`;
+    tip.style.setProperty('--sf-tip-arrow', `${r.top + r.height / 2 - top - 7}px`);
+    if (fresh) { void tip.offsetWidth; tip.style.transition = ''; }
+  };
+  const wasShown = useRef(false);
+  useLayoutEffect(() => {
+    if (!shown) { wasShown.current = false; return; }
+    place(!wasShown.current);
+    wasShown.current = true;
+    // A passage taller than its frame scrolls to put the match in view.
+    const scroller = tipRef.current?.querySelector('.sf-col-tip-scroll'), mark = scroller?.querySelector('mark');
+    if (!scroller) return;
+    scroller.scrollTop = 0;
+    if (mark && scroller.scrollHeight > scroller.clientHeight) scroller.scrollTop = Math.max(0, mark.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientHeight / 3);
+  }, [shown, passage.data]);
+  useEffect(() => { deactivate(); }, [data]);
+  useEffect(() => () => { for (const timer of ['on', 'off', 'aim', 'close']) clearTimeout(hover.current[timer]); }, []);
+  // Lines are measured again whenever the column's width changes or fonts arrive; the pane can first lay out before it has a size.
+  useLayoutEffect(() => { centreLines(body.current); bodyEdges(body.current); }, [data]);
+  useEffect(() => {
+    const element = body.current;
+    if (!element) return;
+    const again = () => { centreLines(element, true); bodyEdges(element); place(); };
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(again) : null;
+    observer?.observe(element);
+    let live = true;
+    element.ownerDocument?.fonts?.ready?.then(() => { if (live) again(); });
+    return () => { live = false; observer?.disconnect(); };
+  }, []);
   // Arrows move between results the way they move between sidebar cards; Enter opens through the button itself.
   const move = event => {
-    const buttons = [...(body.current?.querySelectorAll('.sf-col-item') ?? [])], index = buttons.indexOf(event.target);
+    const buttons = [...(body.current?.querySelectorAll('.sf-col-item') ?? [])];
+    const index = buttons.indexOf(event.target.closest('.sf-col-card')?.querySelector('.sf-col-item'));
     const next = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: buttons.length - 1 }[event.key];
     if (next === undefined || index < 0 || !buttons.length) return;
     event.preventDefault();
     buttons[Math.max(0, Math.min(buttons.length - 1, next))].focus();
   };
   const open = item => void Promise.resolve().then(() => controller.open(scope, { id: item.id })).catch(error => host.notify({ kind: 'error', message: error.message }));
-  const card = item => h('button', { key: item.root, type: 'button', className: 'sf-col-item', 'data-archived': item.archived, 'data-current': item.id === current, onClick: () => open(item) },
-    h('div', { className: 'sf-col-meta' }, h('span', null, folderName(item.cwd)), h('span', null, shortAge(item.timestamp))),
-    h('div', { className: 'sf-col-item-title' }, item.title || 'Untitled session'),
-    h('div', { className: 'sf-col-snippet' }, h('span', { className: 'sf-col-who' }, item.role === 'user' ? 'You:' : 'Agent:'), highlighted(item.snippet, terms)));
+  const card = item => {
+    const alias = [item.root, item.id, ...(item._lineage_ids || EMPTY_ROWS)].find(id => byAlias.has(id));
+    return h(SearchResult, { key: JSON.stringify([...scopeKey(scope), data.query, item.root]), item, loaded: byAlias.get(alias), sidebar, highlights, open, onLinesScroll: () => place() });
+  };
   const active = items.filter(item => !item.archived), archived = items.filter(item => item.archived);
-  return h('aside', { className: 'sf-col', 'aria-label': 'Message search', onKeyDown: event => { if (event.key === 'Escape') { event.preventDefault(); setSearchColumn({ open: false }); } } },
+  // Session menus render in portals whose events still bubble here through React, so an Escape they handle or one from outside the column's own DOM is not the column's.
+  return h(ProjectFilter.Provider, { value: sidebar?.project ?? '*' }, h('aside', { ref: column, className: 'sf sf-col', 'aria-label': 'Message search',
+    onKeyDown: event => { if (event.key === 'Escape' && !event.defaultPrevented && event.currentTarget.contains(event.target)) { event.preventDefault(); deactivate(); setSearchColumn({ open: false }); } },
+    onPointerMove: pointerMove,
+    // Leaving for outside the React root gives the window as related target, which is no node.
+    onPointerLeave: event => { const to = event.relatedTarget; if (!(to?.nodeType && tipRef.current?.contains(to))) deactivate(); } },
     h('style', null, COLUMN_CSS),
     h('header', { className: 'sf-col-head' },
       h('span', { className: 'sf-col-title' }, 'In messages', pending ? h('span', { className: 'sf-col-spin', role: 'status', 'aria-label': 'Searching' }) : h('span', { className: 'sf-col-count' }, items.length)),
       h(IconButton, { label: 'Close message search', name: 'X', glyph: '×', tipSide: 'bottom', onClick: () => setSearchColumn({ open: false }) })),
-    h('div', { ref: body, className: 'sf-col-body', onKeyDown: move },
+    h('div', { ref: body, className: 'sf-section-body sf-col-body', onKeyDown: move,
+      onScroll: event => { if (event.target === event.currentTarget) bodyEdges(event.currentTarget); place(); } },
       result.isError ? h('div', { className: 'sf-col-note' }, `Message search failed: ${result.error.message}`) : null,
       data && !items.length && !pending ? h('div', { className: 'sf-col-note' }, data.typos === 'building' ? 'No exact match; checking near spellings…' : 'No message mentions it.') : null,
       ...active.map(card),
       archived.length ? h('div', { className: 'sf-col-group' }, `Archived ${archived.length}`) : null,
-      ...archived.map(card)));
+      ...archived.map(card)),
+    shown ? h(ExcerptTip, { id: tipId, shown, closing, highlights, tipRef, now: sidebar?.now, passage: passage.data, onPointerEnter: tipEnter, onPointerLeave: tipLeave }) : null));
 }
 // The column docks right of the sidebar so the chat gives up the width, and leaves the layout when unregistered; Desktop keeps its spot for the next opening.
 function registerSearchColumn(ctx, controller) {
@@ -5849,8 +6252,9 @@ function registerSearchColumn(ctx, controller) {
     const { open } = searchColumn.get();
     if (open && !close) {
       host.undismissPane?.(SEARCH_COLUMN_PANE);
+      // The floor belongs to the pane, so its resize handle stops there; a CSS floor on the content would overflow a narrower pane and scroll it sideways.
       const dispose = ctx.register({ id: 'search-column', area: 'panes', title: 'Message search',
-        data: { placement: 'left', dock: { pane: 'hermes-t3sidebar:sidebar', pos: 'right' }, width: '360px' }, render: () => h(SearchColumn, { controller }) });
+        data: { placement: 'left', dock: { pane: 'hermes-t3sidebar:sidebar', pos: 'right' }, width: '360px', minWidth: '240px' }, render: () => h(SearchColumn, { controller }) });
       close = typeof dispose === 'function' ? dispose : null;
     } else if (!open && close) { const dispose = close; close = null; dispose(); }
   };
@@ -5866,7 +6270,7 @@ export default {
     const controller = createController(ctx);
     const attention = cues => { const choice = readCompletionSound(ctx); if (choice !== 'none' && !readNativeSound()?.muted) for (let cue = 0; cue < cues; cue++) void sound.queue(choice); };
     ctx.register({ id: 'sidebar', area: 'panes', title: 't3sidebar', order: 0,
-      data: { placement: 'left', width: '290px' }, render: () => h(HermesT3Sidebar, { ctx, controller, onAttention: attention }) });
+      data: { placement: 'left', width: '290px', minWidth: '220px' }, render: () => h(HermesT3Sidebar, { ctx, controller, onAttention: attention }) });
     registerSearchColumn(ctx, controller);
     // Chats can hide the entire shared tab strip. Reveal only on request, preserving Close and the user's layout.
     if (sdk.PALETTE_AREA && typeof host.revealPane === 'function') ctx.register({ id: 'show-sidebar', area: sdk.PALETTE_AREA,
