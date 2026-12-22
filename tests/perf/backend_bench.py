@@ -41,6 +41,7 @@ BUDGETS_PATH = Path(__file__).resolve().with_name("backend-budgets.json")
 NOW = 1_800_000_000.0
 DAY = 86400.0
 PROFILE = "t3sidebar-bench"
+SEARCH_PROFILE = "t3sidebar-bench-search"
 # The timing floor absorbs scheduler noise on very short reads.
 BUDGET_FACTOR = 4.0
 BUDGET_FLOOR_MS = 5.0
@@ -65,10 +66,13 @@ class Fixtures:
 		self.regular = [f"regular-{i:04d}" for i in range(500)]
 		self.archived = [f"archive-{i:04d}" for i in range(500)]
 		self.home.mkdir(parents=True)
+		self.search = root / "search" / "state.db"
+		self.search.parent.mkdir()
 
 	def build(self, plugin_api):
 		started = time.perf_counter()
 		self._native()
+		self._search()
 		self._metadata(plugin_api)
 		self._limits(plugin_api.usage_limits)
 		self.native_digest = digest(self.native)
@@ -155,6 +159,32 @@ class Fixtures:
 				assert db.set_session_archived(tip, True, notify=False)
 		# Checkpoint after closing native handles so the file digest covers the entire fixture.
 		with closing(sqlite3.connect(self.native)) as connection:
+			connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+	def _search(self):
+		"""Conversations with real words, apart from the listing fixture so its timings and digests stay comparable."""
+		from native_fixture import native_fixture
+
+		rng = random.Random(20261222)
+		syllables = ("ba", "co", "di", "fé", "gu", "la", "mè", "no", "pi", "ro", "sé", "tu", "va", "zo")
+		words = ["".join(rng.choice(syllables) for _ in range(rng.randint(2, 5))) for _ in range(6000)]
+		sessions = [(f"talk-{i:03d}", "desktop", NOW - i * 3600, f"Talk {i}", NOW - i * 3600) for i in range(300)]
+		messages = []
+		for sid, _, start, _, _ in sessions:
+			for turn in range(30):
+				text = rng.choices(words, k=rng.randint(30, 120))
+				# "module" is in about a third of the messages, its accented neighbour in fewer.
+				if rng.random() < .35:
+					text[rng.randrange(len(text))] = "module"
+				if rng.random() < .1:
+					text[rng.randrange(len(text))] = rng.choice(("réseau", "reseau"))
+				messages.append((sid, "assistant" if turn % 2 else "user", " ".join(text), start + turn))
+		with closing(native_fixture(self.search)) as db:
+			db._conn.execute("BEGIN IMMEDIATE")
+			db._conn.executemany("INSERT INTO sessions(id, source, started_at, title, last_activity_at) VALUES (?, ?, ?, ?, ?)", sessions)
+			db._conn.executemany("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?, ?, ?, ?)", messages)
+			db._conn.execute("COMMIT")
+		with closing(sqlite3.connect(self.search)) as connection:
 			connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 	def _metadata(self, plugin_api):
@@ -247,9 +277,10 @@ class Impl:
 def patch_native_readers(stack, fx, impls):
 	def opener(reader):
 		def open_db(profile, *, read_only=True):
-			if profile != PROFILE or read_only is not True:
+			path = {PROFILE: fx.native, SEARCH_PROFILE: fx.search}.get(profile)
+			if path is None or read_only is not True:
 				raise AssertionError(f"unexpected native open: {profile!r} read_only={read_only!r}")
-			return reader(fx.native)
+			return reader(path)
 		return open_db
 
 	# SessionDB-era baselines have no adapter and may open via Hermes instead of the plugin helper.
@@ -297,7 +328,27 @@ def scenarios(fx: Fixtures):
 			return lambda: impl.limits.limits_payload(store, hours=hours, now=NOW, sampler_status=None)
 		return prepare
 
+	def search(query):
+		def prepare(impl):
+			run = lambda: impl.api.native_message_search(SEARCH_PROFILE, query)  # noqa: E731
+			while run()["typos"] == "building":
+				time.sleep(.05)
+			return run
+		return prepare
+
+	def vocabulary(impl):
+		vocabularies = impl.api.message_search.Vocabularies()
+		while vocabularies.get(fx.search)[1] == "building":
+			time.sleep(.05)
+		(key, entry), = vocabularies._entries.items()
+
+		def refresh():
+			vocabularies._build(key, entry)
+			return entry["words"]
+		return refresh
+
 	has_api = lambda impl: True  # noqa: E731
+	has_search = lambda impl: hasattr(impl.api, "native_message_search")  # noqa: E731
 	has_history = lambda impl: impl.history is not None  # noqa: E731
 	has_layouts = lambda impl: impl.history is not None and hasattr(impl.history, "_layouts")  # noqa: E731
 	has_limits = lambda impl: impl.limits is not None  # noqa: E731
@@ -315,6 +366,11 @@ def scenarios(fx: Fixtures):
 		result.append((f"usage_history_{days}d_cached", f"history_payload days={days}, payload cache hit", has_history, history(days), None))
 	for hours in (168, 840):
 		result.append((f"usage_limits_{hours}h", f"limits_payload hours={hours}, 6 accounts x 10 days of 15-min samples", has_limits, limits(hours), None))
+	result += [
+		("message_search_common", "a word in a third of 9000 messages", has_search, search("module"), None),
+		("message_search_accents", "a word written with and without its accent", has_search, search("reseau"), None),
+		("message_search_vocabulary", "refresh of the spelling vocabulary, no new message", has_search, vocabulary, None),
+	]
 	return result
 
 

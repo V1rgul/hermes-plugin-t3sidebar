@@ -14,6 +14,14 @@ mock.ctx.storage = {
   remove(key) { localStorage.removeItem(`hermes.plugin.hermes-t3sidebar.${key}`); }
 };
 if (new URLSearchParams(location.search).get('hold') === 'sessions') mock.control.listGate = new Promise(resolve => { window.hermesT3SidebarRelease = () => { mock.control.listGate = null; resolve(); }; });
+// Opt-in, so typing in the sidebar's search does not change the layout the other checks measure.
+const column = mock.atom(null), register = mock.ctx.register;
+if (new URLSearchParams(location.search).has('column')) mock.ctx.register = item => {
+  const dispose = register(item);
+  if (item.id !== 'search-column') return dispose;
+  column.set(item);
+  return () => { column.set(null); dispose(); };
+};
 plugin.register(mock.ctx);
 mock.control.live.find(item => item.id === 'runtime-worker').turn_started_at = Date.now() / 1000 - 125;
 window.hermesT3SidebarHarness = mock;
@@ -29,7 +37,7 @@ mock.host.openSession = async (...args) => { const result = await openSession(..
 mock.host.newChat = (...args) => { const result = newChat(...args); route.set('/'); return result; };
 function Workspace() {
   const id = mock.useValue(mock.host.state.activeSessionId);
-  const path = mock.useValue(route);
+  const path = mock.useValue(route), pane = mock.useValue(column);
   const page = mock.control.contributions.find(item => item.area === mock.ROUTES_AREA && item.data?.path === path);
   const [backendMissing, setBackendMissing] = useState(false), [runtimeError, setRuntimeError] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -38,6 +46,7 @@ function Workspace() {
     h('div', { className: 'harness-top' }, h('strong', null, 'hermes-t3sidebar'), h('span', null, 'Development harness · SYNTHETIC fixtures · not a live Hermes connection')),
     h('div', { className: 'harness-body' },
       h('div', { className: 'harness-sidebar' }, mock.control.contributions[0].render()),
+      pane ? h('div', { className: 'harness-sidebar harness-column' }, pane.render()) : null,
       page ? h('main', { className: 'harness-main harness-route', 'data-route': path },
         h('div', { className: 'harness-tabs' }, page.title, h('button', { className: 'harness-back', onClick: () => route.set('/') }, 'Back to workspace')),
         h('div', { className: 'harness-page' }, page.render())) :

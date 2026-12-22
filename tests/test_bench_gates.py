@@ -116,12 +116,13 @@ class NativeReaders(unittest.TestCase):
 		self.assertEqual(results["native_sessions_plain"]["status"], ["AB-STMT"])
 
 	def test_legacy_openers_are_guarded_and_use_the_scratch_fixture(self):
-		fx = SimpleNamespace(native=object())
+		fx = SimpleNamespace(native=object(), search=object())
 		legacy = SimpleNamespace(api=SimpleNamespace(open_session_db=None))
 		candidate = SimpleNamespace(api=SimpleNamespace(native_store=SimpleNamespace(NativeStore=lambda path: path), open_session_db=None))
 		bench.patch_native_readers(self.stack, fx, [legacy, candidate])
 		for opener in (legacy.api.open_session_db, candidate.api.open_session_db, self.host._open_session_db_for_profile):
 			self.assertIs(opener(bench.PROFILE, read_only=True), fx.native)
+			self.assertIs(opener(bench.SEARCH_PROFILE, read_only=True), fx.search)
 			with self.assertRaisesRegex(AssertionError, "unexpected native open"):
 				opener("other")
 			with self.assertRaisesRegex(AssertionError, "unexpected native open"):

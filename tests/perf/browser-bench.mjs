@@ -28,7 +28,8 @@ const ALL_SUITES = [
   // Transition frame timing changes render counts, so only the reduced-motion run gates that work.
   { name: 'sidebar-motion', motion: 'no-preference', large: true, ops: ['fold:archived', 'fold:archived', 'fold:working', 'fold:working'], observeMs: 450, countsGated: false },
   { name: 'usage', motion: 'reduce', ops: ['usage:open', 'usage:period-right', 'usage:period-left', 'usage:mode', 'usage:mode', 'usage:split', 'usage:split', 'usage:hover', 'usage:hover', 'page:close'] },
-  { name: 'limits', motion: 'reduce', ops: ['limits:open', 'limits:hover', 'limits:hover', 'limits:lookback', 'limits:lookback', 'page:close'] }
+  { name: 'limits', motion: 'reduce', ops: ['limits:open', 'limits:hover', 'limits:hover', 'limits:lookback', 'limits:lookback', 'page:close'] },
+  { name: 'column', motion: 'reduce', query: '?column', ops: ['column:results', 'column:hover', 'column:hover', 'column:unfold', 'column:unfold', 'column:clear'] }
 ];
 let SUITES, budgets;
 try {
@@ -132,6 +133,7 @@ function installOps() {
     plot.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: box.left + box.width * (state.flip ? 0.3 : 0.7), clientY: box.top + box.height / 2, pointerType: 'mouse' }));
   };
   const hoverState = {};
+  const point = line => { const box = line.getBoundingClientRect(); line.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: box.left + 40, clientY: box.top + box.height / 2, pointerType: 'mouse' })); };
   const crossMoved = before => { const cross = $('.su-cross'); return !!cross && cross.getAttribute('style') !== before; };
   const openPicker = async () => { if (!$('[aria-label="Choose project filter"]')) { click('[aria-label="Filter sessions"]'); await until(() => $('[aria-label="Choose project filter"]'), 'project picker'); } };
   const fold = section => ({ before: () => toggle(section).getAttribute('aria-expanded'), act: () => toggle(section).click(), done: before => toggle(section).getAttribute('aria-expanded') !== before,
@@ -159,6 +161,17 @@ function installOps() {
     'usage:split': { before: () => segment('Model').getAttribute('aria-pressed') === 'true' ? 'Provider' : 'Model', act: text => segment(text).click(), done: text => segment(text).getAttribute('aria-pressed') === 'true', label: text => text.toLowerCase() },
     'usage:hover': { before: () => $('.su-cross')?.getAttribute('style') ?? null, act: () => hover('.su-chart[data-metric="tokens"] .su-plot', hoverState), done: crossMoved },
     'page:close': { act: () => click('.harness-back'), done: () => !$('.su') },
+    // The request is held so the sample starts at its answer, not at the typing debounce.
+    'column:results': { setup: async () => {
+      const harness = window.hermesT3SidebarHarness, rest = harness.ctx.rest;
+      harness.queryClient.removeQueries({ predicate: query => query.queryKey.includes('message-search') });
+      harness.ctx.rest = async (path, options) => { if (path.startsWith('/search?')) { harness.ctx.rest = rest; await new Promise(done => { P.answer = done; }); } return rest(path, options); };
+      P.answer = null; setValue(search(), 'module'); await until(() => P.answer, 'message search request');
+    }, act: () => P.answer(), done: () => $$('.sf-col-card').length === 50 && !$('.sf-col-spin') },
+    'column:hover': { setup: async () => { if (!$('.sf-col-tip')) { point($('.sf-col-line')); await until(() => $('.sf-col-tip'), 'passage'); } },
+      before: () => { const [first, second] = $$('.sf-col-line'); return { line: first.hasAttribute('aria-describedby') ? second : first, passage: $('.sf-col-tip-body') }; }, act: ({ line }) => point(line), done: ({ passage }) => $('.sf-col-tip-body') !== passage },
+    'column:unfold': { before: () => $('.sf-col-more').getAttribute('aria-expanded'), act: () => click('.sf-col-more'), done: before => $('.sf-col-more').getAttribute('aria-expanded') !== before, label: before => before === 'true' ? 'close' : 'open' },
+    'column:clear': { act: () => click('.sf-search .sf-clear'), done: () => !$('.sf-col') },
     'limits:open': { act: () => click('.sf-footer .sf-limits'), done: limitsReady },
     'limits:hover': { setup: () => until(limitsReady, 'limits page'), before: () => $('.su-pooled .su-cross')?.getAttribute('style') ?? null, act: () => hover('.su-pooled .su-plot', hoverState), done: before => { const cross = $('.su-pooled .su-cross'); return !!cross && cross.getAttribute('style') !== before; } },
     'limits:lookback': {
@@ -214,6 +227,14 @@ function seedLarge() {
   harness.queryClient.clear(); harness.switchScope('perf-large-source');
 }
 
+function seedColumn() {
+  // 50 conversations of 20 distinct passages: the size common words reach on a large history.
+  const now = Date.now() / 1000, words = ['relay', 'sensor', 'valve', 'charger', 'gateway', 'display', 'pump', 'router'];
+  const passage = (session, index) => `Checked the ${words[index % 8]} on **board ${session}**, then \`reset ${index}\` before the module ${words[(session + index) % 8]} answered again; the log shows ${session * index} retries and no other fault on that side.`;
+  window.hermesT3SidebarHarness.control.search = () => ({ results: Array.from({ length: 50 }, (_, session) => ({ id: `found-${session}`, root: `found-${session}`, _lineage_ids: [`found-${session}`], title: `Found conversation ${session}`,
+    archived: session >= 40, cwd: '/synthetic/perf-main', source: 'desktop', last_active: now - session * 60, hits: 20,
+    excerpts: Array.from({ length: 20 }, (_, index) => ({ message_id: session * 100 + index + 1, role: index % 2 ? 'assistant' : 'user', timestamp: now - index * 60, quality: 3, text: passage(session, index), lead: true, tail: true, open: {} })) })) });
+}
 
 const errors = [];
 let browser;
@@ -223,13 +244,14 @@ async function openPage(variant, suite) {
   await context.addInitScript(`(${installProbe})()`);
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(`${variant}/${suite.name}: ${error.message}`));
-  await page.goto(`http://127.0.0.1:${server.address().port}/${variant}/index.html`);
+  await page.goto(`http://127.0.0.1:${server.address().port}/${variant}/index.html${suite.query || ''}`);
   await page.locator('[data-session-id="approval"]').waitFor({ timeout: 15000 });
   if (suite.large) {
     await page.evaluate(`(${seedLarge})()`);
     await page.locator('[data-session-id="perf-active-0"]').waitFor({ timeout: 15000 });
     await page.waitForFunction(() => document.querySelector('[data-session-id="perf-working-0"]')?.dataset.working === 'true', null, { timeout: 15000 });
   }
+  if (suite.name === 'column') await page.evaluate(`(${seedColumn})()`);
   await page.waitForFunction(() => !window.hermesT3SidebarHarness.queryClient.isFetching());
   await page.waitForTimeout(300);
   await page.evaluate(`(${installOps})()`);

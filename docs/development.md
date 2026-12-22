@@ -39,8 +39,8 @@ README screenshots are captures of that Webapp: Midnight dark, en-GB locale, 2x.
 Run before committing a change that can affect runtime cost (rule in [AGENTS.md](../AGENTS.md)):
 
 ```sh
-npm run perf                      # Chromium: sidebar, Usage and Limits pages
-npm run perf:backend              # Python: native listings, metadata, usage history and limits
+npm run perf                      # Chromium: sidebar, message search, Usage and Limits pages
+npm run perf:backend              # Python: native listings, message search, metadata, usage history and limits
 npm run perf:all                  # both
 npm run perf -- --baseline main   # explicit baseline ref; `none` skips the comparison
 ```

@@ -206,6 +206,36 @@
       "cardRenders": 4,
       "mounted": 2,
       "componentRenders": 56
+    },
+    "column/column:results": {
+      "ms": 224,
+      "cardRenders": 2,
+      "mounted": 57,
+      "componentRenders": 481
+    },
+    "column/column:hover": {
+      "ms": 20,
+      "cardRenders": 2,
+      "mounted": 2,
+      "componentRenders": 482
+    },
+    "column/column:unfold:open": {
+      "ms": 16,
+      "cardRenders": 2,
+      "mounted": 2,
+      "componentRenders": 12
+    },
+    "column/column:unfold:close": {
+      "ms": 16,
+      "cardRenders": 2,
+      "mounted": 2,
+      "componentRenders": 12
+    },
+    "column/column:clear": {
+      "ms": 29,
+      "cardRenders": 11,
+      "mounted": 11,
+      "componentRenders": 101
     }
   },
   "steady": {
@@ -219,6 +249,9 @@
       "mountedRows": 11
     },
     "limits": {
+      "mountedRows": 11
+    },
+    "column": {
       "mountedRows": 11
     }
   }
