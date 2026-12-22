@@ -30,7 +30,7 @@ tools/test-webapp/t3webapp.sh destroy # linked worktree only: run before git wor
 tools/test-webapp/t3webapp.sh prune   # removes containers of worktrees that no longer exist
 ```
 
-From the main checkout the script drives the shared container; from a linked worktree, that worktree's own container (cloned from the shared one on first `setup`, first free port from 19121), so worktrees can be tested in parallel. Run `destroy` before removing a worktree. Live turns need the container signed into a dedicated test account with a free model (`setup` prints the commands); never use personal accounts there. `T3WEBAPP_NAME`, `T3WEBAPP_DIR`, `T3WEBAPP_PORT`, `T3WEBAPP_IMAGE`, `T3WEBAPP_RUNTIME` and `T3WEBAPP_CDP_PORT` override the defaults.
+From the main checkout the script drives the shared container; from a linked worktree, that worktree's own container (cloned from the shared one on first `setup`, first free port from 19121), so worktrees can be tested in parallel. Run `destroy` before removing a worktree. Live turns need the container signed into a dedicated test account with a free model (`setup` prints the commands); never use personal accounts there. The container always runs the version of the Hermes installed on this machine: every command that starts it first recreates it, data kept, when Hermes was updated. Set `T3WEBAPP_IMAGE` only to reproduce a bug on another version. `T3WEBAPP_NAME`, `T3WEBAPP_DIR`, `T3WEBAPP_PORT`, `T3WEBAPP_IMAGE`, `T3WEBAPP_RUNTIME` and `T3WEBAPP_CDP_PORT` override the defaults.
 
 README screenshots are captures of that Webapp: Midnight dark, en-GB locale, 2x.
 

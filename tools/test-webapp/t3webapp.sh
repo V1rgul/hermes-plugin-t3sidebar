@@ -1,11 +1,21 @@
 #!/bin/sh
 # Real Hermes Webapp in a container, for testing the plugin against the actual Desktop renderer and gateway with invented data only.
 # Usage: tools/test-webapp/t3webapp.sh <setup|sync|seed|start|stop|login-url|browser|drive '<code>'|browser-reset|status|destroy|prune>
-# Settings (environment): T3WEBAPP_RUNTIME (podman when installed, else docker), T3WEBAPP_NAME (t3demo, or t3demo-<worktree> in a linked worktree), T3WEBAPP_DIR (~/t3sidebar-demo, or ~/t3sidebar-demo-worktrees/<worktree>), T3WEBAPP_PORT (19120, or the first free port from 19121 in a linked worktree), T3WEBAPP_CDP_PORT (the test browser's, T3WEBAPP_PORT + 1000), T3WEBAPP_IMAGE (docker.io/nousresearch/hermes-agent:v0.23.6).
+# Settings (environment): T3WEBAPP_RUNTIME (podman when installed, else docker), T3WEBAPP_NAME (t3demo, or t3demo-<worktree> in a linked worktree), T3WEBAPP_DIR (~/t3sidebar-demo, or ~/t3sidebar-demo-worktrees/<worktree>), T3WEBAPP_PORT (19120, or the first free port from 19121 in a linked worktree), T3WEBAPP_CDP_PORT (the test browser's, T3WEBAPP_PORT + 1000), T3WEBAPP_IMAGE (docker.io/nousresearch/hermes-agent at the version of the Hermes installed on this machine).
 set -eu
 
+# An agent's shell can point these at its own desktop profile: rootless Podman then uses another container store, where destroy misses the container setup created, and a bus without systemd, where no container starts. Playwright would also pick another Chromium, and an older one crashes on a newer one's profile.
+unset XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME
+USER_BUS=/run/user/$(id -u)/bus
+[ ! -S "$USER_BUS" ] || export XDG_RUNTIME_DIR="${USER_BUS%/bus}" DBUS_SESSION_BUS_ADDRESS="unix:path=$USER_BUS"
+
 RUNTIME=${T3WEBAPP_RUNTIME:-$(command -v podman >/dev/null 2>&1 && echo podman || echo docker)}
-IMAGE=${T3WEBAPP_IMAGE:-docker.io/nousresearch/hermes-agent:v0.23.6}
+IMAGE=${T3WEBAPP_IMAGE:-}
+if [ -z "$IMAGE" ]; then
+	VERSION=$(hermes --version 2>/dev/null | sed -n '1s/^Hermes Agent \(v[0-9][0-9.]*\).*/\1/p')
+	[ -n "$VERSION" ] || { echo "Cannot read the installed Hermes version; set T3WEBAPP_IMAGE" >&2; exit 1; }
+	IMAGE=docker.io/nousresearch/hermes-agent:$VERSION
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 PLUGIN=/opt/data/plugins/hermes-t3sidebar
@@ -94,8 +104,10 @@ follow() {
 	"$RUNTIME" exec -d --user hermes -e HERMES_HOME=/opt/data "$NAME" sh -c 'cd /opt/data/demo && exec /opt/hermes/.venv/bin/python seed_limits.py follow >> /opt/data/demo/limits-follow.log 2>&1' >/dev/null
 }
 
-# A stale PID file may name a recycled PID; match the complete NUL-separated profile argument before signaling.
-holds_profile() { grep -zFxq -- "--user-data-dir=$2" "/proc/$1/cmdline" 2>/dev/null; }
+# A stale PID file may name a recycled PID, so match the complete profile argument before signaling. Chromium rewrites its command line into a single argument joined with spaces.
+holds_profile() {
+	grep -zFxq -- "--user-data-dir=$2" "/proc/$1/cmdline" 2>/dev/null || { sed -z 1q "/proc/$1/cmdline" | tr '\0' ' '; echo ' '; } 2>/dev/null | grep -Fq -- " --user-data-dir=$2 "
+}
 
 browser_pid() {
 	pid=$(cat "$BROWSER_DIR/browser.pid" 2>/dev/null) || return 1
@@ -114,7 +126,29 @@ stop_browser() {
 
 drive() { T3WEBAPP_CDP_PORT=$CDP_PORT T3WEBAPP_SHOTS=$BROWSER_DIR/shots node "$HERE/drive.mjs" "$@"; }
 
+# A container's command, environment and image are immutable. Pull first, so a failed download keeps the old container.
+recreate() {
+	echo "Recreating $NAME $1; its data, test account included, is kept"
+	"$RUNTIME" pull "$IMAGE"
+	"$RUNTIME" rm -f "$NAME" >/dev/null
+	create
+}
+
+# Hermes updates between two uses of a container, so every use checks its version. Recreating must act on this checkout's container and on the data directory it was created with.
 ensure_running() {
+	if exists "$NAME"; then
+		owner=$(label "$NAME" t3webapp.worktree)
+		[ "$owner" = "$WORKTREE" ] || { echo "Container $NAME belongs to ${owner:-the main checkout}; set T3WEBAPP_NAME and T3WEBAPP_DIR" >&2; exit 1; }
+		recorded=$(label "$NAME" t3webapp.dir)
+		DIR=${recorded:-$DIR}
+		image=$("$RUNTIME" container inspect -f '{{.Config.Image}}' "$NAME")
+		if [ "$(label "$NAME" t3webapp.login)" != none ]; then
+			recreate "without a login"
+			rm -f "$DIR/demo-login.env"
+		elif [ "$image" != "$IMAGE" ]; then
+			recreate "on $IMAGE"
+		fi
+	fi
 	running "$NAME" || "$RUNTIME" start "$NAME" >/dev/null
 	wait_ready
 }
@@ -182,8 +216,8 @@ clone_main_data() {
 
 create() {
 	mkdir -p "$DIR/data"
-	"$RUNTIME" pull "$IMAGE"
-	if [ -n "$WORKTREE" ] && [ -d "$MAIN_DIR/data" ] && [ -z "$(ls -A "$DIR/data")" ]; then
+	# The host user cannot list data a container already owns, which must not pass for empty: cloning would overwrite it.
+	if [ -n "$WORKTREE" ] && [ -d "$MAIN_DIR/data" ] && as_root -v "$DIR/data:/d:ro" --entrypoint sh "$IMAGE" -c '[ -z "$(ls -A /d)" ]'; then
 		echo "Cloning the data of $MAIN_NAME"
 		clone_main_data
 	elif ! as_root -v "$DIR/data:/d:ro" --entrypoint test "$IMAGE" -f /d/config.yaml; then
@@ -235,23 +269,9 @@ case "${1:-}" in
 setup)
 	prune
 	if exists "$NAME"; then
-		owner=$(label "$NAME" t3webapp.worktree)
-		[ "$owner" = "$WORKTREE" ] || { echo "Container $NAME belongs to ${owner:-the main checkout}; set T3WEBAPP_NAME and T3WEBAPP_DIR" >&2; exit 1; }
-		if [ "$(label "$NAME" t3webapp.login)" != none ]; then
-			# A container's command, environment and image are immutable; recreate on the existing data when they change.
-			echo "Recreating $NAME without a login; its data, test account included, is kept"
-			"$RUNTIME" rm -f "$NAME" >/dev/null
-			rm -f "$DIR/demo-login.env"
-			create
-		elif [ "$("$RUNTIME" container inspect -f '{{.Config.Image}}' "$NAME")" != "$IMAGE" ]; then
-			echo "Recreating $NAME on $IMAGE; its data, test account included, is kept"
-			"$RUNTIME" rm -f "$NAME" >/dev/null
-			create
-		else
-			echo "Reusing existing container $NAME"
-			ensure_running
-		fi
+		ensure_running
 	else
+		"$RUNTIME" pull "$IMAGE"
 		create
 	fi
 	sync_plugin
@@ -294,7 +314,7 @@ stop)
 	;;
 login-url)
 	# Hermes issues one-use launch links that expire after 60 seconds.
-	ensure_running
+	ensure_running >&2
 	in_box hermes webapp --no-open --skip-build | sed -n "s|^ *http://127.0.0.1:9121/|http://127.0.0.1:$PORT/|p"
 	;;
 browser)
@@ -316,7 +336,14 @@ browser)
 	link=$(in_box hermes webapp --no-open --skip-build | sed -n "s|^ *http://127.0.0.1:9121/|http://127.0.0.1:$PORT/|p")
 	# The enable helper reloads a first-run profile and can destroy the execution context during evaluation.
 	T3WEBAPP_URL=$link drive 'await page.goto(process.env.T3WEBAPP_URL);
-		const ready = () => JSON.parse(localStorage.getItem("hermes.desktop.pluginDecisions.v2") || "{}")["hermes-t3sidebar"] === false || [...document.querySelectorAll("[role=tab]")].some(tab => tab.textContent.trim() === "t3sidebar");
+		// The redesigned shell keeps the sidebar hidden until it is asked for, and first covers the page with a welcome screen.
+		const ready = () => {
+			if (JSON.parse(localStorage.getItem("hermes.desktop.pluginDecisions.v2") || "{}")["hermes-t3sidebar"] === false) return true;
+			[...document.querySelectorAll("button")].find(button => /^Let.s get to work$/.test(button.textContent.trim()))?.click();
+			if (document.querySelector("aside.sf")) return true;
+			window.__HERMES_PLUGIN_SDK__?.host.revealPane?.("hermes-t3sidebar:sidebar");
+			return false;
+		};
 		for (let i = 0; i < 60; i++) {
 			try { if (await page.evaluate(ready)) return page.url(); } catch (_) { /* the reload replaced the page mid-read */ }
 			await page.waitForTimeout(500);

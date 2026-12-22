@@ -21,6 +21,7 @@ const port = String(server.address().port);
 const stub = join(root, 'runtime.sh');
 writeFileSync(stub, `#!/bin/sh
 { printf '%s\\037' "$@"; printf '\\n'; } >> "$STUB_LOG"
+[ -z "$XDG_DATA_HOME" ] || { echo 'another container store' >&2; exit 1; }
 case "$1 $2" in
 'container inspect')
 	if [ "$3" = -f ]; then
@@ -29,6 +30,7 @@ case "$1 $2" in
 		*t3webapp.worktree*) printf '%s\\n' "$STUB_LABEL_WORKTREE";;
 		*t3webapp.dir*) printf '%s\\n' "$STUB_LABEL_DIR";;
 		*t3webapp.login*) echo none;;
+		*Config.Image*) printf '%s\\n' "$STUB_IMAGE";;
 		*) exit 1;;
 		esac
 		exit 0
@@ -38,8 +40,10 @@ case "$1 $2" in
 'ps -a') [ -z "$STUB_PS" ] || printf '%s\\n' "$STUB_PS"; exit 0;;
 esac
 case "$*" in
+pull*) [ -z "$STUB_OFFLINE" ] || exit 1;;
 *'tar -C /opt/data/plugins/hermes-t3sidebar -xf -'*) cat > "$STUB_TAR";;
 *' test '*) exit 1;;
+*'ls -A /d'*) [ -z "$STUB_DATA" ] || exit 1;;
 *'cp -a /src/.'*) [ -z "$STUB_INTERRUPT" ] || kill -TERM "$PPID";;
 esac
 exit 0
@@ -196,14 +200,53 @@ test('an interrupted worktree setup unpauses the shared container it paused, and
   for (const result of [interrupted, completed, stopped]) assertScratchVolumes(result.calls);
 });
 
+test('a container follows the Hermes installed on the machine, and a failed download keeps the old one', async () => {
+  const repo = await checkout({ '__init__.py': '' }), bin = join(root, 'bin');
+  write(join(bin, 'hermes'), '#!/bin/sh\necho "Hermes Agent v1.2.3 (2026.1.2) · stable · local abc"\necho "Install method: git"\n');
+  chmodSync(join(bin, 'hermes'), 0o755);
+  // An agent's own desktop profile must not select another container store.
+  const env = { PATH: `${bin}:${process.env.PATH}`, T3WEBAPP_IMAGE: '', XDG_DATA_HOME: join(root, 'agent-desktop'), STUB_EXISTING: 't3demo', STUB_RUNNING: 't3demo' };
+  const image = version => `docker.io/nousresearch/hermes-agent:${version}`;
+  const recreated = calls => calls.filter(call => ['pull', 'rm'].includes(call[0]) || call[0] === 'run' && call[1] === '-d').map(call => call[0] === 'run' ? `run ${call.find(arg => arg.includes('hermes-agent'))}` : call.join(' '));
+  const outdated = await rig(repo, ['sync'], { ...env, STUB_IMAGE: image('v1.2.2') });
+  assert.equal(outdated.code, 0, outdated.stderr);
+  assert.deepEqual(recreated(outdated.calls), [`pull ${image('v1.2.3')}`, 'rm -f t3demo', `run ${image('v1.2.3')}`]);
+  assertScratchVolumes(outdated.calls);
+  const mounted = calls => calls.find(call => call[0] === 'run' && call[1] === '-d').find(arg => arg.endsWith(':/opt/data:Z'));
+  const elsewhere = join(root, 'custom-demo');
+  const custom = await rig(repo, ['sync'], { ...env, STUB_IMAGE: image('v1.2.2'), STUB_LABEL_DIR: elsewhere });
+  assert.equal(mounted(custom.calls), `${elsewhere}/data:/opt/data:Z`, 'the container keeps the data directory it was created with');
+  const foreign = await rig(repo, ['sync'], { ...env, STUB_IMAGE: image('v1.2.2'), STUB_LABEL_WORKTREE: '/another/worktree' });
+  assert.equal(foreign.code, 1);
+  assert.match(foreign.stderr, /belongs to \/another\/worktree/);
+  assert.deepEqual(recreated(foreign.calls), []);
+  const linked = await worktree(), own = { ...env, T3WEBAPP_NAME: 't3demo-own', STUB_EXISTING: 't3demo-own', STUB_RUNNING: 't3demo-own', STUB_IMAGE: image('v1.2.2'), STUB_LABEL_WORKTREE: linked };
+  const kept = await rig(linked, ['sync'], { ...own, STUB_DATA: '1' });
+  assert.equal(kept.code, 0, kept.stderr);
+  assert.equal(recreated(kept.calls).length, 3);
+  assert.equal(kept.calls.some(call => call.join(' ').includes('cp -a /src/.')), false, 'the shared data never overwrites a worktree\'s own');
+  const current = await rig(repo, ['sync'], { ...env, STUB_IMAGE: image('v1.2.3') });
+  assert.equal(current.code, 0, current.stderr);
+  assert.deepEqual(recreated(current.calls), []);
+  const offline = await rig(repo, ['sync'], { ...env, STUB_IMAGE: image('v1.2.2'), STUB_OFFLINE: '1' });
+  assert.notEqual(offline.code, 0);
+  assert.deepEqual(recreated(offline.calls), [`pull ${image('v1.2.3')}`]);
+  write(join(bin, 'hermes'), '#!/bin/sh\nexit 1\n');
+  const unknown = await rig(repo, ['sync'], env);
+  assert.equal(unknown.code, 1);
+  assert.match(unknown.stderr, /set T3WEBAPP_IMAGE/);
+});
+
 test('prune stops only the browser whose profile argument is exactly the gone worktree\'s', async () => {
   const repo = await checkout();
   const gone = join(root, 'gone/wt.1'), data = join(root, 'gone-data');
   write(join(data, 'data/state.db'), 'x');
   const profiles = { target: `${gone}/.t3webapp/browser-profile`, longer: `${gone}/.t3webapp/browser-profile-other`, pattern: `${join(root, 'gone/wtx1')}/.t3webapp/browser-profile` };
-  const args = { ...Object.fromEntries(Object.entries(profiles).map(([name, profile]) => [name, `--user-data-dir=${profile}`])), embedded: `not-a-profile\n--user-data-dir=${profiles.target}\nnot-a-profile` };
+  const args = { ...Object.fromEntries(Object.entries(profiles).map(([name, profile]) => [name, `--user-data-dir=${profile}`])), embedded: `not-a-profile\n--user-data-dir=${profiles.target}\nnot-a-profile`, quoted: `run chrome --user-data-dir=${profiles.target} --headless`, rewritten: 'last' };
+  // Chromium replaces its whole command line with one space-joined argument.
+  const rewritten = `chrome --headless=new --user-data-dir=${profiles.target} --no-first-run`;
   const browsers = Object.fromEntries(Object.entries(args).map(([name, arg]) => [name,
-    spawn(process.execPath, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)', '--', arg], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })]));
+    spawn(process.execPath, ['-e', 'process.send("ready"); setInterval(() => {}, 1000)', '--', arg], { argv0: name === 'rewritten' ? rewritten : undefined, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })]));
   const ended = Object.fromEntries(Object.entries(browsers).map(([name, child]) => [name, new Promise(resolve => child.once('close', (code, signal) => resolve(signal)))]));
   try {
     const signal = AbortSignal.timeout(30000);
@@ -220,10 +263,12 @@ test('prune stops only the browser whose profile argument is exactly the gone wo
     try {
       const deadline = new Promise((_, reject) => { killDeadline = setTimeout(() => reject(new Error('prune did not stop the target browser')), 30000); });
       assert.equal(await Promise.race([ended.target, deadline]), 'SIGTERM');
+      assert.equal(await Promise.race([ended.rewritten, deadline]), 'SIGTERM');
     } finally { clearTimeout(killDeadline); }
     assert.equal(browsers.longer.exitCode === null && browsers.longer.signalCode === null, true);
     assert.equal(browsers.pattern.exitCode === null && browsers.pattern.signalCode === null, true);
     assert.equal(browsers.embedded.exitCode === null && browsers.embedded.signalCode === null, true);
+    assert.equal(browsers.quoted.exitCode === null && browsers.quoted.signalCode === null, true, 'a process that only mentions the profile is not the browser');
     assertScratchVolumes(result.calls);
   } finally {
     for (const child of Object.values(browsers)) child.kill('SIGKILL');
