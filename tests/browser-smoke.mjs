@@ -76,7 +76,7 @@ function installSlotHolder() {
 }
 // Resolve once the CSS transitions now running on the matched elements finish, so computed styles read their end values.
 const transitionsSettled = (target, selector) => target.evaluate(selector => Promise.all([...document.querySelectorAll(selector)].flatMap(el => {
-  getComputedStyle(el).opacity;
+  void getComputedStyle(el).opacity;
   return el.getAnimations().filter(animation => animation instanceof CSSTransition).map(animation => animation.finished.catch(() => {}));
 })), selector);
 // The viewed card's composer is read every two seconds; refetching the card draft queries reads it now.

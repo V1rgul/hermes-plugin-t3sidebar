@@ -1,0 +1,20 @@
+{
+	"$schema": "./node_modules/oxlint/configuration_schema.json",
+	"plugins": ["react"],
+	"categories": { "correctness": "error" },
+	"env": { "browser": true, "node": true },
+	"rules": {
+		"no-unused-vars": ["error", { "args": "none", "caughtErrors": "none", "ignoreRestSiblings": true }],
+		"react/rules-of-hooks": "error",
+		// The remaining warnings are deliberate: an effect that reacts to one value only, a poll time used as a trigger, or values read through a helper the rule cannot see into. The ceiling in package.json makes a new one fail.
+		"react/exhaustive-deps": "warn",
+		// React Compiler's rules; this plugin is not compiled and reads refs during render on purpose.
+		"react/refs": "off",
+		"react/immutability": "off",
+		"react/purity": "off",
+		"react/set-state-in-effect": "off",
+		"react/preserve-manual-memoization": "off",
+		"react/use-memo": "off"
+	},
+	"ignorePatterns": ["harness/app.bundle.*", ".worktrees", ".t3webapp"]
+}

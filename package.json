@@ -4,6 +4,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "lint": "oxlint --max-warnings 58",
     "test": "node tests/run-in-memory.mjs node --import ./tests/register-loader.mjs --test tests/*.test.mjs",
     "test:backend": "node tests/run-in-memory.mjs python -W error::ResourceWarning tests/run_backend.py",
     "test:all": "concurrently --success all --names frontend,backend,browser --prefix name \"npm:test\" \"npm:test:backend\" \"npm:test:browser\"",
@@ -20,6 +21,7 @@
     "concurrently": "9.2.5",
     "esbuild": "0.25.10",
     "jsdom": "26.1.0",
+    "oxlint": "1.98.0",
     "playwright": "1.56.1",
     "react": "19.2.0",
     "react-dom": "19.2.0"

@@ -1,0 +1,34 @@
+name: Checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run lint
+      # Hermes's image holds the Python environment the backend runs in; "stable" is its latest release. Not root, which could read the files one test makes unreadable; Git then has to be told to trust a checkout another user owns, or a test that needs Git skips.
+      - name: Frontend and backend tests in Hermes
+        run: >-
+          docker run --rm --user hermes --volume "$PWD:/src:ro" --workdir /src
+          --env PYTHONPATH=/opt/hermes --env PYTHONDONTWRITEBYTECODE=1 --env HERMES_DISABLE_LAZY_INSTALLS=1
+          --env GIT_CONFIG_COUNT=1 --env GIT_CONFIG_KEY_0=safe.directory --env GIT_CONFIG_VALUE_0=/src
+          --entrypoint sh docker.io/nousresearch/hermes-agent:stable
+          -c 'export PATH="/opt/hermes/.venv/bin:$PATH" && npm test && npm run test:backend'
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser

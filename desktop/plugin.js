@@ -1765,8 +1765,6 @@ const CSS = `
 /* A project created in the last day with no session yet. The negative margin halves the details gap so the label reads as part of the name. */
 .sf-project-new{flex-shrink:0;margin-left:-6px;padding:0 5px;border-radius:3px;font-size:10px;font-weight:600;line-height:14px;letter-spacing:.02em;color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 18%,transparent)}
 .sf-project-group{display:flex;flex-direction:column;gap:0;flex-shrink:0}.sf-project-picker .sf-project-folder{padding-left:30px}.sf-project-folder .sf-project-path{text-align:left;margin-left:0}.sf-project-heading .sf-project-name{max-width:100%}.sf-project-heading[aria-disabled=true]{opacity:1;cursor:default}
-.sf-menu .sf-menu-action{display:flex;align-items:center;gap:8px}.sf-menu-icon{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex-shrink:0}.sf-menu-icon svg{width:14px;height:14px}.sf-menu button.sf-menu-action[data-destructive=true]{color:var(--ui-red)}
-.sf-menu-label{display:flex;align-items:center;flex:1;min-width:0}
 :where(.sf-menu>div:not(.sf-menu-title)),:where(.sf-menu form){display:flex;flex-direction:column;gap:4px}
 /* Session and project menus: a heading line with icon-only actions at its end, grey monospace detail lines (session ID, project folders) with Copy, the draft line, then a toolbar sharing the width. */
 .sf-menu.sf-session-menu,.sf-menu.sf-project-submenu{box-sizing:border-box;width:520px;max-width:calc(100vw - 18px)}.sf-menu .sf-menu-line{display:flex;flex-direction:row;align-items:center;gap:2px;min-width:0}.sf-menu-heading{flex:1;min-width:0;padding-left:2px;font-size:13px;font-weight:500;color:var(--ui-text-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sf-menu-id,.sf-menu-path{flex:1;min-width:0;padding-left:2px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:16px;color:var(--ui-text-tertiary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sf-menu .sf-menu-edit{display:flex;flex-direction:row;align-items:center;gap:4px;flex:1;min-width:0}.sf-menu-edit input{flex:1;min-width:0}
@@ -2143,10 +2141,6 @@ const cardTipLabel = (label, folderLine) => h('span', { style: { display: 'block
 function IconButton({ label, name, glyph, children, title = label, tip, tipSide, ...props }) {
   const button = h(sdk.Button, { type: 'button', variant: 'ghost', size: 'icon-xs', ...props, className: `sf-icon ${props.className || ''}`, 'aria-label': label, ...(tip === 'card' ? sharedTip(title) : null) }, children ?? icon(name, glyph));
   return tip === 'card' ? button : tipped(title, button, tipSide ? { side: tipSide } : undefined);
-}
-function MenuAction({ name, codicon, className = '', destructive = false, children, ...props }) {
-  return h(sdk.Button, { type: 'button', variant: 'ghost', size: 'sm', ...props, className: `sf-menu-action ${className}`.trim(), 'data-destructive': destructive || undefined },
-    h('span', { className: 'sf-menu-icon', 'aria-hidden': true }, codicon ? h(sdk.Codicon, { name: codicon, size: 14 }) : icon(name)), h('span', { className: 'sf-menu-label' }, children));
 }
 // Put the tooltip on the wrapper so it still receives pointer events when the button is disabled.
 function MenuIcon({ label, name, glyph, reason, className = '', destructive = false, tipSide = 'top', trigger = button => button, ...props }) {
@@ -6117,7 +6111,7 @@ function SearchColumn({ controller }) {
     enabled: searchable(settled), staleTime: 30000, retry: false,
     placeholderData: (previous, previousQuery) => previousQuery?.queryKey.slice(0, 4).join('\n') === scopeKey(scope).join('\n') ? previous : undefined,
     refetchInterval: query => query.state.data?.typos === 'building' ? TYPO_RETRY_MS : false });
-  const data = result.data, items = data?.results ?? [];
+  const data = result.data, items = data?.results ?? EMPTY_ROWS;
   const highlights = useMemo(() => searchHighlights(data), [data]);
   const pending = query !== settled || result.isPlaceholderData || result.isFetching && !result.isRefetching;
   const body = useRef(null), column = useRef(null), tipRef = useRef(null);
@@ -6218,7 +6212,7 @@ function SearchColumn({ controller }) {
     if (!scroller) return;
     scroller.scrollTop = 0;
     if (mark && scroller.scrollHeight > scroller.clientHeight) scroller.scrollTop = Math.max(0, mark.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientHeight / 3);
-  }, [shown, passage.data]);
+  }, [shown, passage.data, place]);
   useEffect(() => { deactivate(); }, [data]);
   useEffect(() => () => { for (const timer of ['on', 'off', 'aim', 'close']) clearTimeout(hover.current[timer]); }, []);
   // Lines are measured again whenever the column's width changes or fonts arrive; the pane can first lay out before it has a size.
@@ -6232,7 +6226,7 @@ function SearchColumn({ controller }) {
     let live = true;
     element.ownerDocument?.fonts?.ready?.then(() => { if (live) again(); });
     return () => { live = false; observer?.disconnect(); };
-  }, []);
+  }, [place]);
   // Arrows move between results the way they move between sidebar cards; Enter opens through the button itself.
   const move = event => {
     const buttons = [...(body.current?.querySelectorAll('.sf-col-item') ?? [])];

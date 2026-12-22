@@ -5,8 +5,10 @@
 The code is the reference: read it rather than expecting prose here.
 
 ```sh
-npm ci --ignore-scripts --no-audit --no-fund && npm run test:all
+npm ci --ignore-scripts --no-audit --no-fund && npm run lint && npm run test:all
 ```
+
+GitHub runs the same checks on every push to `main` and every pull request, in Hermes's latest release image. `npm run lint` fails on dead code and broken hook order. Missing or extra hook dependencies are warnings, and one more than the ceiling in `package.json` fails: fix it, or raise the ceiling when it is deliberate.
 
 `test:all` runs the frontend (Node test runner on the real React tree), backend (`unittest` with a real FastAPI client, one module per task across worker processes by `tests/run_backend.py`; `T3SIDEBAR_TEST_JOBS` sets the worker count) and Chromium suites concurrently; `--max-processes 1` runs them serially. The backend suite runs on Hermes's own Python environment; `HERMES_DISABLE_LAZY_INSTALLS=1` disables automatic dependency installs. The browser suite needs a Playwright Chromium (`npx playwright install chromium` or `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`); it never downloads one by itself.
 
