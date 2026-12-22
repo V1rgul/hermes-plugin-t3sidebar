@@ -131,6 +131,54 @@ test('a typed word alone, inside a longer word or a path, and a near spelling ar
 	} finally { panes.restore(); }
 });
 
+test('an accented spelling of the typed word is highlighted as the word itself', async () => {
+	mock.control.search = query => query === 'ecran' ? { expansions: { ecran: ['écran', 'écrin'] }, results: [result('design', [line('Écran, écrans, écrin')])] } : {};
+	const panes = await setup();
+	try {
+		await type('ecran');
+		await mountPane('search-column', panes.live.get('search-column'), '#column');
+		await tick(200);
+		assert.deepEqual(all('.sf-col-text mark').map(mark => [mark.textContent, mark.dataset.match]), [['Écran', 'word'], ['écran', 'part'], ['écrin', 'near']]);
+	} finally { panes.restore(); }
+});
+
+test('an accented typed word stays exact whatever the word order, and a query with separate accents is sent composed', async () => {
+	const asked = [];
+	mock.control.search = query => { asked.push(query); return /cote/.test(query) ? { expansions: { cote: ['côté'], code: ['côté'] }, results: [result('design', [line('côté code')])] } : {}; };
+	const panes = await setup();
+	try {
+		await type('cote code');
+		await mountPane('search-column', panes.live.get('search-column'), '#column');
+		await tick(200);
+		assert.deepEqual(all('.sf-col-text mark').map(mark => [mark.textContent, mark.dataset.match]), [['côté', 'word'], ['code', 'word']]);
+		await type('e\u0301te\u0301'); await tick(200);
+		assert.equal(asked.at(-1), 'été');
+	} finally { panes.restore(); }
+});
+
+test('a line is centred again when near spellings move its first highlight', async t => {
+	// jsdom has no layout: ten pixels per character, as the marks and lines would be laid out.
+	const before = node => { let count = 0; for (let at = node; at && !at.matches('.sf-col-text > span'); at = at.parentElement) for (let prev = at.previousSibling; prev; prev = prev.previousSibling) count += prev.textContent.length; return count; };
+	const { getBoundingClientRect } = HTMLElement.prototype;
+	HTMLElement.prototype.getBoundingClientRect = function () { return this.closest('.sf-col-text') ? { left: before(this) * 10, width: this.textContent.length * 10 } : getBoundingClientRect.call(this); };
+	Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get() { return 200; } });
+	t.after(() => { HTMLElement.prototype.getBoundingClientRect = getBoundingClientRect; delete HTMLElement.prototype.clientWidth; });
+	let expansions = {};
+	mock.control.search = query => query === 'tokn' ? { expansions, results: [result('design', [line('a token, once typed as tokn')])] } : {};
+	const panes = await setup();
+	try {
+		await type('tokn');
+		await mountPane('search-column', panes.live.get('search-column'), '#column');
+		await tick(200);
+		const shift = () => $('.sf-col-text > span').style.transform;
+		assert.equal(shift(), 'translateX(-150px)');
+		expansions = { tokn: ['token'] };
+		await act(async () => { await mock.queryClient.invalidateQueries(); }); await tick();
+		assert.equal($('.sf-col-text mark').textContent, 'token');
+		assert.equal(shift(), 'translateX(55px)');
+	} finally { panes.restore(); }
+});
+
 test('excerpt lines render Markdown on one line and highlight the rendered text', async () => {
 	mock.control.search = () => ({ results: [result('design', [
 		line('**bold needle** then `code` and [Kibana view](https://kibana.example/app?_g=(time:(from:now)))\n\n- item\n| cell | needle |\n|---|---|', { message_id: 1 }),

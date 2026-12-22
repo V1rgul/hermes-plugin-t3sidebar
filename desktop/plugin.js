@@ -468,13 +468,15 @@ const draftIdentity = row => JSON.stringify([durableId(row), row.resolved_id || 
 const draftKey = (scope, row) => ['hermes-t3sidebar-drafts', scope.connectionId, scope.profile, scope.epoch, durableId(row), row.resolved_id || row.id];
 const knownWorkspace = row => typeof row.cwd === 'string' || row.project?.is_home === true;
 const knownProvider = value => typeof value === 'string' && value.trim().length > 0 && !/^(auto|unknown|default|none)$/i.test(value.trim());
-const searchTokens = query => query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+// People search without accents ("ecran" for "écran"); the message search folds the same way.
+const foldText = text => text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+const searchTokens = query => foldText(query).trim().split(/\s+/).filter(Boolean);
 function matchesFilters(row, tokens, project, index) {
   if (project !== '*' && ((row._limited && !knownWorkspace(row)) || (row.cwd || '') !== project)) return false;
   if (!tokens.length) return true;
   let text = index?.get(row);
   if (text === undefined) {
-    text = [sessionTitle(row), row.preview, row.cwd, row.git_branch, ...aliases(row)].filter(Boolean).join(' ').toLowerCase();
+    text = foldText([sessionTitle(row), row.preview, row.cwd, row.git_branch, ...aliases(row)].filter(Boolean).join(' '));
     index?.set(row, text);
   }
   return tokens.every(token => text.includes(token));
@@ -5872,9 +5874,13 @@ const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // Word edges as the server ranks them: a path separator or a dot before a match makes it part of a longer token, not a word of its own.
 const JOINS_BEFORE = /[\p{L}\p{N}_/\\.]/u, JOINS_AFTER = /[\p{L}\p{N}_/\\]/u;
 function searchHighlights(data) {
-  // Typed words win over a near spelling that happens to equal another typed word.
-  const terms = new Map(Object.entries(data?.expansions ?? {}).flatMap(([typed, near]) => near.map(term => [term.toLowerCase(), typed])));
-  for (const word of data?.query.toLowerCase().split(/\s+/) ?? []) terms.set(word, null);
+  const terms = new Map(), exact = data?.query.toLowerCase().split(/\s+/) ?? [];
+  for (const [typed, spellings] of Object.entries(data?.expansions ?? {})) for (const term of spellings) {
+    if (foldText(term) === foldText(typed)) exact.push(term.toLowerCase());
+    else terms.set(term.toLowerCase(), typed);
+  }
+  // Typed words, whatever their accents, win over a near spelling of another typed word.
+  for (const word of exact) terms.set(word, null);
   const words = [...terms.keys()].filter(Boolean).sort((a, b) => b.length - a.length);
   const pattern = words.length ? new RegExp(`(${words.map(escapeRegExp).join('|')})`, 'gi') : null;
   return { terms, pattern, matches: text => !!pattern && new RegExp(pattern.source, 'i').test(text) };
@@ -6005,21 +6011,16 @@ function renderExcerpt(segments, { terms, pattern }, passage = false) {
     return h(Fragment, { key }, node);
   });
 }
-// Each line rests with its first highlight at its centre, even if that leaves blank space before a short start. Positions are measured on the laid-out text and kept per element, but a zero measurement (a pane laid out before it has a size) is never kept. All reads come before all writes.
-const lineCentres = new WeakMap();
-function centreLines(root, remeasure = false) {
+// Each line rests with its first highlight at its centre, even if that leaves blank space before a short start. Positions are measured on the laid-out text; a pane laid out before it has a size is skipped until it gets one. All reads come before all writes.
+function centreLines(root) {
   if (!root) return;
   const jobs = [];
   for (const text of root.querySelectorAll('.sf-col-text')) {
     const inner = text.firstElementChild, width = text.clientWidth;
     if (!inner || !width) continue;
-    let centre = remeasure ? undefined : lineCentres.get(text);
-    if (centre === undefined) {
-      const box = inner.getBoundingClientRect(), mark = inner.querySelector('mark')?.getBoundingClientRect();
-      if (!box.width) continue;
-      centre = mark ? mark.left - box.left + mark.width / 2 : width / 2;
-      lineCentres.set(text, centre);
-    }
+    const box = inner.getBoundingClientRect(), mark = inner.querySelector('mark')?.getBoundingClientRect();
+    if (!box.width) continue;
+    const centre = mark ? mark.left - box.left + mark.width / 2 : width / 2;
     jobs.push([text, inner, centre - width / 2, width, inner.scrollWidth]);
   }
   for (const [text, inner, offset, width, full] of jobs) {
@@ -6095,7 +6096,8 @@ function ExcerptTip({ id, shown, closing, highlights, tipRef, now, passage, onPo
         renderExcerpt(excerptSegments(source.text, source.open, source.lead, highlights.matches), highlights, true))));
 }
 function SearchColumn({ controller }) {
-  const { query } = useValue(searchColumn), scope = useScope(), snapshot = useValue(searchCards), client = useQueryClient();
+  // Text pasted from macOS can hold accents as separate characters, which the server would not match.
+  const query = useValue(searchColumn).query.normalize('NFC').trim(), scope = useScope(), snapshot = useValue(searchCards), client = useQueryClient();
   const sidebar = snapshot && sameScope(snapshot.scope, scope) ? { ...snapshot, controller } : null;
   // Index the unfiltered shelves only while the column is mounted, not on every keystroke or clock tick.
   const classified = sidebar?.classified;
@@ -6104,8 +6106,8 @@ function SearchColumn({ controller }) {
     if (classified) for (const section of SECTIONS) for (const row of classified[section]) for (const id of aliases(row)) index.set(id, row);
     return index;
   }, [classified]);
-  const [settled, setSettled] = useState(query.trim());
-  useEffect(() => { const timer = setTimeout(() => setSettled(query.trim()), SEARCH_DEBOUNCE_MS); return () => clearTimeout(timer); }, [query]);
+  const [settled, setSettled] = useState(query);
+  useEffect(() => { const timer = setTimeout(() => setSettled(query), SEARCH_DEBOUNCE_MS); return () => clearTimeout(timer); }, [query]);
   // The server builds its typo vocabulary in the background on the first search, so ask again until it is ready.
   const result = useQuery({ queryKey: [...scopeKey(scope), 'message-search', settled], queryFn: () => controller.searchMessages(scope, settled),
     // Earlier results stay on screen while the next query runs, but never another profile's, whose sessions this scope cannot open.
@@ -6114,7 +6116,7 @@ function SearchColumn({ controller }) {
     refetchInterval: query => query.state.data?.typos === 'building' ? TYPO_RETRY_MS : false });
   const data = result.data, items = data?.results ?? [];
   const highlights = useMemo(() => searchHighlights(data), [data]);
-  const pending = query.trim() !== settled || result.isPlaceholderData || result.isFetching && !result.isRefetching;
+  const pending = query !== settled || result.isPlaceholderData || result.isFetching && !result.isRefetching;
   const body = useRef(null), column = useRef(null), tipRef = useRef(null);
   const excerptsById = useMemo(() => new Map(items.flatMap(item => (item.excerpts ?? EMPTY_ROWS).map(excerpt => [String(excerpt.message_id), excerpt]))), [items]);
   // Passages are cached per message for the column's scope and query; neighbours are fetched ahead so moving down feels instant.
@@ -6221,7 +6223,7 @@ function SearchColumn({ controller }) {
   useEffect(() => {
     const element = body.current;
     if (!element) return;
-    const again = () => { centreLines(element, true); bodyEdges(element); place(); };
+    const again = () => { centreLines(element); bodyEdges(element); place(); };
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(again) : null;
     observer?.observe(element);
     let live = true;

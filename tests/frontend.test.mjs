@@ -334,6 +334,12 @@ test('mutation confirms exact target readback; no optimistic or unconfirmed succ
 
 const deletePosts = () => mock.calls.filter(call => call[0] === 'rest' && call[1].endsWith('/delete') && call[2]?.method === 'POST');
 
+test('the title filter ignores accents in the query and in the text', () => {
+  const rows = [{ id: 'a', title: 'Écran noir après réveil' }, { id: 'b', title: 'Ecran externe' }, { id: 'c', title: 'Clavier' }];
+  const found = query => flow.buildSections(rows, { sessions: {} }, [], { query }).active.map(row => row.id).sort();
+  assert.deepEqual([found('ecran'), found('ÉCRAN'), found('ecran reveil'), found('e\u0301cran')], [['a', 'b'], ['a', 'b'], ['a'], ['a', 'b']]);
+});
+
 test('Delete confirms before mutation, cancel is inert and errors remain retryable', async () => {
   await mount();
   const openDelete = async () => { await click(row('design').querySelector('[aria-label="Actions for Sidebar layout"]')); await click(button('Delete session')); };

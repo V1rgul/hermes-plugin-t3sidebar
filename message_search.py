@@ -4,6 +4,8 @@ The trigram index covers exactly the conversation text the column needs: Hermes 
 
 Words shorter than three characters cannot use the index; they only narrow the rows the other words found, as in T3 Code.
 
+The index is exact about accents, so each word is also searched under the accented or plain spellings the conversations use ("ecran", "écran"); those count as the word itself.
+
 Typos are caught by expanding each word into nearby words of the conversation vocabulary, then searching those too; such matches rank below real ones. Hermes's own word-index vocabulary is no use here: it holds millions of terms, mostly from tool output, and takes seconds to read.
 """
 from collections import Counter
@@ -12,6 +14,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 
 # The newest hits only: a common word otherwise reads tens of thousands of rows, and old matches rank low anyway.
 CANDIDATE_LIMIT = 2000
@@ -39,6 +42,23 @@ _WORD = re.compile(r"\S+")
 _VOCABULARY_WORD = re.compile(r"[^\W\d_]\w{2,29}")
 
 
+class _Unaccented(dict):
+	"""A str.translate table filled on first use. One character for one, so a position in the folded text is a position in the original."""
+
+	def __missing__(self, code):
+		base, *marks = unicodedata.normalize("NFD", chr(code))
+		# A Korean syllable decomposes into letters, not into a letter and its accents.
+		self[code] = base if all(unicodedata.category(mark).startswith("M") for mark in marks) else chr(code)
+		return self[code]
+
+
+_UNACCENTED = _Unaccented()
+
+
+def fold(text):
+	return text if text.isascii() else text.translate(_UNACCENTED)
+
+
 def query_words(query):
 	return [word.lower() for word in _WORD.findall(query or "")]
 
@@ -47,20 +67,21 @@ def query_words(query):
 _EDGES = (r"(?<![\w/\\.]){}(?![\w/\\])", r"(?<![\w/\\.]){}", "{}")
 
 
-def _quality(text, word):
-	"""3 for a whole word, 2 for a word start, 1 for a substring, 0 when absent."""
-	escaped = re.escape(word)
+def _quality(text, *spellings):
+	"""3 for a whole word, 2 for a word start, 1 for a substring, 0 when absent; the best of the spellings."""
+	escaped = f"(?:{'|'.join(map(re.escape, spellings))})"
 	for quality, edge in zip((3, 2, 1), _EDGES):
 		if re.search(edge.format(escaped), text, re.IGNORECASE):
 			return quality
 	return 0
 
 
-def _first_occurrence(text, words):
-	for edge in _EDGES:
-		found = [match.start() for word in words if (match := re.search(edge.format(re.escape(word)), text, re.IGNORECASE))]
-		if found:
-			return min(found)
+def _first_occurrence(text, *groups):
+	for words in groups:
+		for edge in _EDGES:
+			found = [match.start() for word in words if (match := re.search(edge.format(re.escape(word)), text, re.IGNORECASE))]
+			if found:
+				return min(found)
 	return 0
 
 
@@ -78,10 +99,10 @@ def _open_spans(prefix):
 	return {"code": code, "bold": bold} if code or bold else {}
 
 
-def _window(text, words, size):
+def _window(text, words, size, near=()):
 	lines = (" ".join(line.split()) for line in text.splitlines())
 	text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-	first = _first_occurrence(text, words)
+	first = _first_occurrence(text, words, near)
 	start = max(0, first - size // 3)
 	if start and not text[start - 1].isspace():
 		# Leave room before the match even on an unbroken path.
@@ -100,11 +121,16 @@ def _window(text, words, size):
 
 
 def _expansions(words, vocabulary):
-	return {word: terms for word in dict.fromkeys(words) if (terms := expand(word, vocabulary))}
+	return {word: terms for word in dict.fromkeys(words) if (terms := [*accent_variants(word, vocabulary), *expand(word, vocabulary)])}
 
 
-def _terms(words, expansions):
-	return [*words, *(term for terms in expansions.values() for term in terms)]
+def _spellings(words, expansions):
+	"""The words with their other accentuations, then their near spellings."""
+	same, near = [*words], []
+	for word in words:
+		for term in expansions.get(word, ()):
+			(same if fold(term) == fold(word) else near).append(term)
+	return same, near
 
 
 def excerpt(connection, message_id, query, vocabulary=None):
@@ -113,7 +139,8 @@ def excerpt(connection, message_id, query, vocabulary=None):
 	if not row:
 		return None
 	words = query_words(query)
-	return _window(row[0], _terms(words, _expansions(words, vocabulary)), PASSAGE_CHARS)[0]
+	same, near = _spellings(words, _expansions(words, vocabulary))
+	return _window(row[0], same, PASSAGE_CHARS, near)[0]
 
 
 def edit_distance(a, b, limit):
@@ -146,18 +173,37 @@ def build_vocabulary(connection):
 	return by_length
 
 
+def accent_variants(word, by_length):
+	"""The other accentuations of a word of three letters or more, inside longer words too, most frequent first."""
+	if len(word) < 3 or not by_length:
+		return []
+	folded, plain, counts = fold(word), word.isascii(), Counter()
+	for length, entries in by_length.items():
+		if length < len(word):
+			continue
+		for candidate, count in entries:
+			if plain and candidate.isascii():
+				continue
+			start = fold(candidate).find(folded)
+			if start >= 0:
+				counts[candidate[start:start + len(word)]] += count
+	del counts[word]
+	return [variant for variant, _ in counts.most_common()]
+
+
 def expand(word, by_length):
-	"""Up to a few vocabulary words one typo away (two from eight letters), keeping the first letter, which typos rarely change."""
+	"""Up to a few vocabulary words one typo away (two from eight letters), keeping the first letter, which typos rarely change. Accents are no typo."""
 	limit = 2 if len(word) >= 8 else 1 if len(word) >= 4 else 0
 	if not limit or not by_length:
 		return []
-	found = []
+	found, folded = [], fold(word)
 	for length in range(len(word) - limit, len(word) + limit + 1):
 		for candidate, count in by_length.get(length, ()):
+			plain = fold(candidate)
 			# A candidate holding the word is already a substring match.
-			if candidate[0] != word[0] or word in candidate:
+			if plain[0] != folded[0] or folded in plain:
 				continue
-			distance = edit_distance(word, candidate, limit)
+			distance = edit_distance(folded, plain, limit)
 			if distance <= limit:
 				found.append((distance, -count, candidate))
 	return [candidate for _, _, candidate in sorted(found)[:EXPANSIONS_PER_WORD]]
@@ -211,10 +257,8 @@ def _match_expression(indexed, expansions):
 
 
 def _word_quality(text, word, expansions):
-	quality = _quality(text, word)
-	if quality or not any(_quality(text, term) for term in expansions.get(word, ())):
-		return quality
-	return TYPO_QUALITY
+	same, near = _spellings([word], expansions)
+	return _quality(text, *same) or (TYPO_QUALITY if near and _quality(text, *near) else 0)
 
 
 def search(connection, lineage, query, limit=50, vocabulary=None):
@@ -259,7 +303,7 @@ def search(connection, lineage, query, limit=50, vocabulary=None):
 		""", chunk)
 		meta.update((row[0], row[1:]) for row in records)
 	results = []
-	highlight = _terms(words, expansions)
+	same, near = _spellings(words, expansions)
 	for item in ranked:
 		chain = item["chain"]
 		title, _, cwd, source, last_active = meta.get(item["id"], (None,) * 5)
@@ -269,7 +313,7 @@ def search(connection, lineage, query, limit=50, vocabulary=None):
 		# Deduplicate the displayed text after ranking, so repeats neither displace older distinct excerpts nor lose their hits.
 		excerpts, seen = [], set()
 		for quality, timestamp, message_id, role, text in item["matches"]:
-			preview, first = _window(text, highlight, SNIPPET_CHARS)
+			preview, first = _window(text, same, SNIPPET_CHARS, near)
 			context = preview["text"][max(0, first - 45):first + 45].lower().replace("\n", " ")
 			if context in seen:
 				continue

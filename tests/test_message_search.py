@@ -224,6 +224,35 @@ class MessageSearch(unittest.TestCase):
 		both = self.search("tokn elastic", vocabulary)
 		self.assertEqual((both["expansions"], [r["id"] for r in both["results"]]), ({"tokn": ["token"]}, ["rotate"]))
 
+	def test_accents_are_ignored_both_ways_and_rank_as_the_word_itself(self):
+		with NativeWriter(self.db_path) as db:
+			for session, texts in {"accented": ["Mon écran reste noir", "Les écrans et l'été"], "plain": ["Un ecran externe", "encore un ecran", "un ete chaud", "cet ete"], "accented-again": ["Quel écran ?", "un été"]}.items():
+				db.create_session(session, "desktop")
+				for text in texts:
+					db.append_message(session, "user", text)
+		with closing(sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True)) as connection:
+			vocabulary = search_module.build_vocabulary(connection)
+		for query in ("ecran", "écran", "ete", "Été"):
+			found = self.search(query, vocabulary)
+			self.assertEqual({r["id"]: r["excerpts"][0]["quality"] for r in found["results"]}, {"accented": 3, "plain": 3, "accented-again": 3}, query)
+		# A typo in a word typed without its accent is still one typo.
+		near = {r["id"]: r["excerpts"][0]["quality"] for r in self.search("ecrsn", vocabulary)["results"]}
+		self.assertEqual(near, dict.fromkeys(("accented", "plain", "accented-again"), search_module.TYPO_QUALITY))
+
+	def test_korean_words_sharing_only_initial_consonants_do_not_match(self):
+		self.assertEqual(search_module.accent_variants("강남역", {3: [("국내외", 2)]}), [])
+
+	def test_the_excerpt_shows_the_match_that_ranked_it_rather_than_an_earlier_near_spelling(self):
+		with NativeWriter(self.db_path) as db:
+			db.create_session("state", "desktop")
+			db.append_message("state", "user", "Il était tard. " + "mot " * 400 + "Voici l'état du serveur.")
+		vocabulary = {4: [("état", 5)], 5: [("était", 9)]}
+		found = self.search("etat", vocabulary)["results"][0]["excerpts"][0]
+		self.assertEqual(found["quality"], 3)
+		self.assertIn("l'état du", found["text"])
+		with closing(NativeStore(self.db_path)) as store:
+			self.assertIn("l'état du", search_module.excerpt(store.connection, found["message_id"], "etat", vocabulary)["text"])
+
 	def test_an_exact_match_outranks_any_number_of_typo_matches(self):
 		vocabulary = {5: [("token", 40)]}
 		ranked = [r["id"] for r in self.search("tokn", vocabulary)["results"]]
