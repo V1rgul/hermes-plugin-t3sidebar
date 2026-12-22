@@ -212,7 +212,7 @@ class MessageSearch(unittest.TestCase):
 
 	def test_typos_find_vocabulary_words_and_rank_below_real_matches(self):
 		with closing(sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True)) as connection:
-			vocabulary = search_module.build_vocabulary(connection)
+			vocabulary = search_module.group_words(search_module.count_words(connection)[0])
 		# "elastic" is in five messages; "speed" in one only, so it is no correction target.
 		self.assertIn("elastic", {word for words in vocabulary.values() for word, _ in words})
 		self.assertNotIn("speed", {word for words in vocabulary.values() for word, _ in words})
@@ -231,7 +231,7 @@ class MessageSearch(unittest.TestCase):
 				for text in texts:
 					db.append_message(session, "user", text)
 		with closing(sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True)) as connection:
-			vocabulary = search_module.build_vocabulary(connection)
+			vocabulary = search_module.group_words(search_module.count_words(connection)[0])
 		for query in ("ecran", "écran", "ete", "Été"):
 			found = self.search(query, vocabulary)
 			self.assertEqual({r["id"]: r["excerpts"][0]["quality"] for r in found["results"]}, {"accented": 3, "plain": 3, "accented-again": 3}, query)
@@ -281,10 +281,27 @@ class MessageSearch(unittest.TestCase):
 		first, state = vocabularies.get(self.db_path)
 		self.assertEqual(state, "ready")
 		self.assertIn(7, first)
+		with NativeWriter(self.db_path) as db:
+			for _ in range(2):
+				db.append_message("old", "user", "elastic freshword")
+		counts = lambda vocabulary: {word: count for words in vocabulary.values() for word, count in words}  # noqa: E731
 		now[0] += 61
 		self.assertIs(vocabularies.get(self.db_path)[0], first, "an old vocabulary keeps serving while the next one builds")
 		settle()
-		self.assertIsNot(vocabularies.get(self.db_path)[0], first)
+		second = counts(vocabularies.get(self.db_path)[0])
+		self.assertEqual(second, {**counts(first), "freshword": 2, "elastic": counts(first)["elastic"] + 2}, "a refresh adds the new messages and counts none twice")
+
+	def test_a_vocabulary_first_built_on_an_empty_history_counts_later_words_across_refreshes(self):
+		path = Path(self.temp.name) / "empty" / "state.db"
+		path.parent.mkdir()
+		vocabularies, entry = search_module.Vocabularies(), {"words": None, "counts": search_module.Counter(), "last": 0, "built_at": None, "building": True}
+		with NativeWriter(path) as db:
+			db.create_session("only", "desktop")
+			vocabularies._build(str(path), entry)
+			for _ in range(2):
+				db.append_message("only", "user", "novelty")
+				vocabularies._build(str(path), entry)
+		self.assertEqual(entry["words"], {7: [("novelty", 2)]})
 
 	def test_a_failed_build_reports_unavailable_and_is_not_retried_by_every_poll(self):
 		missing = Path(self.temp.name) / "missing.db"

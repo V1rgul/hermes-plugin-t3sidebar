@@ -32,7 +32,7 @@ VISIBLE_MESSAGES = ("m.role IN ('user', 'assistant') AND (m.active = 1 OR m.comp
 	+ f"AND s.hidden = 0 AND s.source NOT IN ({','.join('?' * len(HIDDEN_SOURCES))}) "
 	# A delegated child can carry its parent's source; Hermes's index leaves it out by this marker, and so must a lookup by message ID.
 	"AND (CASE WHEN json_valid(s.model_config) THEN json_extract(s.model_config, '$._delegate_from') END) IS NULL")
-# Reading the conversation text takes seconds, so the vocabulary is rebuilt in the background at most this often, and only while searches happen.
+# The first build reads the whole conversation text, which takes seconds; later ones read only newer messages. Both run in the background, at most this often, and only while searches happen.
 VOCABULARY_MAX_AGE = 1800
 # A word seen in one message only is mostly a typo itself or a one-off identifier, and keeping them would multiply the vocabulary by ten.
 VOCABULARY_MIN_MESSAGES = 2
@@ -158,13 +158,19 @@ def edit_distance(a, b, limit):
 	return previous[-1]
 
 
-def build_vocabulary(connection):
-	"""Conversation words seen in enough messages, as (word, message count) grouped by length."""
+def count_words(connection, after=0):
+	"""How many visible messages past a row ID hold each word, and the last row ID read."""
 	counts = Counter()
 	# The same rows the search reads; the trigram index's own source view is missing on stores that kept Hermes's older inline full-text layout.
-	for (text,) in connection.execute(f"SELECT m.content FROM messages AS m JOIN sessions AS s ON s.id = m.session_id WHERE {VISIBLE_MESSAGES}", HIDDEN_SOURCES):
+	for row_id, text in connection.execute(f"SELECT m.id, m.content FROM messages AS m JOIN sessions AS s ON s.id = m.session_id WHERE {VISIBLE_MESSAGES} AND m.id > ?", (*HIDDEN_SOURCES, after)):
+		after = max(after, row_id)
 		if text:
 			counts.update(set(_VOCABULARY_WORD.findall(text.lower())))
+	return counts, after
+
+
+def group_words(counts):
+	"""Words seen in enough messages, as (word, message count) grouped by length."""
 	by_length = {}
 	for word, count in counts.most_common():
 		if count < VOCABULARY_MIN_MESSAGES:
@@ -221,7 +227,7 @@ class Vocabularies:
 		"""(vocabulary or None, "ready" | "building" | "unavailable"); starts a rebuild when it is missing or old."""
 		key = str(Path(path).resolve())
 		with self._lock:
-			entry = self._entries.setdefault(key, {"words": None, "built_at": None, "building": False})
+			entry = self._entries.setdefault(key, {"words": None, "counts": Counter(), "last": 0, "built_at": None, "building": False})
 			stale = entry["built_at"] is None or self._clock() - entry["built_at"] > self._max_age
 			if stale and not entry["building"]:
 				entry["building"] = True
@@ -234,9 +240,15 @@ class Vocabularies:
 		try:
 			connection = sqlite3.connect(Path(key).as_uri() + "?mode=ro", uri=True, timeout=30)
 			try:
-				words = build_vocabulary(connection)
+				counts, last = count_words(connection, entry["last"])
 			finally:
 				connection.close()
+			if entry["words"] is None:
+				# Most words of a whole history are seen once. Forgetting those keeps megabytes free; one that comes back needs two new messages to count.
+				counts = Counter({word: count for word, count in counts.items() if count >= VOCABULARY_MIN_MESSAGES})
+			entry["counts"].update(counts)
+			entry["last"] = last
+			words = group_words(entry["counts"])
 		except sqlite3.Error:
 			pass
 		with self._lock:

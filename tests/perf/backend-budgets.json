@@ -1,8 +1,8 @@
 {
 	"_comment": "Statement counts are exact upper bounds (machine-independent, primary gate). median_ms is 4x the measured median, floor 5 ms, so only catastrophic regressions trip on a noisy machine. Regenerate with tests/perf/backend_bench.py --update-budgets after reviewing a change.",
 	"generated": {
-		"at": "2026-12-22T17:12:26+0100",
-		"git": "9c34c6c-dirty",
+		"at": "2026-12-22T17:16:07+0100",
+		"git": "873dff1-dirty",
 		"samples": 15,
 		"python": "3.14.9",
 		"sqlite": "3.53.1",
@@ -12,17 +12,17 @@
 		"message_search_accents": {
 			"statements": 801,
 			"median_ms": 95.0,
-			"measured_median_ms": 23.082
+			"measured_median_ms": 23.425
 		},
 		"message_search_common": {
 			"statements": 515,
 			"median_ms": 120.0,
-			"measured_median_ms": 28.809
+			"measured_median_ms": 29.04
 		},
 		"message_search_vocabulary": {
 			"statements": 1,
-			"median_ms": 550.0,
-			"measured_median_ms": 132.29
+			"median_ms": 7.0,
+			"measured_median_ms": 1.649
 		},
 		"metadata_state": {
 			"statements": 5,
