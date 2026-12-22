@@ -6048,14 +6048,17 @@ function bodyEdges(body) {
   body.style.setProperty('--top', body.scrollTop > 1 ? '16px' : '0px');
   body.style.setProperty('--bottom', body.scrollTop + body.clientHeight < body.scrollHeight - 1 ? '16px' : '0px');
 }
-function SearchResult({ item, loaded, sidebar, highlights, open, onLinesScroll }) {
+const SearchResult = memo(function SearchResult({ item, loaded, sidebar, highlights, open, place }) {
   // A session missing from the sidebar's loaded rows is not running (runtime rows are always listed), unless the runtime itself cannot be trusted right now.
   const row = loaded ?? { ...item, key: item.root, _lineage_root_id: item.root, meta: DEFAULT_META, section: item.archived ? 'archived' : 'active', activity: seconds(item.last_active), status: sidebar?.runtimeUnknown ? 'unknown' : 'idle' };
   const active = hasAlias(row, sidebar?.activeId);
   const header = useCardHeader({ row, active, age: cardAge(row, active, sidebar?.now), hasDraft: !active && row.drafted,
     showTokens: sidebar?.showTokens ?? true, workingDetails: sidebar?.workingDetails });
   const [expanded, setExpanded] = useState(false), [menu, setMenu] = useState(null), list = useRef(null), listId = useId();
-  const excerpts = item.excerpts ?? EMPTY_ROWS;
+  // Lines past the fold are built on the first unfolding, then kept so folding can animate.
+  const [unfolded, setUnfolded] = useState(false), found = item.excerpts ?? EMPTY_ROWS;
+  const excerpts = useMemo(() => unfolded ? found : found.slice(0, VISIBLE_EXCERPTS), [found, unfolded]);
+  useLayoutEffect(() => { if (unfolded) centreLines(list.current); }, [unfolded]);
   const lines = useMemo(() => excerpts.map(excerpt => renderExcerpt(excerptSegments(excerpt.text, excerpt.open, excerpt.lead, highlights.matches), highlights)), [excerpts, highlights]);
   useEffect(() => {
     const element = list.current;
@@ -6066,7 +6069,7 @@ function SearchResult({ item, loaded, sidebar, highlights, open, onLinesScroll }
     return () => clearTimeout(timer);
   }, [expanded]);
   // Folding scrolls back first, so the five lines it keeps are the first five.
-  const toggle = () => { if (expanded) list.current?.scrollTo?.({ top: 0, behavior: reducedMotion() ? 'auto' : 'smooth' }); setExpanded(!expanded); };
+  const toggle = () => { if (expanded) list.current?.scrollTo?.({ top: 0, behavior: reducedMotion() ? 'auto' : 'smooth' }); setUnfolded(true); setExpanded(!expanded); };
   const setOpen = kind => isOpen => setMenu(current => current?.kind === kind ? { ...current, open: isOpen } : current);
   // Parking replaces the snooze trigger, so its menu would otherwise reappear on its own after Unpark.
   const isParked = row.archived !== true && parked(row.meta);
@@ -6076,15 +6079,15 @@ function SearchResult({ item, loaded, sidebar, highlights, open, onLinesScroll }
     onContextMenu: sidebar?.mutate ? event => { event.preventDefault(); setMenu({ kind: 'actions', open: true }); } : undefined },
     h('button', { type: 'button', className: 'sf-col-item', onClick: () => open(item), 'aria-current': active ? 'page' : undefined },
       h('span', { className: 'sf-open' }, header.content),
-      h('span', { ref: list, id: listId, className: 'sf-col-lines', 'data-open': expanded, style: { '--rows': Math.min(excerpts.length, expanded ? UNFOLDED_EXCERPTS : VISIBLE_EXCERPTS) }, onScroll: event => { lineEdges(event.currentTarget); onLinesScroll(); } },
+      h('span', { ref: list, id: listId, className: 'sf-col-lines', 'data-open': expanded, style: { '--rows': Math.min(found.length, expanded ? UNFOLDED_EXCERPTS : VISIBLE_EXCERPTS) }, onScroll: event => { lineEdges(event.currentTarget); place(); } },
         excerpts.map((excerpt, index) => h('span', { key: excerpt.message_id ?? index, className: 'sf-col-line', 'data-extra': index >= VISIBLE_EXCERPTS || undefined, 'data-message': excerpt.message_id },
           h('span', { className: 'sf-col-who', role: 'img', 'aria-label': excerpt.role === 'user' ? 'You' : 'Agent', title: excerpt.role === 'user' ? 'You' : 'Agent' }, icon(excerpt.role === 'user' ? 'User' : 'Bot', excerpt.role === 'user' ? '◉' : '◆')),
           h('span', { className: 'sf-col-text', 'data-window-lead': !!excerpt.lead, 'data-window-tail': !!excerpt.tail }, h('span', null, lines[index])))))),
-    excerpts.length > VISIBLE_EXCERPTS ? h('button', { type: 'button', className: 'sf-col-more', 'aria-expanded': expanded, 'aria-controls': listId, onClick: toggle },
-      h('span', { className: 'sf-col-chevron', 'aria-hidden': true }, icon('ChevronDown', '⌄')), expanded ? 'Show fewer' : `+${excerpts.length - VISIBLE_EXCERPTS} more`) : null,
+    found.length > VISIBLE_EXCERPTS ? h('button', { type: 'button', className: 'sf-col-more', 'aria-expanded': expanded, 'aria-controls': listId, onClick: toggle },
+      h('span', { className: 'sf-col-chevron', 'aria-hidden': true }, icon('ChevronDown', '⌄')), expanded ? 'Show fewer' : `+${found.length - VISIBLE_EXCERPTS} more`) : null,
     ...(sidebar?.mutate ? cardActions({ row, menu, openMenu: kind => setMenu({ kind, open: true }), setOpen,
       disabled: sidebar.disabled || row._liveOnly, scope: sidebar.scope, controller: sidebar.controller, mutate: sidebar.mutate, presetTime: sidebar.presetTime, snoozeDetail, filterProject: sidebar.filterProject, deleteSession: sidebar.deleteSession }) : EMPTY_ROWS));
-}
+});
 // The whole passage of the hovered line, beside the column: the line's own window at once, the server's wider one as soon as it arrives.
 function ExcerptTip({ id, shown, closing, highlights, tipRef, now, passage, onPointerEnter, onPointerLeave }) {
   const excerpt = shown.excerpt, user = excerpt.role === 'user', source = passage ?? excerpt;
@@ -6098,7 +6101,7 @@ function ExcerptTip({ id, shown, closing, highlights, tipRef, now, passage, onPo
 function SearchColumn({ controller }) {
   // Text pasted from macOS can hold accents as separate characters, which the server would not match.
   const query = useValue(searchColumn).query.normalize('NFC').trim(), scope = useScope(), snapshot = useValue(searchCards), client = useQueryClient();
-  const sidebar = snapshot && sameScope(snapshot.scope, scope) ? { ...snapshot, controller } : null;
+  const sidebar = useMemo(() => snapshot && sameScope(snapshot.scope, scope) ? { ...snapshot, controller } : null, [snapshot, scope, controller]);
   // Index the unfiltered shelves only while the column is mounted, not on every keystroke or clock tick.
   const classified = sidebar?.classified;
   const byAlias = useMemo(() => {
@@ -6193,7 +6196,7 @@ function SearchColumn({ controller }) {
     else deactivate();
   };
   // Beside the line's own end, over the column's scrollbar, with the pointer on the line's middle wherever the passage has to sit.
-  const place = (fresh = false) => {
+  const place = useCallback((fresh = false) => {
     const tip = tipRef.current, line = hover.current.line;
     if (!tip || !line) return;
     const r = line.getBoundingClientRect(), left = r.right + 8;
@@ -6204,7 +6207,7 @@ function SearchColumn({ controller }) {
     tip.style.top = `${top}px`;
     tip.style.setProperty('--sf-tip-arrow', `${r.top + r.height / 2 - top - 7}px`);
     if (fresh) { void tip.offsetWidth; tip.style.transition = ''; }
-  };
+  }, []);
   const wasShown = useRef(false);
   useLayoutEffect(() => {
     if (!shown) { wasShown.current = false; return; }
@@ -6239,10 +6242,10 @@ function SearchColumn({ controller }) {
     event.preventDefault();
     buttons[Math.max(0, Math.min(buttons.length - 1, next))].focus();
   };
-  const open = item => void Promise.resolve().then(() => controller.open(scope, { id: item.id })).catch(error => host.notify({ kind: 'error', message: error.message }));
+  const open = useCallback(item => void Promise.resolve().then(() => controller.open(scope, { id: item.id })).catch(error => host.notify({ kind: 'error', message: error.message })), [controller, scope]);
   const card = item => {
     const alias = [item.root, item.id, ...(item._lineage_ids || EMPTY_ROWS)].find(id => byAlias.has(id));
-    return h(SearchResult, { key: JSON.stringify([...scopeKey(scope), data.query, item.root]), item, loaded: byAlias.get(alias), sidebar, highlights, open, onLinesScroll: () => place() });
+    return h(SearchResult, { key: JSON.stringify([...scopeKey(scope), data.query, item.root]), item, loaded: byAlias.get(alias), sidebar, highlights, open, place });
   };
   const active = items.filter(item => !item.archived), archived = items.filter(item => item.archived);
   // Session menus render in portals whose events still bubble here through React, so an Escape they handle or one from outside the column's own DOM is not the column's.

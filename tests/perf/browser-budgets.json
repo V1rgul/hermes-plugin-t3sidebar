@@ -208,19 +208,19 @@
       "componentRenders": 56
     },
     "column/column:results": {
-      "ms": 224,
+      "ms": 74,
       "cardRenders": 2,
       "mounted": 57,
       "componentRenders": 481
     },
     "column/column:hover": {
-      "ms": 20,
+      "ms": 16,
       "cardRenders": 2,
       "mounted": 2,
-      "componentRenders": 482
+      "componentRenders": 9
     },
     "column/column:unfold:open": {
-      "ms": 16,
+      "ms": 18,
       "cardRenders": 2,
       "mounted": 2,
       "componentRenders": 12
@@ -232,7 +232,7 @@
       "componentRenders": 12
     },
     "column/column:clear": {
-      "ms": 29,
+      "ms": 21,
       "cardRenders": 11,
       "mounted": 11,
       "componentRenders": 101

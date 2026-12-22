@@ -163,8 +163,8 @@ test('a line is centred again when near spellings move its first highlight', asy
 	HTMLElement.prototype.getBoundingClientRect = function () { return this.closest('.sf-col-text') ? { left: before(this) * 10, width: this.textContent.length * 10 } : getBoundingClientRect.call(this); };
 	Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get() { return 200; } });
 	t.after(() => { HTMLElement.prototype.getBoundingClientRect = getBoundingClientRect; delete HTMLElement.prototype.clientWidth; });
-	let expansions = {};
-	mock.control.search = query => query === 'tokn' ? { expansions, results: [result('design', [line('a token, once typed as tokn')])] } : {};
+	let expansions = {}, extra = 0;
+	mock.control.search = query => query === 'tokn' ? { expansions, results: [result('design', Array.from({ length: 1 + extra }, (_, i) => line('a token, once typed as tokn', { message_id: i })))] } : {};
 	const panes = await setup();
 	try {
 		await type('tokn');
@@ -172,10 +172,12 @@ test('a line is centred again when near spellings move its first highlight', asy
 		await tick(200);
 		const shift = () => $('.sf-col-text > span').style.transform;
 		assert.equal(shift(), 'translateX(-150px)');
-		expansions = { tokn: ['token'] };
+		expansions = { tokn: ['token'] }; extra = 5;
 		await act(async () => { await mock.queryClient.invalidateQueries(); }); await tick();
 		assert.equal($('.sf-col-text mark').textContent, 'token');
 		assert.equal(shift(), 'translateX(55px)');
+		await act(async () => $('.sf-col-more').click());
+		assert.deepEqual(all('.sf-col-text > span').map(text => text.style.transform), Array(6).fill('translateX(55px)'), 'a line built by unfolding is centred too');
 	} finally { panes.restore(); }
 });
 
@@ -193,6 +195,7 @@ test('excerpt lines render Markdown on one line and highlight the rendered text'
 		await type('needle');
 		await mountPane('search-column', panes.live.get('search-column'), '#column');
 		await tick();
+		await act(async () => $('.sf-col-more').click());
 		const texts = all('.sf-col-text');
 		const first = texts[0];
 		assert.equal(first.querySelector('strong').textContent, 'bold needle');
@@ -289,7 +292,8 @@ test('five lines show folded; the toggle unfolds the whole list to fifteen rows,
     const opened = () => mock.calls.filter(call => call[0] === 'open').map(call => call[1]);
     assert.equal(all('.sf-col-more').length, 1, 'three lines have nothing to unfold');
     assert.equal(list().style.getPropertyValue('--rows'), '5');
-    assert.equal(list().querySelectorAll('.sf-col-line[data-extra]').length, 13);
+    const lines = () => list().querySelectorAll('.sf-col-line').length;
+    assert.equal(lines(), 5, 'the thirteen others are not built until asked for');
     assert.equal(all('.sf-col-card button button').length, 0);
     assert.equal(toggle().getAttribute('aria-expanded'), 'false');
     assert.equal(toggle().getAttribute('aria-controls'), list().id);
@@ -297,11 +301,13 @@ test('five lines show folded; the toggle unfolds the whole list to fifteen rows,
     assert.deepEqual(all('.sf-col-who').slice(0, 2).map(el => [el.getAttribute('aria-label'), el.querySelector('svg').dataset.icon]), [['You', 'User'], ['Agent', 'Bot']]);
     await act(async () => toggle().click());
     assert.equal(list().style.getPropertyValue('--rows'), '15');
+    assert.equal(lines(), 18);
     assert.equal(list().dataset.open, 'true');
     assert.match(toggle().textContent, /Show fewer$/);
     assert.deepEqual(opened(), [], 'the toggle is not the result button');
     await act(async () => toggle().click());
     assert.equal(list().style.getPropertyValue('--rows'), '5');
+    assert.equal(lines(), 18, 'folding animates over lines that are still there');
     await act(async () => toggle().click());
     await type('other');
     await tick(200);
