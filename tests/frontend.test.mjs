@@ -370,6 +370,21 @@ test('Delete verifies every lineage ID and retries lost replies under the same i
   for (const id of ['root', 'old', 'tip']) assert.ok(mock.calls.some(call => call[0] === 'rest' && call[1] === `/sessions/${id}/snapshot`));
 });
 
+test('a delete kept for retry starts over once Hermes refuses it because the session changed', async () => {
+  for (const change of [{ runtime_revision: 1 }, { runtime_generation: 1 }]) {
+    mock.reset(); controller = flow.createController(mock.ctx); const scope = flow.captureScope(), item = { id: 'design', status: 'idle' };
+    mock.control.deleteError = true;
+    await assert.rejects(controller.delete(scope, item), /fixture delete unavailable/);
+    mock.control.deleteError = false;
+    Object.assign(mock.control.rows.find(row => row.id === 'design'), change);
+    await assert.rejects(controller.delete(scope, item), /session changed, so it was not deleted/);
+    assert.ok(mock.control.rows.some(row => row.id === 'design'));
+    await controller.delete(scope, item);
+    assert.equal(mock.control.rows.some(row => row.id === 'design'), false);
+    controller.dispose();
+  }
+});
+
 test('Delete refuses busy or unsaved cards and catches work starting before confirmation', async () => {
   controller = flow.createController(mock.ctx); const scope = flow.captureScope();
   for (const item of [{ id: 'design', status: 'working' }, { id: 'design', status: 'unknown' }, { id: 'design', status: 'idle', _liveOnly: true }]) await assert.rejects(controller.delete(scope, item), /idle|unsaved/i);

@@ -666,12 +666,17 @@ export function verifyAction(state, id, payload) {
 // A poll overtaken by a write must retry rather than republish pre-write data.
 class SupersededRead extends Error {}
 class WriterBusy extends Error {}
+// The transport puts the HTTP status and raw body in the error message, which Electron may wrap.
+function conflictDetail(error) {
+  const body = /(?:^|error:\s*)409:\s*(\{.*\})\s*$/is.exec(String(error?.message ?? error))?.[1];
+  try { return body && JSON.parse(body).detail; } catch (_) { return undefined; }
+}
 const retrySuperseded = (failures, error) => error instanceof SupersededRead && failures < 6;
 const retrySupersededDelay = failures => Math.min(250 * 2 ** failures, 4000);
 // Desktop coalesces identical GETs even across plugin reloads. Share only completion signals, never listing contents, for as long as those requests are pending.
 const legacyHeads = Symbol.for('hermes-t3sidebar.pendingLegacyHeads');
 export function createController(ctx, client = queryClient, env = { capture: captureScope, host }) {
-  let disposed = false, writing = false, generation = 0;
+  let disposed = false, writing = false, marking = null, generation = 0;
   let pendingRoutes = null, archiveHead = null;
   const listingHeads = new Map();
   const foreground = sdk.atom(true);
@@ -810,6 +815,18 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   function check(scope) { if (disposed || !sameScope(scope, env.capture())) throw new Error('Source/profile changed; refresh before trying again.'); }
   async function fenced(scope, fn) { check(scope); const result = await fn(); check(scope); return result; }
+  // Opening a card acknowledges its marker by itself, so the person's next action waits for that write instead of failing on it.
+  async function claimWriter(scope, marker = false) {
+    if (!marker) while (marking) await marking.promise;
+    check(scope);
+    if (writing) throw new WriterBusy('Another hermes-t3sidebar change is still saving.');
+    writing = true; generation++;
+    if (marker) marking = Promise.withResolvers();
+  }
+  function releaseWriter() {
+    writing = false;
+    marking?.resolve(); marking = null;
+  }
   async function discoverRoutes(scope) {
     if (env.routes) return env.routes();
     // Narrow before Electron enumerates sources. A cold Webapp only knows cached profile names until the unfiltered call refreshes them.
@@ -1127,9 +1144,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       return validState(value);
     },
     async mutate(scope, id, payload, stillReading) {
-      check(scope);
-      if (writing) throw new WriterBusy('Another hermes-t3sidebar change is still saving.');
-      writing = true; generation++;
+      await claimWriter(scope, payload.action === 'ack_wake' || payload.action === 'ack_done');
       const key = [...scopeKey(scope), 'metadata'];
       const native = payload.action === 'archive' || payload.action === 'unarchive';
       // Verification always needs a fresh GET. Don't ask the writer to build that same snapshot while it holds the lock.
@@ -1163,11 +1178,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         }
         try { await postMetadata(payload, client.getQueryData?.(key)); }
         catch (error) {
-          // The transport puts the HTTP status and raw body in the error message, which Electron may wrap.
-          const body = /(?:^|error:\s*)409:\s*(\{.*\})\s*$/is.exec(String(error?.message ?? error))?.[1];
-          let detail;
-          try { detail = body && JSON.parse(body).detail; } catch (_) {  }
-          if (['pin', 'snooze', 'park'].includes(payload.action) && detail === 'native_session_archived') throw new Error('Unarchive this session before pinning, snoozing or parking it.');
+          if (['pin', 'snooze', 'park'].includes(payload.action) && conflictDetail(error) === 'native_session_archived') throw new Error('Unarchive this session before pinning, snoozing or parking it.');
           throw error;
         }
         const value = verifyAction(validState(await fenced(scope, () => ctx.rest('/state'))), id, payload);
@@ -1176,7 +1187,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         confirmed = true;
         return value;
       } finally {
-        writing = false;
+        releaseWriter();
         if (!disposed && sameScope(scope, env.capture())) {
           if (native) client.removeQueries({ predicate: query => sameScope({ connectionId: query.queryKey[1], profile: query.queryKey[2], epoch: query.queryKey[3] }, scope) && query.queryKey[0] === 'hermes-t3sidebar' && query.queryKey[4] === 'page' });
           if (native || !confirmed) refresh(scope, { queryKey: native ? scopeKey(scope) : key, exact: !native });
@@ -1187,8 +1198,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       check(scope);
       const title = input.trim();
       if (!title) throw new Error('Enter a non-empty session title.');
-      if (writing) throw new WriterBusy('Another hermes-t3sidebar change is still saving.');
-      writing = true; generation++;
+      await claimWriter(scope);
       try {
         const route = await routeFor(scope);
         const ids = new Set(aliases(row));
@@ -1201,7 +1211,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         updateRows(scope, ids, { title: saved.title });
         return saved.title;
       } finally {
-        writing = false;
+        releaseWriter();
         if (!disposed && sameScope(scope, env.capture())) {
           client.removeQueries({ queryKey: [...scopeKey(scope), 'page'] });
           refresh(scope, { queryKey: scopeKey(scope) });
@@ -1380,27 +1390,31 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     },
     async delete(scope, row) {
       check(scope);
-      if (writing) throw new WriterBusy('Another hermes-t3sidebar change is still saving.');
       if (row.status !== 'idle') throw new Error('Delete requires confirmed idle status; no agent will be stopped automatically.');
       if (row._liveOnly) throw new Error('This unsaved session has no stored history to delete. Use the native session controls to close it.');
       const id = durableId(row), requestKey = JSON.stringify([...scopeKey(scope), id]);
-      writing = true; generation++;
+      const route = await routeFor(scope);
+      let payload = deleteRequests.get(requestKey);
+      if (!payload) {
+        // Read before waiting for the writer, so Hermes refuses the delete if the session gains messages meanwhile.
+        const before = await deleteSnapshot(scope, route, id);
+        if (before.exists) payload = { request_id: globalThis.crypto.randomUUID(), expected_revision: before.runtime_revision, expected_generation: before.runtime_generation };
+      }
+      await claimWriter(scope);
       try {
-        const route = await routeFor(scope);
+        if (payload) deleteRequests.set(requestKey, payload);
         await client.cancelQueries({ queryKey: scopeKey(scope) }); check(scope);
-        let payload = deleteRequests.get(requestKey);
-        if (!payload) {
-          const before = await deleteSnapshot(scope, route, id);
-          if (before.exists) {
-            payload = { request_id: globalThis.crypto.randomUUID(), expected_revision: before.runtime_revision,
-              expected_generation: before.runtime_generation };
-            deleteRequests.set(requestKey, payload);
-          }
-        }
         let deletedIds = [id];
         if (payload) {
           // A timeout may hide a successful delete; retry with the same request ID and fences.
-          const result = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/delete`, { method: 'POST', body: payload }));
+          let result;
+          try { result = await fenced(scope, () => ctx.rest(`/sessions/${encodeURIComponent(id)}/delete`, { method: 'POST', body: payload })); }
+          catch (error) {
+            // Hermes answers a retry of a committed delete from its receipt before it checks these fences, so this refusal proves nothing was deleted; keeping the request would fail every later try.
+            if (!['revision_conflict', 'stale_generation'].includes(conflictDetail(error))) throw error;
+            deleteRequests.delete(requestKey);
+            throw new Error('This session changed, so it was not deleted. Try again to delete its current version.');
+          }
           if (result?.ok !== true || result.profile !== servedProfile(scope, route) || result.session_id !== id || result.request_id !== payload.request_id || result.operation !== 'delete' || result.verified_absent !== true ||
             typeof result.already_absent !== 'boolean' || (!result.already_absent && (result.revision !== payload.expected_revision + 1 || result.execution_generation !== payload.expected_generation)) ||
             !Array.isArray(result.deleted_ids) || !result.deleted_ids.includes(id) ||
@@ -1428,7 +1442,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         }
         deleteRequests.delete(requestKey);
       } finally {
-        writing = false;
+        releaseWriter();
         if (!disposed && sameScope(scope, env.capture())) {
           client.removeQueries({ queryKey: [...scopeKey(scope), 'page'] });
           refresh(scope, { queryKey: scopeKey(scope) });
@@ -1439,8 +1453,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       check(scope);
       if (row.status !== 'idle' || row._liveOnly) throw new Error('Moving requires a stored session with confirmed idle status.');
       if (!project?.path || project.isNoProject) throw new Error('Choose a project folder.');
-      if (writing) throw new WriterBusy('Another hermes-t3sidebar change is still saving.');
-      writing = true; generation++;
+      await claimWriter(scope);
       try {
         // Native workspace.move changes only one segment, so target the resumed tip rather than the lineage root.
         const route = await routeFor(scope), id = row.resolved_id || row.id;
@@ -1467,7 +1480,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         }
         updateRows(scope, new Set(aliases(row)), { cwd: saved.cwd, git_branch: saved.git_branch, git_repo_root: saved.git_repo_root, project: saved.project });
       } finally {
-        writing = false;
+        releaseWriter();
         if (!disposed && sameScope(scope, env.capture())) {
           client.removeQueries({ queryKey: [...scopeKey(scope), 'page'] });
           refresh(scope, { queryKey: scopeKey(scope) });
@@ -1496,9 +1509,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         if (typeof patch.name !== 'string' || !patch.name.trim()) throw new Error('Enter a non-empty project name.');
         expected.name = patch.name.trim();
       }
-      if (writing) throw new WriterBusy('Another hermes-t3sidebar change is still saving.');
+      await claimWriter(scope);
       const interrupted = client.getQueryCache().findAll({ queryKey: scopeKey(scope), type: 'active', fetchStatus: 'fetching' }).map(query => query.queryKey);
-      writing = true; generation++;
       let dispatched = false, confirmed = false, adopted = false;
       try {
         const route = await routeFor(scope);
@@ -1544,7 +1556,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         confirmed = true;
         return saved;
       } finally {
-        writing = false;
+        releaseWriter();
         if (!disposed && sameScope(scope, env.capture())) {
           if (dispatched && (!confirmed || adopted)) {
             client.removeQueries({ queryKey: [...scopeKey(scope), 'page'] });
@@ -1596,8 +1608,13 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       }
       // An open may resolve before selection, or front a different owner's same-ID tile. The focused-row effect handles delayed selection.
       const selected = () => reading(scope, row);
-      if (row.meta?.woke_at && selected()) await this.ackWake(scope, row, selected);
-      if (row.completion?.done_token && selected()) await this.ackDone(scope, row, selected);
+      try {
+        if (row.meta?.woke_at && selected()) await this.ackWake(scope, row, selected);
+        if (row.completion?.done_token && selected()) await this.ackDone(scope, row, selected);
+      } catch (error) {
+        // The person's own change took the writer; the focused-row effect acknowledges the marker on the next metadata refresh.
+        if (!(error instanceof WriterBusy)) throw error;
+      }
       check(scope); refresh(scope, { queryKey: [...scopeKey(scope), 'sessions'] });
     },
     projects: scope => projectsFor(scope),

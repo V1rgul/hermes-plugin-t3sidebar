@@ -658,16 +658,38 @@ class StandaloneRuntime(unittest.TestCase):
 								native_server._sessions_lock.release()
 					finally:
 						release.set()
+					row = future.result(timeout=30)["sessions"][0]
 					if seam == "mapper":
-						with self.assertRaises(backend.HTTPException) as exc:
-							future.result(timeout=30)
-						self.assertEqual(exc.exception.status_code, 503)
+						# Nothing was published from the replaced session, so the read starts over.
+						self.assertEqual(row["cwd"], "/replacement")
 					else:
-						row = future.result(timeout=30)["sessions"][0]
 						self.assertIsNone(row["project"])
 						self.assertIsNone(row["provider"])
 						self.assertIsNone(row["cwd"])
 					self.assertTrue(returned.is_set())
+
+	def test_a_session_closing_during_the_read_leaves_the_others_readable(self):
+		mapper = native_server._session_live_item
+		self.registry["closing"] = self.session("closing", None)
+		def closes(sid, session, current):
+			if sid == "closing":
+				self.registry.pop(sid)
+			return mapper(sid, session, current)
+		with patch.object(native_server, "_session_live_item", closes):
+			response = self.client.get("/runtime")
+		self.assertEqual(response.status_code, 200, response.text)
+		self.assertEqual([row["id"] for row in response.json()["sessions"]], ["runtime-a"])
+
+	def test_a_session_that_never_settles_stays_unavailable_instead_of_looping(self):
+		mapper, reads = native_server._session_live_item, []
+		def changes(sid, session, current):
+			reads.append(sid)
+			session["cwd"] = f"/moved-{len(reads)}"
+			return mapper(sid, session, current)
+		with patch.object(native_server, "_session_live_item", changes):
+			response = self.client.get("/runtime")
+		self.assertEqual((response.status_code, response.json()["detail"]), (503, "standalone_snapshot_changed"))
+		self.assertEqual(len(reads), 3)
 
 	def test_missing_loaded_server_does_not_import_or_infer_idle(self):
 		with patch.dict(sys.modules, {"tui_gateway.server": None}), patch.object(legacy, "_own_profile_read") as read:

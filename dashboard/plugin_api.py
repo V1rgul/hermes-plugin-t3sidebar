@@ -768,8 +768,15 @@ def standalone_runtime(request, profile, actor):
 
 	scoped_server = SimpleNamespace(_profile_home=profile_home, _launch_home=server._launch_home,
 		_sessions_lock=server._sessions_lock, _sessions=server._sessions, _session_live_item=live_item)
-	snapshot = _own_profile_read(scoped_server, {"jsonrpc": "2.0", "id": "hermes-t3sidebar-runtime",
-		"method": "session.active_list", "params": {"profile": profile}}, str(home))
+	# One chat closing or switching model mid-read would otherwise hide the status of every session until the next poll.
+	for retry in (True, True, False):
+		try:
+			snapshot = _own_profile_read(scoped_server, {"jsonrpc": "2.0", "id": "hermes-t3sidebar-runtime",
+				"method": "session.active_list", "params": {"profile": profile}}, str(home))
+			break
+		except HTTPException as exc:
+			if not retry or exc.detail != "standalone_snapshot_changed":
+				raise
 	if "error" in snapshot:
 		raise HTTPException(503, "standalone_profile_unavailable")
 	rows = snapshot["result"]["sessions"]
