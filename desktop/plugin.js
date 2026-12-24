@@ -3350,7 +3350,8 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const runtime = useQuery({ ...opts, queryKey: [...key, 'runtime'], queryFn: () => controller.runtime(scope) });
   const metadata = useQuery({ ...opts, queryKey: [...key, 'metadata'], queryFn: () => controller.metadata(scope), enabled: !mutation.isPending });
   const expanded = useQuery({ ...opts, staleTime: Infinity, refetchInterval: false, queryKey: [...key, 'expanded'], enabled: limit > 0, queryFn: () => controller.expanded(scope, limit) });
-  const archives = useQuery({ ...opts, queryKey: [...key, 'archives'], queryFn: () => controller.archives(scope, archiveLimit) });
+  // Gateway events refresh archives at once; the poll only catches changes made outside the gateway, or recovers from a failed read.
+  const archives = useQuery({ ...opts, refetchInterval: query => query.state.status === 'success' ? 30000 : 5000, queryKey: [...key, 'archives'], queryFn: () => controller.archives(scope, archiveLimit) });
   // Wait for every initial feed before animating, or late runtime and metadata responses will animate artificial shelf moves.
   const loaded = [sessions, runtime, metadata, archives].every(query => query.data !== undefined || query.isError);
   const [settled, setSettled] = useState(false);
@@ -6327,8 +6328,10 @@ export default {
         if (disposed || pending !== work) return;
         pending = null;
         if (!sameScope(scope, captureScope())) return;
-        const resources = work.history ? [...ROW_FEEDS, 'metadata', 'stats'] : ['runtime'];
-        return queryClient.invalidateQueries({ queryKey: scopeKey(scope), predicate: query => resources.includes(query.queryKey[4]), refetchType: 'active' }, { cancelRefetch: false });
+        const refetch = (resources, cancelRefetch) => queryClient.invalidateQueries({ queryKey: scopeKey(scope), predicate: query => resources.includes(query.queryKey[4]), refetchType: 'active' }, { cancelRefetch });
+        if (!work.history) return refetch(['runtime'], false);
+        // An archives read in flight can predate this event, and its next poll is too far away to correct it: restart it.
+        return Promise.all([refetch([...ROW_FEEDS.filter(feed => feed !== 'archives'), 'metadata', 'stats'], false), refetch(['archives'], true)]);
       }).catch(() => { /* The pane handles errors stored by TanStack Query. */ });
     });
     ctx.onDispose(() => { disposed = true; pending = null; sound.dispose(); controller.dispose(); disposeEvent(); for (const root of ['hermes-t3sidebar', 'hermes-t3sidebar-drafts', 'hermes-t3sidebar-draft-sync', 'hermes-t3sidebar-preferences', 'hermes-t3sidebar-settings', USAGE_ROOT]) { void queryClient.cancelQueries({ queryKey: [root] }); queryClient.removeQueries({ queryKey: [root] }); } });

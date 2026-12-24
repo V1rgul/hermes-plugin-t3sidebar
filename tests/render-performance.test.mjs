@@ -282,11 +282,25 @@ test('separate lifecycle bursts reuse an in-flight runtime request rather than c
   } finally { unsubscribe(); }
 });
 
+test('an archive event restarts an archives read already in flight, which may predate it', async () => {
+  plugin.register(mock.ctx);
+  const queryKey = [...flow.scopeKey(flow.captureScope()), 'archives'], replies = [];
+  mock.queryClient.setQueryData(queryKey, 'loaded');
+  const observer = new QueryObserver(mock.queryClient, { queryKey, staleTime: Infinity, gcTime: Infinity, queryFn: () => new Promise(resolve => { replies.push(resolve); }) });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    for (const type of ['session.archived', 'session.unarchived']) { mock.control.listener({ type }); await tick(); }
+    assert.equal(replies.length, 2);
+    replies[1]('after both events'); replies[0]('before the second'); await tick();
+    assert.equal(observer.getCurrentResult().data, 'after both events');
+  } finally { unsubscribe(); }
+});
+
 test('storage/title/archive/delete/completion events refresh rich history/pages but never projects or drafts', async () => {
   plugin.register(mock.ctx);
   const resources = observeResources();
   try {
-    for (const event of [{ type: 'sessions.changed' }, { type: 'session.title' }, { type: 'session.archived' }, { type: 'session.deleted' }, { type: 'message.complete' }, { type: 'session.updated', payload: { operation: 'workspace' } }]) {
+    for (const event of [{ type: 'sessions.changed' }, { type: 'session.title' }, { type: 'session.archived' }, { type: 'session.unarchived' }, { type: 'session.deleted' }, { type: 'message.complete' }, { type: 'session.updated', payload: { operation: 'workspace' } }]) {
       for (const key of Object.keys(resources.reads)) resources.reads[key] = 0;
       mock.control.listener({ type: 'subagent.complete' });
       mock.control.listener(event);
