@@ -43,6 +43,7 @@ const draftFits = text => text.length <= DRAFT_TEXT_LIMIT || [...text].length <=
 export const draftSyncKey = scope => ['hermes-t3sidebar-draft-sync', scope.connectionId, scope.profile, scope.epoch];
 const ARCHIVE_TAIL_STALE_MS = 30000;
 const HISTORY_PAGE_GC_MS = 300000;
+const ROUTE_REUSE_MS = 30000;
 const DELETE_VERIFY_CHUNK = 8;
 const tokenFormatter = Intl.NumberFormat('en', { useGrouping: false, maximumFractionDigits: 0 });
 const millionTokenFormatter = Intl.NumberFormat('en', { useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -679,7 +680,7 @@ const retrySupersededDelay = failures => Math.min(250 * 2 ** failures, 4000);
 const legacyHeads = Symbol.for('hermes-t3sidebar.pendingLegacyHeads');
 export function createController(ctx, client = queryClient, env = { capture: captureScope, host }) {
   let disposed = false, writing = false, marking = null, generation = 0;
-  let pendingRoutes = null, archiveHead = null;
+  let pendingRoutes = null, readRoute = null, archiveHead = null;
   const listingHeads = new Map();
   const foreground = sdk.atom(true);
   const wakeAcks = new Map(), doneAcks = new Map(), deleteRequests = new Map(), draftStates = new Map();
@@ -850,16 +851,29 @@ export function createController(ctx, client = queryClient, env = { capture: cap
   }
   async function routeFor(scope) {
     check(scope);
-    // Reuse only in-flight work, not settled authority.
+    // Actions reuse only in-flight work, not settled authority: a write must go where the route points now. Polled reads go through readRouteFor instead.
     if (!pendingRoutes || !sameScope(pendingRoutes.scope, scope)) pendingRoutes = { scope: { ...scope }, work: discoverRoutes(scope) };
     const pending = pendingRoutes;
     try { return currentRoute(scope, await fenced(scope, () => pending.work)); }
     finally { if (pendingRoutes === pending) pendingRoutes = null; }
   }
-  // The list and archive-head GETs can overlap discovery: the route only validates the response, and read tickets discard replies overtaken by a write.
+  // Each discovery makes Desktop contact its connections, too costly for every poll. A read only uses the route to check who answered, so a recent one is enough until a read fails.
+  async function readRouteFor(scope) {
+    check(scope);
+    if (readRoute && sameScope(readRoute.scope, scope) && Date.now() - readRoute.at < ROUTE_REUSE_MS) return readRoute.route;
+    const route = await routeFor(scope);
+    if (route) readRoute = { scope: { ...scope }, route, at: Date.now() };
+    return route;
+  }
+  // A superseded read is refused by a local fence, which says nothing about the route.
+  const polled = read => async (...args) => {
+    try { return await read(...args); }
+    catch (error) { if (!(error instanceof SupersededRead)) readRoute = null; throw error; }
+  };
+  // The polled GETs can overlap discovery: the route only validates the response, and read tickets discard replies overtaken by a write.
   // Check scope again at handoff: a response that arrives before discovery can become stale while waiting.
   async function withRoute(scope, request) {
-    const discovery = routeFor(scope);
+    const discovery = readRouteFor(scope);
     const answer = handOver(scope, request());
     const route = await discovery;
     return [route, await answer];
@@ -968,6 +982,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       return value;
     }];
   }
+  const ticketedRead = polled(async (scope, path) => {
+    const ticket = generation;
+    readTicket(scope, ticket);
+    const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(path)));
+    const value = qualified(answer(), scope, route);
+    readTicket(scope, ticket);
+    return value;
+  });
   async function searchMessages(scope, query) {
     const value = await fenced(scope, () => ctx.rest(`/search?q=${encodeURIComponent(query)}`));
     if (value?.query !== query || !Array.isArray(value?.results)) throw new Error('Invalid message search response.');
@@ -1029,7 +1051,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     }
   }
   return {
-    dispose() { disposed = true; generation++; pendingRoutes = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); }, check,
+    dispose() { disposed = true; generation++; pendingRoutes = null; readRoute = null; archiveHead = null; listingHeads.clear(); deleteRequests.clear(); doneAcks.clear(); }, check,
     foreground, reading, searchMessages, searchExcerpt,
     async hasDraft(scope, row) {
       check(scope);
@@ -1062,7 +1084,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       }
       return text ? text.replace(/\s+/g, ' ').trim().slice(0, DRAFT_PREVIEW_LENGTH) : null;
     },
-    async list(scope) {
+    list: polled(async scope => {
       const ticket = generation;
       readTicket(scope, ticket);
       const [route, answer] = await listingHead(scope, ticket, 'sessions', HISTORY_PAGE_SIZE);
@@ -1072,12 +1094,13 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       } catch (error) {
         readTicket(scope, ticket);
         if (error instanceof SupersededRead) throw error;
+        readRoute = null;
         const value = await fenced(scope, () => env.host.listPersistedSessions(route, { profile: servedProfile(scope, route), limit: HISTORY_PAGE_SIZE }));
         readTicket(scope, ticket);
         return { ...value, capped: true, companionError: error.message };
       }
-    },
-    async archives(scope, pages = 0) {
+    }),
+    archives: polled(async (scope, pages = 0) => {
       const ticket = generation;
       readTicket(scope, ticket);
       const request = (offset, limit) => fenced(scope, () => ctx.rest(`/archives?offset=${offset}&limit=${limit}`));
@@ -1108,25 +1131,14 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         sessions.push(...value.sessions); has_more = value.has_more;
       }
       return { sessions, has_more };
-    },
-    async cards(scope, ids) {
-      const ticket = generation;
-      readTicket(scope, ticket);
-      const query = ids.map(id => `id=${encodeURIComponent(id)}`).join('&');
-      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/cards?${query}`)));
-      const value = qualified(answer(), scope, route);
-      readTicket(scope, ticket);
-      return value;
-    },
-    async runtime(scope) {
-      const route = await routeFor(scope);
-      return qualified(await fenced(scope, () => ctx.rest('/runtime')), scope, route);
-    },
-    async expanded(scope, pages) {
+    }),
+    cards: (scope, ids) => ticketedRead(scope, `/cards?${ids.map(id => `id=${encodeURIComponent(id)}`).join('&')}`),
+    runtime: scope => ticketedRead(scope, '/runtime'),
+    expanded: polled(async (scope, pages) => {
       const ticket = generation;
       readTicket(scope, ticket);
       // React Query can share an in-flight fetch or cached error beyond the caller that checked the route.
-      const route = await routeFor(scope), sessions = [];
+      const route = await readRouteFor(scope), sessions = [];
       readTicket(scope, ticket);
       let has_more = true;
       for (let page = 1; page <= pages && has_more; page++) {
@@ -1137,7 +1149,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         sessions.push(...value.sessions); has_more = value.has_more;
       }
       return { sessions, has_more };
-    },
+    }),
     async metadata(scope) {
       if (writing) throw new SupersededRead('hermes-t3sidebar is saving a change.');
       const ticket = generation;
@@ -1594,7 +1606,8 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     },
     async open(scope, row) {
       if (row._draftOnly) {
-        // A follow-up can belong to history outside both paginated lists. Only a successful exact miss permits recreation.
+        // A follow-up can belong to history outside both paginated lists. Only a successful exact miss permits recreation, on a route discovered for this action.
+        readRoute = null;
         const { sessions } = await this.cards(scope, [row.id]);
         if (!sessions.length) return this.openDraft(scope, row);
         if (sessions.length !== 1 || !hasAlias(sessions[0], row.id)) throw new Error('Could not confirm the original conversation. The draft stays saved.');

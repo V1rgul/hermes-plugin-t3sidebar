@@ -283,10 +283,10 @@ for (const [boundary, leave] of [['a source switch', () => mock.switchScope()], 
 // Only reads with a ticket can start before route discovery and still reject replies overtaken by a write.
 const ROUTED_READS = {
   list: (c, scope) => c.list(scope),
-  archives: (c, scope) => c.archives(scope)
+  archives: (c, scope) => c.archives(scope),
+  runtime: (c, scope) => c.runtime(scope)
 };
 const SEQUENTIAL_READS = {
-  runtime: (c, scope) => c.runtime(scope),
   stats: (c, scope) => c.stats(scope, { id: 'design' }),
   projectHome: (c, scope) => c.projectHome(scope)
 };
@@ -374,7 +374,7 @@ test('a runtime, stats or Home read whose scope is switched or disposed just aft
     let release;
     const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }) });
     const queryKey = [...scopeKey(f.scope), name];
-    const operation = track(f.client.fetchQuery({ queryKey, queryFn: () => SEQUENTIAL_READS[name](f.controller, f.scope) }));
+    const operation = track(f.client.fetchQuery({ queryKey, queryFn: () => ({ ...ROUTED_READS, ...SEQUENTIAL_READS })[name](f.controller, f.scope) }));
     await turn();
     release([{ ...f.scope }]);
     await Promise.resolve(); await Promise.resolve();
@@ -385,12 +385,12 @@ test('a runtime, stats or Home read whose scope is switched or disposed just aft
   });
 });
 
-test('runtime, stats and Home send their GET only once their route is known, so a write made during discovery is in their answer', async t => {
-  const answer = { runtime: version => ({ profile: 'default', sessions: [{ status: version }] }), stats: version => ({ profile: 'default', id: 'design', messages: version === 'old' ? 1 : 2 }),
+test('stats and Home send their GET only once their route is known, so a write made during discovery is in their answer', async t => {
+  const answer = { stats: version => ({ profile: 'default', id: 'design', messages: version === 'old' ? 1 : 2 }),
     projectHome: version => ({ profile: 'default', home: version }) };
-  const outcome = { runtime: value => value.sessions[0].status, stats: value => value.messages === 1 ? 'old' : 'new', projectHome: value => value };
-  const path = { runtime: '/runtime', stats: '/sessions/design/stats', projectHome: '/environment' };
-  for (const name of ['runtime', 'stats', 'projectHome']) for (const discovery of ['succeeds', 'fails']) await t.test(`${name}, discovery ${discovery}`, async t => {
+  const outcome = { stats: value => value.messages === 1 ? 'old' : 'new', projectHome: value => value };
+  const path = { stats: '/sessions/design/stats', projectHome: '/environment' };
+  for (const name of ['stats', 'projectHome']) for (const discovery of ['succeeds', 'fails']) await t.test(`${name}, discovery ${discovery}`, async t => {
     let settle, version = 'old', gets = 0;
     const f = readFixture(t, { routes: () => new Promise((resolve, reject) => { settle = discovery === 'succeeds' ? resolve : reject; }), rest: async (requested, options) => {
       if (requested !== path[name]) return mock.ctx.rest(requested, options);
@@ -411,6 +411,108 @@ test('runtime, stats and Home send their GET only once their route is known, so 
     assert.equal(outcome[name](operation.value), 'new', 'the answer includes the write');
     assert.equal(gets, 1, 'exactly one GET, sent once the route is known');
   });
+});
+
+const POLLED_READS = { ...ROUTED_READS, cards: (c, scope) => c.cards(scope, ['design']), expanded: (c, scope) => c.expanded(scope, 1) };
+
+test('polled reads reuse a route for 30 s, while every action still discovers its own', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let discoveries = 0;
+  const f = routedFixture(t, () => { discoveries++; return mock.host.profileRoutes(); });
+  for (const read of Object.values(POLLED_READS)) await read(f.controller, f.scope);
+  assert.equal(discoveries, 1, 'one discovery serves every feed');
+  t.mock.timers.tick(29_999);
+  await f.controller.runtime(f.scope);
+  assert.equal(discoveries, 1, 'still the same route just before it expires');
+  const actions = {
+    newChat: () => f.controller.newChat(f.scope),
+    archive: () => f.controller.mutate(f.scope, 'design', { action: 'archive' }),
+    rename: () => f.controller.rename(f.scope, { id: 'design' }, 'New title'),
+    'open draft': () => f.controller.open(f.scope, { id: 'design', _draftOnly: true })
+  };
+  for (const [name, act] of Object.entries(actions)) {
+    await f.controller.runtime(f.scope);
+    const before = discoveries;
+    await act();
+    assert.equal(discoveries, before + 1, `${name} must not use the route remembered for reads`);
+  }
+  await f.controller.runtime(f.scope);
+  const before = discoveries;
+  t.mock.timers.tick(30_000);
+  await f.controller.runtime(f.scope);
+  assert.equal(discoveries, before + 1, 'an expired route is discovered again');
+});
+
+test('a remembered route is dropped by a new activation of the same source', async t => {
+  let discoveries = 0;
+  const f = routedFixture(t, () => { discoveries++; return mock.host.profileRoutes(); });
+  await f.controller.runtime(f.scope);
+  mock.switchScope(); mock.switchScope('source-a');
+  await f.controller.runtime(captureScope());
+  assert.equal(discoveries, 2);
+});
+
+test('a polled read that fails, or is answered for another profile, makes the next poll discover its route again', async t => {
+  for (const [name, read] of Object.entries(POLLED_READS)) for (const fault of ['failure', 'foreign answer']) await t.test(`${name}, ${fault}`, async t => {
+    let discoveries = 0, broken = false;
+    const f = readFixture(t, { routes: () => { discoveries++; return mock.host.profileRoutes(); }, rest: async (path, options) => {
+      if (broken && fault === 'failure') throw new Error('fixture GET failed');
+      const value = await mock.ctx.rest(path, options);
+      return broken ? { ...value, profile: 'other' } : value;
+    } });
+    await f.controller.runtime(f.scope);
+    broken = true;
+    const failed = track(read(f.controller, f.scope)); await failed.done;
+    if (name === 'list') assert.equal(failed.value.capped, true, 'the native listing stands in');
+    else assert.ok(failed.error);
+    assert.equal(discoveries, 1);
+    broken = false;
+    await f.controller.runtime(f.scope);
+    assert.equal(discoveries, 2);
+  });
+});
+
+test('a listing whose remembered route has become invalid recovers on the next poll', async t => {
+  let target = 'default';
+  const f = readFixture(t, {
+    routes: async () => [{ ...(await mock.host.profileRoutes())[0], targetProfile: target }],
+    rest: async (path, options) => ({ ...await mock.ctx.rest(path, options), profile: target })
+  });
+  t.mock.method(mock.host, 'listPersistedSessions', async route => { throw new Error(`no profile behind ${route.targetProfile}`); });
+  await f.controller.list(f.scope);
+  target = 'moved';
+  await assert.rejects(f.controller.list(f.scope), /no profile behind default/);
+  assert.equal((await f.controller.list(f.scope)).profile, 'moved');
+});
+
+test('a read superseded by a write keeps the remembered route', async t => {
+  const answer = gate(); let discoveries = 0, held = false;
+  t.after(answer.release);
+  const f = readFixture(t, { routes: () => { discoveries++; return mock.host.profileRoutes(); }, rest: async (path, options) => {
+    const value = await mock.ctx.rest(path, options);
+    if (held && path === '/runtime') await answer.wait();
+    return value;
+  } });
+  await f.controller.runtime(f.scope);
+  held = true;
+  const overtaken = track(f.controller.runtime(f.scope));
+  await answer.started;
+  await f.controller.mutate(f.scope, 'design', { action: 'unpin' });
+  answer.release(); await overtaken.done;
+  assert.match(overtaken.error?.message || '', /Superseded/, 'runtime refuses an answer overtaken by a write');
+  await f.controller.runtime(f.scope);
+  assert.equal(discoveries, 1);
+});
+
+test('a discovery that finds no route for the source is not remembered', async t => {
+  let discoveries = 0;
+  const f = routedFixture(t, async () => { discoveries++; return []; });
+  await assert.rejects(f.controller.runtime(f.scope), /route is unavailable/);
+  await assert.rejects(f.controller.runtime(f.scope), /route is unavailable/);
+  mock.switchScope(null);
+  const unowned = captureScope();
+  await f.controller.runtime(unowned); await f.controller.runtime(unowned);
+  assert.equal(discoveries, 4);
 });
 
 test('stats waits for its route and refuses an answer naming the scope\'s own profile when the route targets another profile', async t => {
@@ -638,8 +740,10 @@ test('expanding again after a failed discovery reads its page afresh, never join
 
 test('a history invalidation while an expansion discovers its route makes that expansion read the page again', async t => {
   let release, calls = 0;
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = readFixture(t, { routes: () => new Promise(resolve => { release = resolve; }), rest: async () => page([{ id: `page-${++calls}` }]) });
   const warm = f.controller.expanded(f.scope, 1); await turn(); release([{ ...f.scope }]); await warm;
+  t.mock.timers.tick(30_000);
   const operation = track(f.controller.expanded(f.scope, 1));
   await turn();
   await f.client.invalidateQueries({ queryKey: [...scopeKey(f.scope), 'page'], refetchType: 'none' });
