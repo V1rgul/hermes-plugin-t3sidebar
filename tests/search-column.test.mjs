@@ -8,6 +8,8 @@ import plugin from '../desktop/plugin.js';
 
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div><div id="column"></div></body></html>', { url: 'http://localhost' });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Event: dom.window.Event, KeyboardEvent: dom.window.KeyboardEvent, MouseEvent: dom.window.MouseEvent, IS_REACT_ACT_ENVIRONMENT: true });
+// jsdom has no popovers.
+HTMLElement.prototype.showPopover = () => {};
 const { createRoot } = await import('react-dom/client');
 const h = React.createElement;
 const roots = [];

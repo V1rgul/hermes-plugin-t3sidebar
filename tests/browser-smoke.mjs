@@ -198,7 +198,7 @@ try {
   if (screenshots) await Promise.all([screenshotDir, usageDir].map(dir => mkdir(dir, { recursive: true })));
   // Each section opens its own page on the static harness, so they share no state and run side by side.
   const outcomes = await Promise.allSettled([sidebarSection, tokensSection, archiveSection, pickerSection, metadataSection, rollSection, motionSection, revealSection, polishSection, linesSection, geometrySection,
-    usageSection, footerCloseUpSection, gaugeSection, rangeGlideSection, periodGlideSection, loggedOutSection, lightSection].map(section => section()));
+    usageSection, footerCloseUpSection, gaugeSection, rangeGlideSection, periodGlideSection, loggedOutSection, lightSection, passageSection].map(section => section()));
   const failures = outcomes.filter(outcome => outcome.status === 'rejected').map(outcome => outcome.reason);
   for (const failure of failures.slice(1)) console.error(failure);
   if (failures.length) throw failures[0];
@@ -2561,6 +2561,41 @@ async function loggedOutSection() {
     await shoot(loggedOut.locator('.harness-page'), { path: join(usageDir, 'v6-limits-logged-out.png') });
   }
   await loggedOut.close();
+}
+
+async function passageSection() {
+  const passage = await browser.newPage({ viewport: { width: 1300, height: 700 }, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
+  passage.on('pageerror', error => errors.push(error.message));
+  await passage.emulateMedia({ reducedMotion: 'reduce' });
+  await passage.goto(harnessUrl('/?column'));
+  await passage.locator('[data-session-id="approval"]').waitFor();
+  await passage.evaluate(() => {
+    const { control } = window.hermesT3SidebarHarness, now = Date.now() / 1000;
+    control.search = () => ({ results: Array.from({ length: 8 }, (_, session) => ({ id: `found-${session}`, root: `found-${session}`, title: `Found ${session}`, archived: false, cwd: '/projects/docs', last_active: now, hits: 5,
+      excerpts: Array.from({ length: 5 }, (_, index) => ({ message_id: session * 10 + index, role: 'user', timestamp: now, quality: 3, text: `needle ${session} ${index}`, lead: false, tail: false, open: {} })) })) });
+    control.excerpt = id => ({ text: `needle ${id} ${'with a long passage around it '.repeat(120)}`, lead: false, tail: false, open: {} });
+  });
+  await passage.getByRole('searchbox').fill('needle');
+  await passage.locator('.sf-col-line').first().waitFor();
+  for (const [label, zoom, pick] of [['near the top', 1, 1], ['near the bottom', 1, -1], ['at a UI scale of 125%', 1.25, 1]]) {
+    await passage.mouse.move(1290, 690);
+    await passage.locator('.sf-col-tip').waitFor({ state: 'detached' });
+    const point = await passage.evaluate(([zoom, pick]) => {
+      // The Webapp's own scaling.
+      document.documentElement.style.zoom = zoom; document.documentElement.style.setProperty('--browser-ui-scale', zoom);
+      const lines = [...document.querySelectorAll('.sf-col-line')].map(line => line.getBoundingClientRect()).filter(box => box.bottom < innerHeight), box = lines.at(pick);
+      return { x: box.left + 40, y: box.top + box.height / 2 };
+    }, [zoom, pick]);
+    await passage.mouse.move(point.x, point.y);
+    await passage.locator('.sf-col-tip', { hasText: 'long passage' }).waitFor({ state: 'attached' });
+    const placed = await passage.evaluate(() => {
+      const tip = document.querySelector('.sf-col-tip'), box = tip.getBoundingClientRect(), line = document.querySelector('.sf-col-line[aria-describedby]').getBoundingClientRect(), scroller = tip.querySelector('.sf-col-tip-scroll');
+      const top = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2), arrow = box.top + (parseFloat(tip.style.getPropertyValue('--sf-tip-arrow')) + 7) * tip.currentCSSZoom;
+      return { pane: document.querySelector('.harness-column').getBoundingClientRect().left, gap: box.left - line.right, inside: box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, topmost: tip.contains(top), arrow: arrow - (line.top + line.height / 2), scrolls: scroller.scrollHeight > scroller.clientHeight };
+    });
+    check(`a passage hovered ${label} opens at its line's end, inside the window and above the chat, though its pane contains and clips`, placed.pane > 100 && placed.gap > 0 && placed.gap < 14 && placed.inside && placed.topmost && Math.abs(placed.arrow) < 3 && placed.scrolls, placed);
+  }
+  await passage.close();
 }
 
 async function lightSection() {

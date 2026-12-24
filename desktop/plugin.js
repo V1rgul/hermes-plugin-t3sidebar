@@ -5873,12 +5873,13 @@ a.sf-col-link:hover{text-decoration-color:currentColor}
 .sf-col-note{padding:10px 12px;color:var(--ui-text-tertiary)}
 /* The passage opens like the plugin's menus, glides to the next line with its pointer, and fades out; the frame carries the pointer and the bridge outside it, so only its inner area scrolls. */
 @property --sf-tip-arrow{syntax:'<length>';inherits:true;initial-value:12px}
-.sf-col-tip{position:fixed;z-index:60;width:max-content;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-elevated,var(--ui-bg-quaternary));color:var(--ui-text-secondary);font:12px/16px var(--font-sans,inherit);overflow-wrap:anywhere;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:top .14s cubic-bezier(.2,.7,.3,1),--sf-tip-arrow .14s cubic-bezier(.2,.7,.3,1);animation:sf-col-tip-in .15s cubic-bezier(.2,.7,.3,1)}
+/* Desktop lays out and clips each pane on its own, so a fixed box inside one is neither placed from the window nor above the chat: the passage is a popover, in the browser's top layer. The first four rules undo the popover defaults. */
+.sf-col-tip{inset:auto;margin:0;padding:0;overflow:visible;position:fixed;width:max-content;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-elevated,var(--ui-bg-quaternary));color:var(--ui-text-secondary);font:12px/16px var(--font-sans,inherit);overflow-wrap:anywhere;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:top .14s cubic-bezier(.2,.7,.3,1),--sf-tip-arrow .14s cubic-bezier(.2,.7,.3,1);animation:sf-col-tip-in .15s cubic-bezier(.2,.7,.3,1)}
 .sf-col-tip[data-closing]{animation:sf-col-tip-out .12s ease-in forwards;pointer-events:none}
 .sf-col-tip::before,.sf-col-tip::after{content:'';position:absolute;top:var(--sf-tip-arrow);left:-6px;border:6px solid transparent;border-left:0;border-right-color:var(--ui-stroke-secondary)}
 .sf-col-tip::after{left:-5px;border-right-color:var(--ui-bg-elevated,var(--ui-bg-quaternary))}
 .sf-col-tip-bridge{position:absolute;top:0;bottom:0;left:-14px;width:14px}
-.sf-col-tip-scroll{max-height:min(440px,calc(100vh - 10px));overflow-y:auto;scrollbar-width:thin;padding:8px 10px;border-radius:inherit}
+.sf-col-tip-scroll{max-height:min(440px,calc(100vh/var(--browser-ui-scale,1) - 10px));overflow-y:auto;scrollbar-width:thin;padding:8px 10px;border-radius:inherit}
 .sf-col-tip-body{display:block;animation:sf-col-fade .14s ease-out}
 .sf-col-tip-meta{float:right;display:flex;align-items:center;gap:4px;margin:0 0 2px 10px;color:var(--ui-text-tertiary);font-size:11px;font-variant-numeric:tabular-nums}
 .sf-col-tip-meta svg{width:12px;height:12px}
@@ -6110,7 +6111,9 @@ const SearchResult = memo(function SearchResult({ item, loaded, sidebar, highlig
 // The whole passage of the hovered line, beside the column: the line's own window at once, the server's wider one as soon as it arrives.
 function ExcerptTip({ id, shown, closing, highlights, tipRef, now, passage, onPointerEnter, onPointerLeave }) {
   const excerpt = shown.excerpt, user = excerpt.role === 'user', source = passage ?? excerpt;
-  return h('div', { ref: tipRef, id, className: 'sf-col-tip', role: 'tooltip', 'data-closing': closing || undefined, onPointerEnter, onPointerLeave },
+  // Opened before the column's own layout effect places it, since a closed popover has no size.
+  useLayoutEffect(() => { tipRef.current.showPopover(); }, [tipRef]);
+  return h('div', { ref: tipRef, id, popover: 'manual', className: 'sf-col-tip', role: 'tooltip', 'data-closing': closing || undefined, onPointerEnter, onPointerLeave },
     h('span', { className: 'sf-col-tip-bridge', 'aria-hidden': true }),
     h('div', { className: 'sf-col-tip-scroll' },
       h('div', { key: shown.id, className: 'sf-col-tip-body' },
@@ -6218,13 +6221,14 @@ function SearchColumn({ controller }) {
   const place = useCallback((fresh = false) => {
     const tip = tipRef.current, line = hover.current.line;
     if (!tip || !line) return;
-    const r = line.getBoundingClientRect(), left = r.right + 8;
+    // The Webapp's text size is a CSS zoom of the page: boxes are measured with it and styles written without it.
+    const scale = tip.currentCSSZoom || 1, r = line.getBoundingClientRect(), left = r.right / scale + 8, lineTop = r.top / scale;
     if (fresh) tip.style.transition = 'none';
     // The width decides how the passage wraps, so it is set before the height is read.
-    Object.assign(tip.style, { left: `${left}px`, maxWidth: `${Math.max(200, Math.min(480, (globalThis.innerWidth || Infinity) - left - 8))}px` });
-    const top = Math.max(4, Math.min(r.top - 6, (globalThis.innerHeight || Infinity) - tip.offsetHeight - 4));
+    Object.assign(tip.style, { left: `${left}px`, maxWidth: `${Math.max(200, Math.min(480, (globalThis.innerWidth || Infinity) / scale - left - 8))}px` });
+    const top = Math.max(4, Math.min(lineTop - 6, (globalThis.innerHeight || Infinity) / scale - tip.offsetHeight - 4));
     tip.style.top = `${top}px`;
-    tip.style.setProperty('--sf-tip-arrow', `${r.top + r.height / 2 - top - 7}px`);
+    tip.style.setProperty('--sf-tip-arrow', `${lineTop + r.height / scale / 2 - top - 7}px`);
     if (fresh) { void tip.offsetWidth; tip.style.transition = ''; }
   }, []);
   const wasShown = useRef(false);
