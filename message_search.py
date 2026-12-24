@@ -37,6 +37,8 @@ VOCABULARY_MAX_AGE = 1800
 # A word seen in one message only is mostly a typo itself or a one-off identifier, and keeping them would multiply the vocabulary by ten.
 VOCABULARY_MIN_MESSAGES = 2
 EXPANSIONS_PER_WORD = 4
+# Hovering passages asks for the same query again and again; a few queries' worth of words is enough.
+REMEMBERED_WORDS = 32
 TYPO_QUALITY = 0.5
 _WORD = re.compile(r"\S+")
 _VOCABULARY_WORD = re.compile(r"[^\W\d_]\w{2,29}")
@@ -120,8 +122,28 @@ def _window(text, words, size, near=()):
 	return {"text": text[start:end].rstrip(), "lead": start > 0, "tail": end < len(text), "open": _open_spans(text[:start])}, first - start
 
 
+class Vocabulary(dict):
+	"""Words with their message counts, grouped by length. The variants found for recent words stay with it, so a rebuilt vocabulary starts without them."""
+
+	def __init__(self, *groups):
+		super().__init__(*groups)
+		self._variants = {}
+
+	def variants(self, word):
+		found = self._variants.get(word)
+		if found is None:
+			found = (*accent_variants(word, self), *expand(word, self))
+			# Parallel requests may compute a word twice or drop a fresh one; neither changes an answer.
+			if len(self._variants) >= REMEMBERED_WORDS:
+				self._variants.clear()
+			self._variants[word] = found
+		return found
+
+
 def _expansions(words, vocabulary):
-	return {word: terms for word in dict.fromkeys(words) if (terms := [*accent_variants(word, vocabulary), *expand(word, vocabulary)])}
+	if vocabulary is None:
+		return {}
+	return {word: [*terms] for word in dict.fromkeys(words) if (terms := vocabulary.variants(word))}
 
 
 def _spellings(words, expansions):
@@ -171,7 +193,7 @@ def count_words(connection, after=0):
 
 def group_words(counts):
 	"""Words seen in enough messages, as (word, message count) grouped by length."""
-	by_length = {}
+	by_length = Vocabulary()
 	for word, count in counts.most_common():
 		if count < VOCABULARY_MIN_MESSAGES:
 			break
@@ -181,7 +203,7 @@ def group_words(counts):
 
 def accent_variants(word, by_length):
 	"""The other accentuations of a word of three letters or more, inside longer words too, most frequent first."""
-	if len(word) < 3 or not by_length:
+	if len(word) < 3:
 		return []
 	folded, plain, counts = fold(word), word.isascii(), Counter()
 	for length, entries in by_length.items():
@@ -200,7 +222,7 @@ def accent_variants(word, by_length):
 def expand(word, by_length):
 	"""Up to a few vocabulary words one typo away (two from eight letters), keeping the first letter, which typos rarely change. Accents are no typo."""
 	limit = 2 if len(word) >= 8 else 1 if len(word) >= 4 else 0
-	if not limit or not by_length:
+	if not limit:
 		return []
 	found, folded = [], fold(word)
 	for length in range(len(word) - limit, len(word) + limit + 1):

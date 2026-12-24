@@ -246,7 +246,7 @@ class MessageSearch(unittest.TestCase):
 		with NativeWriter(self.db_path) as db:
 			db.create_session("state", "desktop")
 			db.append_message("state", "user", "Il était tard. " + "mot " * 400 + "Voici l'état du serveur.")
-		vocabulary = {4: [("état", 5)], 5: [("était", 9)]}
+		vocabulary = search_module.Vocabulary({4: [("état", 5)], 5: [("était", 9)]})
 		found = self.search("etat", vocabulary)["results"][0]["excerpts"][0]
 		self.assertEqual(found["quality"], 3)
 		self.assertIn("l'état du", found["text"])
@@ -254,7 +254,7 @@ class MessageSearch(unittest.TestCase):
 			self.assertIn("l'état du", search_module.excerpt(store.connection, found["message_id"], "etat", vocabulary)["text"])
 
 	def test_an_exact_match_outranks_any_number_of_typo_matches(self):
-		vocabulary = {5: [("token", 40)]}
+		vocabulary = search_module.Vocabulary({5: [("token", 40)]})
 		ranked = [r["id"] for r in self.search("tokn", vocabulary)["results"]]
 		self.assertEqual(ranked[0], "exact")
 		self.assertIn("many", ranked)
@@ -264,7 +264,29 @@ class MessageSearch(unittest.TestCase):
 		self.assertEqual(search_module.expand("elastik", vocabulary), ["elastic"])
 		self.assertEqual(search_module.expand("elasticsaerch", vocabulary), ["elasticsearch"])
 		self.assertEqual(search_module.expand("ela", vocabulary), [])
-		self.assertEqual(search_module.expand("elastik", None), [])
+
+	def test_a_query_scans_each_vocabulary_once_and_a_rebuilt_one_afresh(self):
+		class Counted(search_module.Vocabulary):
+			scans = 0
+
+			def items(self):
+				self.scans += 1
+				return super().items()
+
+		first, rebuilt = Counted({5: [("token", 40)]}), Counted({5: [("tokyn", 40)]})
+		found = self.search("tokn", first)
+		self.assertEqual(found["expansions"], {"tokn": ["token"]})
+		message_id = found["results"][0]["excerpts"][0]["message_id"]
+		found["expansions"]["tokn"].append("spoiled")
+		with closing(NativeStore(self.db_path)) as store:
+			for _ in range(3):
+				search_module.excerpt(store.connection, message_id, "tokn", first)
+		self.assertEqual(self.search("tokn", first)["expansions"], {"tokn": ["token"]}, "a caller cannot change what is remembered")
+		self.assertEqual(first.scans, 1)
+		self.assertEqual(self.search("tokn", rebuilt)["expansions"], {"tokn": ["tokyn"]})
+		for index in range(3 * search_module.REMEMBERED_WORDS):
+			first.variants(f"tokn{index}")
+		self.assertLessEqual(len(first._variants), search_module.REMEMBERED_WORDS)
 
 	def test_the_vocabulary_builds_off_the_request_and_refreshes_when_old(self):
 		now = [1000.0]
@@ -326,7 +348,7 @@ class MessageSearch(unittest.TestCase):
 		app = FastAPI()
 		app.include_router(backend.create_router(self.db_path.parent / "metadata.sqlite3", profile_reader=lambda: "exact"))
 		with TestClient(app) as client, patch.object(backend, "open_session_db", side_effect=lambda profile: NativeStore(self.db_path)), \
-			patch.object(backend, "VOCABULARIES", SimpleNamespace(get=lambda path: ({6: [("beacon", 4)]}, "ready"))):
+			patch.object(backend, "VOCABULARIES", SimpleNamespace(get=lambda path: (search_module.Vocabulary({6: [("beacon", 4)]}), "ready"))):
 			line = client.get("/search?q=becon").json()["results"][0]["excerpts"][0]
 			params = {"message_id": line["message_id"], "q": "becon", "profile": "exact"}
 			wide = client.get("/search/excerpt", params=params).json()
