@@ -3371,6 +3371,14 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const liveCounts = useMemo(() => rememberSubagents(live, subagentMemory.current, scopeId), [live, scopeId]);
   const rich = sessions.data?.sessions || EMPTY_ROWS, extra = sessions.data?.capped ? EMPTY_ROWS : expanded.data?.sessions || EMPTY_ROWS;
   const archivedRows = archives.data?.sessions || EMPTY_ROWS;
+  // A session archived outside the gateway leaves this listing long before the next archives poll. The capped fallback is another listing.
+  const listedBefore = useRef(null), refetchArchives = archives.refetch;
+  useEffect(() => {
+    if (!sessions.data || sessions.data.capped) return;
+    const shown = new Set([...rich, ...archivedRows].map(durableId));
+    if (listedBefore.current?.some(row => !shown.has(durableId(row)))) void refetchArchives();
+    listedBefore.current = rich;
+  }, [sessions.data, rich, archivedRows, refetchArchives]);
   const listed = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
   // Unlisted roots come from the loaded pages alone, so fetched cards cannot remove themselves from their own query key.
   const unlisted = useMemo(() => unlistedRoots(listed, live), [listed, live]);
