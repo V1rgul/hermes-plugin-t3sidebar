@@ -186,14 +186,14 @@ class CompletionHookTests(unittest.TestCase):
 		from agent.turn_context import _collect_pre_llm_call_context, PRE_LLM_BLOCK_EXIT_REASON
 
 		self.context.register_hook("pre_llm_call", lambda **kwargs: {"action": "block", "message": "Blocked fixture"})
-		agent = SimpleNamespace(session_id="human", model="test", platform="cli", api_mode="codex_app_server")
+		agent = SimpleNamespace(session_id="human", model="test", platform="cli", api_mode="codex_app_server", thinking_callback=None)
 		blocks = []
 		with patch("hermes_cli.lifecycle.invoke_hook", self.manager.invoke_hook):
 			context = _collect_pre_llm_call_context(agent, effective_task_id="task", turn_id="veto-turn", original_user_message="fixture", messages=[], conversation_history=[], blocks=blocks)
 		self.assertEqual(context, "")
 		self.assertEqual(blocks, ["Blocked fixture"])
 		self.assertIsNone(self.runs()["human"]["ended_at"])
-		state: Any = SimpleNamespace()
+		state: Any = SimpleNamespace(thinking_spinner=None)
 		with patch("agent.conversation_loop._finalize_from_state", return_value=None):
 			_turn_without_loop(agent, state, blocks[0])
 		self.assertEqual(state._turn_exit_reason, PRE_LLM_BLOCK_EXIT_REASON)
