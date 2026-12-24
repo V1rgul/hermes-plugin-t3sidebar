@@ -5825,8 +5825,7 @@ const TIP_OFF_MS = 500, TIP_AIM_MS = 150;
 // A fetched passage outlives the host's cache default so prefetched neighbours wait for the pointer, and is dropped after a while unused.
 const PASSAGE_CACHE_MS = 10 * 60000;
 const COLUMN_CSS = `
-/* The plugin root isolates its repaints, so the column's own layer must sit above the chat for the passage beside it to show. */
-.sf.sf-col{z-index:1;border-left:1px solid var(--ui-stroke-secondary)}
+.sf.sf-col{border-left:1px solid var(--ui-stroke-secondary)}
 .sf-col-head{display:flex;align-items:center;gap:6px;height:40px;flex-shrink:0;padding:6px 8px 6px 16px}
 .sf-col-title{display:flex;align-items:center;gap:6px;font-weight:500;color:var(--ui-text-secondary)}
 .sf-col-count{color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums}
@@ -5872,11 +5871,12 @@ a.sf-col-link:hover{text-decoration-color:currentColor}
 .sf-col-more[aria-expanded=true] .sf-col-chevron{transform:rotate(180deg)}
 .sf-col-note{padding:10px 12px;color:var(--ui-text-tertiary)}
 /* The passage opens like the plugin's menus, glides to the next line with its pointer, and fades out; the frame carries the pointer and the bridge outside it, so only its inner area scrolls. */
-@property --sf-tip-arrow{syntax:'<length>';inherits:true;initial-value:12px}
 /* Desktop lays out and clips each pane on its own, so a fixed box inside one is neither placed from the window nor above the chat: the passage is a popover, in the browser's top layer. The first four rules undo the popover defaults. */
-.sf-col-tip{inset:auto;margin:0;padding:0;overflow:visible;position:fixed;width:max-content;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-elevated,var(--ui-bg-quaternary));color:var(--ui-text-secondary);font:12px/16px var(--font-sans,inherit);overflow-wrap:anywhere;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:top .14s cubic-bezier(.2,.7,.3,1),--sf-tip-arrow .14s cubic-bezier(.2,.7,.3,1);animation:sf-col-tip-in .15s cubic-bezier(.2,.7,.3,1)}
+.sf-col-tip{inset:auto;margin:0;padding:0;overflow:visible;position:fixed;width:max-content;border:1px solid var(--ui-stroke-secondary);border-radius:6px;background:var(--ui-bg-elevated,var(--ui-bg-quaternary));color:var(--ui-text-secondary);font:12px/16px var(--font-sans,inherit);overflow-wrap:anywhere;box-shadow:0 6px 18px rgba(0,0,0,.35);transition:top .14s cubic-bezier(.2,.7,.3,1);animation:sf-col-tip-in .15s cubic-bezier(.2,.7,.3,1)}
+/* The top layer is above the session menus too. */
+.sf-col:has(.sf-col-card[data-menu-open=true]) .sf-col-tip{visibility:hidden}
 .sf-col-tip[data-closing]{animation:sf-col-tip-out .12s ease-in forwards;pointer-events:none}
-.sf-col-tip::before,.sf-col-tip::after{content:'';position:absolute;top:var(--sf-tip-arrow);left:-6px;border:6px solid transparent;border-left:0;border-right-color:var(--ui-stroke-secondary)}
+.sf-col-tip::before,.sf-col-tip::after{content:'';position:absolute;top:var(--sf-tip-arrow);transition:inherit;left:-6px;border:6px solid transparent;border-left:0;border-right-color:var(--ui-stroke-secondary)}
 .sf-col-tip::after{left:-5px;border-right-color:var(--ui-bg-elevated,var(--ui-bg-quaternary))}
 .sf-col-tip-bridge{position:absolute;top:0;bottom:0;left:-14px;width:14px}
 .sf-col-tip-scroll{max-height:min(440px,calc(100vh/var(--browser-ui-scale,1) - 10px));overflow-y:auto;scrollbar-width:thin;padding:8px 10px;border-radius:inherit}
@@ -6222,7 +6222,7 @@ function SearchColumn({ controller }) {
     const tip = tipRef.current, line = hover.current.line;
     if (!tip || !line) return;
     // The Webapp's text size is a CSS zoom of the page: boxes are measured with it and styles written without it.
-    const scale = tip.currentCSSZoom || 1, r = line.getBoundingClientRect(), left = r.right / scale + 8, lineTop = r.top / scale;
+    const scale = Number(tip.ownerDocument.documentElement.style.zoom) || 1, r = line.getBoundingClientRect(), left = r.right / scale + 8, lineTop = r.top / scale;
     if (fresh) tip.style.transition = 'none';
     // The width decides how the passage wraps, so it is set before the height is read.
     Object.assign(tip.style, { left: `${left}px`, maxWidth: `${Math.max(200, Math.min(480, (globalThis.innerWidth || Infinity) / scale - left - 8))}px` });
@@ -6240,7 +6240,7 @@ function SearchColumn({ controller }) {
     const scroller = tipRef.current?.querySelector('.sf-col-tip-scroll'), mark = scroller?.querySelector('mark');
     if (!scroller) return;
     scroller.scrollTop = 0;
-    if (mark && scroller.scrollHeight > scroller.clientHeight) scroller.scrollTop = Math.max(0, mark.getBoundingClientRect().top - scroller.getBoundingClientRect().top - scroller.clientHeight / 3);
+    if (mark && scroller.scrollHeight > scroller.clientHeight) scroller.scrollTop = Math.max(0, mark.offsetTop - scroller.offsetTop - scroller.clientHeight / 3);
   }, [shown, passage.data, place]);
   useEffect(() => { deactivate(); }, [data]);
   useEffect(() => () => { for (const timer of ['on', 'off', 'aim', 'close']) clearTimeout(hover.current[timer]); }, []);
