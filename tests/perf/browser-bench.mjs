@@ -185,6 +185,9 @@ function installOps() {
     const op = OPS[name];
     if (!op) throw new Error(`unknown op ${name}`);
     if (op.setup) await op.setup();
+    // In a VM on a CPU with fast and slow cores, the host parks a mostly idle page on either kind for many rounds, 1.5x apart. Sustained load
+    // moves it to a fast core before the sample; the frames below then drain what queued up meanwhile. Counts do not depend on speed.
+    if (!count) for (const from = performance.now(); performance.now() - from < 100;);
     await frame(); await frame();
     const state = op.before?.();
     let mounted = 0, observer;
