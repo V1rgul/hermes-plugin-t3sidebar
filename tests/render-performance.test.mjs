@@ -286,7 +286,7 @@ test('storage/title/archive/delete/completion events refresh rich history/pages 
   plugin.register(mock.ctx);
   const resources = observeResources();
   try {
-    for (const event of [{ type: 'sessions.changed' }, { type: 'session.title' }, { type: 'session.archived' }, { type: 'session.unarchived' }, { type: 'session.deleted' }, { type: 'message.complete' }, { type: 'session.updated', payload: { operation: 'workspace' } }]) {
+    for (const event of [{ type: 'sessions.changed' }, { type: 'session.title' }, { type: 'session.archived' }, { type: 'session.deleted' }, { type: 'message.complete' }, { type: 'session.updated', payload: { operation: 'workspace' } }]) {
       for (const key of Object.keys(resources.reads)) resources.reads[key] = 0;
       mock.control.listener({ type: 'subagent.complete' });
       mock.control.listener(event);

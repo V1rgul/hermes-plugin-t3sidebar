@@ -3368,8 +3368,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const runtime = useQuery({ ...opts, queryKey: [...key, 'runtime'], queryFn: () => controller.runtime(scope) });
   const metadata = useQuery({ ...opts, queryKey: [...key, 'metadata'], queryFn: () => controller.metadata(scope), enabled: !mutation.isPending });
   const expanded = useQuery({ ...opts, staleTime: Infinity, refetchInterval: false, queryKey: [...key, 'expanded'], enabled: limit > 0, queryFn: () => controller.expanded(scope, limit) });
-  // Gateway events refresh archives at once; the poll only catches changes made outside the gateway, or recovers from a failed read.
-  const archives = useQuery({ ...opts, refetchInterval: query => query.state.status === 'success' ? 30000 : 5000, queryKey: [...key, 'archives'], queryFn: () => controller.archives(scope, archiveLimit) });
+  const archives = useQuery({ ...opts, queryKey: [...key, 'archives'], queryFn: () => controller.archives(scope, archiveLimit) });
   // Wait for every initial feed before animating, or late runtime and metadata responses will animate artificial shelf moves.
   const loaded = [sessions, runtime, metadata, archives].every(query => query.data !== undefined || query.isError);
   const [settled, setSettled] = useState(false);
@@ -3389,17 +3388,6 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const liveCounts = useMemo(() => rememberSubagents(live, subagentMemory.current, scopeId), [live, scopeId]);
   const rich = sessions.data?.sessions || EMPTY_ROWS, extra = sessions.data?.capped ? EMPTY_ROWS : expanded.data?.sessions || EMPTY_ROWS;
   const archivedRows = archives.data?.sessions || EMPTY_ROWS;
-  // A session archived outside the gateway leaves this listing long before the next archives poll. The capped fallback is another listing.
-  const listedBefore = useRef(null), refetchArchives = archives.refetch;
-  useEffect(() => {
-    if (!sessions.data || sessions.data.capped) return;
-    listedBefore.current ??= rich;
-    // A first archives read cannot be restarted, only joined, and may predate the change: compare once it has answered.
-    if (!archives.data) return;
-    const shown = new Set([...rich, ...archivedRows].map(durableId));
-    if (listedBefore.current.some(row => !shown.has(durableId(row)))) void refetchArchives();
-    listedBefore.current = rich;
-  }, [sessions.data, rich, archives.data, archivedRows, refetchArchives]);
   const listed = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
   // Unlisted roots come from the loaded pages alone, so fetched cards cannot remove themselves from their own query key.
   const unlisted = useMemo(() => unlistedRoots(listed, live), [listed, live]);
