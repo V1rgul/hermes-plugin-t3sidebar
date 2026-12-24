@@ -50,7 +50,9 @@ class BackendTests(unittest.TestCase):
 		response = self.client.get("/api/plugins/hermes-t3sidebar/state")
 		self.assertEqual(response.status_code, 200, response.text)
 		self.assertEqual(response.headers["cache-control"], "no-store")
-		return response.json()
+		value = response.json()
+		del value["page_tag"]
+		return value
 
 	def act(self, action, session="durable-1", **kwargs):
 		response = self.client.post(f"/api/plugins/hermes-t3sidebar/sessions/{session}", json={"action": action, **kwargs})
@@ -355,7 +357,9 @@ class BackendTests(unittest.TestCase):
 		self.act("snooze", "second", wake_at=self.now + 500)
 		expected = self.state()
 		with TestClient(self.make_app()) as reopened:
-			self.assertEqual(reopened.get("/api/plugins/hermes-t3sidebar/state").json(), expected)
+			value = reopened.get("/api/plugins/hermes-t3sidebar/state").json()
+			del value["page_tag"]
+			self.assertEqual(value, expected)
 		self.assertEqual({**backend.HermesT3SidebarStore(self.path, lambda: self.now).state(), "build": backend.UI_BUILD, "minimal_writes": True, "listing_tags": True}, expected)
 		with closing(sqlite3.connect(self.path)) as connection:
 			self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone()[0], "ok")

@@ -165,6 +165,22 @@ class RouteResponses(unittest.TestCase):
 				self.assertEqual(fallback["sessions"], [{"id": "x"}])
 				self.assertNotIn("page_tag", fallback)
 
+	def test_an_unchanged_state_is_replaced_by_a_receipt_until_its_content_changes(self):
+		full = self.client.get("/state")
+		tag = full.json()["page_tag"]
+		untagged = full.content.replace(f',"page_tag":"{tag}"'.encode(), b"")
+		self.assertEqual(tag, hashlib.sha256(untagged).hexdigest())
+		self.assertEqual(untagged, backend.StateRead(sessions={}).model_dump_json().encode())
+		self.assertEqual(full.headers["content-type"], "application/json")
+		hit = self.client.get("/state", params={"if_page": tag})
+		self.assertEqual(hit.json(), {"profile": "fixture", "unchanged": tag})
+		self.assertEqual(hit.headers["cache-control"], "no-store")
+		self.assertEqual(self.client.get("/state", params={"if_page": "0" * 64}).json(), full.json())
+		self.assertEqual(self.client.post("/sessions/s1", json={"action": "pin"}).status_code, 200)
+		changed = self.client.get("/state", params={"if_page": tag}).json()
+		self.assertTrue(changed["sessions"]["s1"]["pinned"])
+		self.assertNotEqual(changed["page_tag"], tag)
+
 	def test_stored_listings_keep_fastapi_filtering_and_serialization_errors(self):
 		self.cards = [{"id": "s1", "project": {"name": "P", "_sa_private": "hidden"}}]
 		self.assertEqual(self.client.get("/cards?id=s1").json()["sessions"], [{"id": "s1", "project": {"name": "P"}}])

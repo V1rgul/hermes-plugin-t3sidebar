@@ -14,7 +14,7 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 	try {
 		const line = await fixture.ready;
 		const base = `http://127.0.0.1:${Number(line)}/api/plugins/${plugin.id}`;
-		const heads = [];
+		const heads = [], states = [];
 		const rest = async (path, options = {}) => {
 			const url = new URL(base + path);
 			// Desktop's profileScoped adds the profile query parameter even when a plugin supplies only a bare path.
@@ -22,6 +22,7 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 			const response = await fetch(url, { method: options.method || 'GET', headers: { 'content-type': 'application/json' }, ...(options.body ? { body: JSON.stringify(options.body) } : {}) });
 			const bytes = Buffer.from(await response.arrayBuffer()), body = JSON.parse(bytes.toString());
 			if (!response.ok) throw new Error(`${response.status}: ${JSON.stringify(body)}`);
+			if (path.startsWith('/state')) states.push(body);
 			if (url.searchParams.get('offset') === '0') heads.push({ params: url.searchParams, body, bytes: bytes.length });
 			return body;
 		};
@@ -36,7 +37,10 @@ test('frontend controller interoperates with real FastAPI and persistent SQLite 
 		// Both listings can run before the first /state response advertises tag support.
 		await list(); await archives();
 		const [plainList, plainArchives] = heads;
-		const offline = await client.fetchQuery({ queryKey: [...key, 'metadata'], queryFn: () => controller.metadata(scope) });
+		const poll = () => client.fetchQuery({ queryKey: [...key, 'metadata'], queryFn: () => controller.metadata(scope) });
+		const offline = await poll();
+		assert.equal(await poll() === offline, true);
+		assert.deepEqual(states.at(-1), { profile: scope.profile, unchanged: offline.page_tag });
 		assert.equal(offline.listing_tags, true);
 		assert.deepEqual(offline.sessions, {});
 		assert.equal(offline.completions.durable.done_token, 'fixture-offline-turn');

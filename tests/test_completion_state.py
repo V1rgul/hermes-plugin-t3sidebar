@@ -48,7 +48,9 @@ class CompletionTests(unittest.TestCase):
 		response = client.get("/state")
 		self.assertEqual(response.status_code, 200, response.text)
 		self.assertEqual(response.headers["cache-control"], "no-store")
-		return response.json()
+		value = response.json()
+		del value["page_tag"]
+		return value
 
 	def act(self, client, action, session="same", **kwargs):
 		response = client.post(f"/sessions/{session}", json={"action": action, **kwargs})
@@ -111,9 +113,24 @@ class CompletionTests(unittest.TestCase):
 		self.path.parent.mkdir(parents=True)
 		with closing(sqlite3.connect(self.path)) as connection:
 			connection.execute("CREATE TABLE session_runs (session_id TEXT PRIMARY KEY, started_at REAL NOT NULL CHECK (started_at > 0), ended_at REAL CHECK (ended_at IS NULL OR ended_at > 0), turn_id TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 256))")
-			connection.execute("INSERT INTO session_runs VALUES ('same', 1000.0, 1001.0, 'old')")
+			connection.execute("INSERT INTO session_runs VALUES ('same', 1000.0, ?, 'old')", (self.now,))
 			connection.commit()
-		self.assertEqual(self.state(self.client())["runs"], {"same": {"started_at": 1000.0, "ended_at": 1001.0, "pending": False}})
+		self.assertEqual(self.state(self.client())["runs"], {"same": {"started_at": 1000.0, "ended_at": self.now, "pending": False}})
+
+	def test_state_drops_runs_that_ended_over_a_week_ago_and_keeps_open_and_pending_ones(self):
+		client, week = self.client(), 7 * 86400
+		self.act(client, "pin")
+		self.producer.begin_run("open", "t-open", 1000.0)
+		for sid, pending in (("pending", True), ("ended", False)):
+			self.producer.begin_run(sid, f"t-{sid}", 1000.0)
+			self.producer.end_run(f"t-{sid}", pending=pending)
+		self.now += week
+		self.assertEqual(set(self.state(client)["runs"]), {"open", "pending", "ended"})
+		self.now += 1
+		self.assertEqual(set(self.state(client)["runs"]), {"open", "pending"})
+		self.assertEqual(set(self.act(client, "unpin")["runs"]), {"open", "pending"}, "a full write reply is the same state")
+		self.producer.begin_run("ended", "t-next", self.now, heartbeat_fired_at=self.now)
+		self.assertEqual(self.state(client)["runs"]["ended"]["started_at"], 1000.0, "the hidden row still carries the work start into a wake-up")
 
 	def test_two_independent_apps_observe_and_share_exact_ack(self):
 		one, two = self.client(), self.client()

@@ -7,6 +7,8 @@ import sqlite3
 import time
 
 
+# The sidebar reads an ended run only to time a parent kept Working by its subagents. Past this age that timer is dropped rather than every old run resent with each poll.
+ENDED_RUN_SECONDS = 7 * 86400
 SESSION_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$"
 
 
@@ -69,11 +71,12 @@ class CompletionStore:
 		}
 
 	@staticmethod
-	def read_runs(connection):
+	def read_runs(connection, now):
 		return {
 			sid: {"started_at": started_at, "ended_at": ended_at, "pending": bool(pending)}
 			for sid, started_at, ended_at, pending in connection.execute(
-				"SELECT session_id, started_at, ended_at, pending FROM session_runs ORDER BY session_id")
+				"SELECT session_id, started_at, ended_at, pending FROM session_runs WHERE ended_at IS NULL OR pending = 1 OR ended_at >= ? ORDER BY session_id",
+				(now - ENDED_RUN_SECONDS,))
 		}
 
 	def _write(self, statement, parameters):

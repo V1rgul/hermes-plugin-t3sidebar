@@ -914,6 +914,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     check(scope);
     if (writing || ticket !== generation) throw new SupersededRead('Superseded session listing.');
   }
+  const rejectedParameters = error => /(?:^|error:\s*)422\s*:/i.test(String(error?.message ?? error));
   // Keep only the two original heads. Query data may include local edits or later archive pages that the server never tagged.
   async function listingHead(scope, ticket, feed, limit) {
     const path = `/${feed}?offset=0&limit=${limit}`;
@@ -951,7 +952,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       try { value = answer(); }
       catch (error) {
         // A downgraded companion can reject the new parameters before the next metadata refresh.
-        if (!tagged || !/(?:^|error:\s*)422\s*:/i.test(String(error?.message ?? error))) throw error;
+        if (!tagged || !rejectedParameters(error)) throw error;
         retry = plain;
       }
       if (tagged && value?.unchanged !== undefined) {
@@ -1141,9 +1142,15 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     async metadata(scope) {
       if (writing) throw new SupersededRead('hermes-t3sidebar is saving a change.');
       const ticket = generation;
-      const value = await fenced(scope, () => ctx.rest('/state'));
+      const read = path => fenced(scope, () => ctx.rest(path));
+      // Nothing edits the cached state locally, so its tag always describes its content. Older companions send none and reject the parameter.
+      const held = client.getQueryData?.([...scopeKey(scope), 'metadata']), tag = held?.page_tag;
+      const value = await (tag ? read(`/state?if_page=${tag}`).catch(error => {
+        if (!rejectedParameters(error)) throw error;
+        return read('/state');
+      }) : read('/state'));
       if (ticket !== generation) throw new SupersededRead('Superseded metadata read.');
-      return validState(value);
+      return tag && value?.unchanged === tag ? held : validState(value);
     },
     async mutate(scope, id, payload, stillReading) {
       await claimWriter(scope, payload.action === 'ack_wake' || payload.action === 'ack_done');

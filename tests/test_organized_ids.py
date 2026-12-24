@@ -81,7 +81,7 @@ class OrganizedIdsBackfill(unittest.TestCase):
 		self.assertEqual(self.first_page(), ("old",))
 		with closing(sqlite3.connect(self.path)) as connection:
 			self.assertEqual(self.ledger.read(connection), {})
-			self.assertEqual(self.ledger.read_runs(connection), {})
+			self.assertEqual(self.ledger.read_runs(connection, NOW), {})
 			rows = connection.execute("SELECT state, wake_at, woke_at, parked_at, pinned FROM session_metadata WHERE session_id = 'old'").fetchall()
 		self.assertEqual(rows, [("active", None, NOW - 1, None, 1)])
 
@@ -94,7 +94,7 @@ class OrganizedIdsBackfill(unittest.TestCase):
 			connection.commit()
 		self.assertEqual(self.first_page(), ("pinned",))
 		with closing(sqlite3.connect(self.path)) as connection:
-			self.assertEqual(self.ledger.read_runs(connection), {"running": {"started_at": NOW - 5, "ended_at": None, "pending": False}})
+			self.assertEqual(self.ledger.read_runs(connection, NOW), {"running": {"started_at": NOW - 5, "ended_at": None, "pending": False}})
 		self.assertTrue(self.ledger.end_run("legacy-turn", pending=True))
 		self.assertEqual(self.store.state()["runs"], {"running": {"started_at": NOW - 5, "ended_at": NOW, "pending": True}})
 

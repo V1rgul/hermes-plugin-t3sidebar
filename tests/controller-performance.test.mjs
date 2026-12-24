@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { setImmediate as turn } from 'node:timers/promises';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { createController, captureScope, scopeKey, aliases } from '../desktop/plugin.js';
@@ -487,6 +488,68 @@ test('conditional archive polls still refresh a stale tail behind an unchanged h
   assert.deepEqual(heads.map(h => h.if_page), [undefined, old, old, old]);
   const tails = mock.calls.filter(([kind, path]) => kind === 'rest' && path.startsWith('/archives?offset=100'));
   assert.deepEqual(tails.map(([, path]) => path), Array(3).fill('/archives?offset=100&limit=500'));
+});
+
+function taggedStateFixture(t, respond = answer => answer) {
+  const paths = [];
+  const f = readFixture(t, { routes: mock.host.profileRoutes, rest: async (path, options) => {
+    if (!path.startsWith('/state')) return mock.ctx.rest(path, options);
+    paths.push(path);
+    // Like the companion: the tag is the hash of the whole state.
+    const value = await mock.ctx.rest('/state'), page_tag = createHash('sha256').update(JSON.stringify(value)).digest('hex');
+    return respond(path === `/state?if_page=${page_tag}` ? { profile: 'default', unchanged: page_tag } : { ...value, page_tag }, path);
+  } });
+  const key = [...scopeKey(f.scope), 'metadata'];
+  return { ...f, paths, held: () => f.client.getQueryData(key), key, poll: () => f.client.fetchQuery({ queryKey: key, queryFn: () => f.controller.metadata(f.scope) }) };
+}
+
+test('an unchanged state poll keeps the held state; a write is verified by a full read and the next poll carries its tag', async t => {
+  t.mock.method(Date, 'now', () => 1_800_000_000_000);
+  const { controller, scope, client, key, paths, held, poll } = taggedStateFixture(t);
+  await poll();
+  const first = held(), at = client.getQueryState(key).dataUpdateCount;
+  await poll();
+  assert.equal(held() === first, true);
+  assert.equal(client.getQueryState(key).dataUpdateCount, at + 1, 'an unchanged reply still counts as a successful poll');
+  await controller.mutate(scope, 'design', { action: 'pin' });
+  const written = held();
+  await poll();
+  assert.equal(held() === written && written.sessions.design.pinned, true);
+  mock.control.metadata.sessions.design.pinned = false;
+  await poll();
+  assert.equal(held().sessions.design.pinned, false);
+  assert.deepEqual(paths, ['/state', `/state?if_page=${first.page_tag}`, '/state', ...Array(2).fill(`/state?if_page=${written.page_tag}`)]);
+  assert.notEqual(first.page_tag, written.page_tag);
+  client.removeQueries({ queryKey: key });
+  assert.equal((await poll()).version, 1);
+  assert.equal(paths.at(-1), '/state', 'a cleared cache asks for the full state');
+});
+
+test('an unchanged reply overtaken by a write cannot bring the older state back', async t => {
+  const pending = gate(); t.after(pending.release);
+  const { controller, scope, held, poll } = taggedStateFixture(t, async (answer, path) => { if (path !== '/state') await pending.wait(); return answer; });
+  await poll();
+  const stale = track(controller.metadata(scope)); await pending.started;
+  await controller.mutate(scope, 'design', { action: 'pin' });
+  pending.release(); await stale.done;
+  assert.match(stale.error?.message || '', /Superseded/);
+  assert.equal(held().sessions.design.pinned, true);
+});
+
+test('a companion downgraded behind a tagged state gets one plain read, and no tag afterwards', async t => {
+  let downgraded = false;
+  const { paths, held, poll } = taggedStateFixture(t, (answer, path) => {
+    if (!downgraded) return answer;
+    if (path !== '/state') throw new Error('422: {"detail":"Only current-profile listing parameters are accepted"}');
+    const { page_tag: _tag, ...plain } = answer;
+    return plain;
+  });
+  await poll();
+  const tag = held().page_tag;
+  downgraded = true;
+  await poll(); await poll();
+  assert.equal(held().version, 1);
+  assert.deepEqual(paths, ['/state', `/state?if_page=${tag}`, '/state', '/state']);
 });
 
 for (const cut of ['rename', 'ABA', 'dispose']) test(`conditional reads cannot reuse a head across ${cut}`, async t => {

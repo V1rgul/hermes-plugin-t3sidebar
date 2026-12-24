@@ -283,6 +283,9 @@ class HermesT3SidebarStore:
 			connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
 			connection.row_factory = sqlite3.Row
 			try:
+				now = float(self.clock())
+				if not math.isfinite(now):
+					raise ValueError("clock must return a finite UTC epoch timestamp")
 				connection.execute("BEGIN")
 				try:
 					rows = connection.execute("""
@@ -290,14 +293,11 @@ class HermesT3SidebarStore:
 						FROM session_metadata ORDER BY session_id
 					""").fetchall()
 					completions = CompletionStore.read(connection)
-					runs = CompletionStore.read_runs(connection)
+					runs = CompletionStore.read_runs(connection, now)
 				except sqlite3.OperationalError as exc:
 					if not str(exc).startswith(("no such table:", "no such column:")):
 						raise
 				else:
-					now = float(self.clock())
-					if not math.isfinite(now):
-						raise ValueError("clock must return a finite UTC epoch timestamp")
 					if not any(row["state"] == "snoozed" and row["wake_at"] <= now for row in rows):
 						connection.execute("COMMIT")
 						return self._state_rows(rows, completions, runs)
@@ -450,7 +450,7 @@ class HermesT3SidebarStore:
 			result = {}
 			if body is None or not body.minimal:
 				rows = connection.execute("SELECT * FROM session_metadata ORDER BY session_id").fetchall()
-				result = self._state_rows(rows, CompletionStore.read(connection), CompletionStore.read_runs(connection))
+				result = self._state_rows(rows, CompletionStore.read(connection), CompletionStore.read_runs(connection, now))
 			connection.execute("COMMIT")
 			return result
 		except BaseException:
@@ -1479,6 +1479,16 @@ async def no_store(response: Response):
 	response.headers["Cache-Control"] = "no-store"
 
 
+def tagged_response(response, profile, previous):
+	# The SDK has no conditional headers. Compare the whole rendered object, without keeping any server-side snapshots.
+	tag = hashlib.sha256(response.body).hexdigest()
+	if previous == tag:
+		return JSONResponse({"profile": profile, "unchanged": tag}, headers={"Cache-Control": "no-store"})
+	# The rendered object is never empty. Append the hex digest before its closing brace without encoding it again.
+	body = b"".join((memoryview(response.body)[:-1], b',"page_tag":"', tag.encode("ascii"), b'"}'))
+	return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+
 def listing_response(value, profile, previous=None):
 	# card_rows already projects plain JSON. Render in the reader's worker instead of copying the whole page on the event loop.
 	payload = {**value, "profile": profile}
@@ -1491,14 +1501,8 @@ def listing_response(value, profile, previous=None):
 	if b'"_sa' in response.body:
 		return payload
 	if previous is not None:
-		# The SDK has no conditional headers. Compare the fully authorized page, including order, enrichment, pagination and profile, without keeping any server-side snapshots.
-		tag = hashlib.sha256(response.body).hexdigest()
-		if previous == tag:
-			response = JSONResponse({"profile": profile, "unchanged": tag})
-		else:
-			# The rendered object always contains profile. Append the hex digest before its closing brace without encoding all the cards again.
-			body = b"".join((memoryview(response.body)[:-1], b',"page_tag":"', tag.encode("ascii"), b'"}'))
-			response = Response(body, media_type="application/json")
+		# The page is fully authorized and includes order, enrichment, pagination and profile.
+		return tagged_response(response, profile, previous)
 	response.headers["Cache-Control"] = "no-store"
 	return response
 
@@ -1680,8 +1684,9 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 
 	@api.get("/state", response_model=StateRead)
 	def get_state(request: Request):
-		listing_profile(request)
-		return store().state()
+		profile = listing_profile(request, ("if_page",))
+		body = StateRead.model_validate(store().state()).model_dump_json()
+		return tagged_response(Response(body), profile, request.query_params.get("if_page"))
 
 	@api.post("/sessions/{session_id}", response_model=FlowState | None)
 	def update_session(session_id: SessionId, body: SessionAction, request: Request):

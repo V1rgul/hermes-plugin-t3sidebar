@@ -92,7 +92,7 @@ class CompletionHookTests(unittest.TestCase):
 			return {}
 		with closing(sqlite3.connect(self.ledger_path)) as connection:
 			try:
-				return CompletionStore.read_runs(connection)
+				return CompletionStore.read_runs(connection, 0)
 			except sqlite3.OperationalError:
 				return {}
 
