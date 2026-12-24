@@ -870,7 +870,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     try { return await read(...args); }
     catch (error) { if (!(error instanceof SupersededRead)) readRoute = null; throw error; }
   };
-  // The polled GETs can overlap discovery: the route only validates the response, and read tickets discard replies overtaken by a write.
+  // The list and archive-head GETs can overlap discovery: the route only validates the response, and read tickets discard replies overtaken by a write.
   // Check scope again at handoff: a response that arrives before discovery can become stale while waiting.
   async function withRoute(scope, request) {
     const discovery = readRouteFor(scope);
@@ -982,14 +982,6 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       return value;
     }];
   }
-  const ticketedRead = polled(async (scope, path) => {
-    const ticket = generation;
-    readTicket(scope, ticket);
-    const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(path)));
-    const value = qualified(answer(), scope, route);
-    readTicket(scope, ticket);
-    return value;
-  });
   async function searchMessages(scope, query) {
     const value = await fenced(scope, () => ctx.rest(`/search?q=${encodeURIComponent(query)}`));
     if (value?.query !== query || !Array.isArray(value?.results)) throw new Error('Invalid message search response.');
@@ -1087,7 +1079,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
     list: polled(async scope => {
       const ticket = generation;
       readTicket(scope, ticket);
-      const [route, answer] = await listingHead(scope, ticket, 'sessions', HISTORY_PAGE_SIZE);
+      const [, answer] = await listingHead(scope, ticket, 'sessions', HISTORY_PAGE_SIZE);
       try {
         const value = await answer();
         readTicket(scope, ticket); return value;
@@ -1095,7 +1087,9 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         readTicket(scope, ticket);
         if (error instanceof SupersededRead) throw error;
         readRoute = null;
-        const value = await fenced(scope, () => env.host.listPersistedSessions(route, { profile: servedProfile(scope, route), limit: HISTORY_PAGE_SIZE }));
+        // The native listing reads the profile its route names, so a remembered route could show another profile's rows.
+        const current = await routeFor(scope);
+        const value = await fenced(scope, () => env.host.listPersistedSessions(current, { profile: servedProfile(scope, current), limit: HISTORY_PAGE_SIZE }));
         readTicket(scope, ticket);
         return { ...value, capped: true, companionError: error.message };
       }
@@ -1132,8 +1126,19 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       }
       return { sessions, has_more };
     }),
-    cards: (scope, ids) => ticketedRead(scope, `/cards?${ids.map(id => `id=${encodeURIComponent(id)}`).join('&')}`),
-    runtime: scope => ticketedRead(scope, '/runtime'),
+    cards: polled(async (scope, ids) => {
+      const ticket = generation;
+      readTicket(scope, ticket);
+      const query = ids.map(id => `id=${encodeURIComponent(id)}`).join('&');
+      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest(`/cards?${query}`)));
+      const value = qualified(answer(), scope, route);
+      readTicket(scope, ticket);
+      return value;
+    }),
+    runtime: polled(async scope => {
+      const route = await readRouteFor(scope);
+      return qualified(await fenced(scope, () => ctx.rest('/runtime')), scope, route);
+    }),
     expanded: polled(async (scope, pages) => {
       const ticket = generation;
       readTicket(scope, ticket);
