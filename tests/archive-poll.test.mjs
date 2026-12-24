@@ -17,10 +17,10 @@ function pollClock(t) {
   t.mock.timers.enable({ apis: ['setInterval'] });
   return async seconds => { for (let step = 0; step < seconds; step += 5) { await act(async () => t.mock.timers.tick(5000)); await tick(); } };
 }
-async function mount(t) {
-  const controller = flow.createController(mock.ctx), root = createRoot(document.querySelector('#app'));
+async function mount(t, ctx = mock.ctx) {
+  const controller = flow.createController(ctx), root = createRoot(document.querySelector('#app'));
   t.after(async () => { await act(async () => root.unmount()); controller.dispose(); mock.reset(); });
-  await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(flow.HermesT3Sidebar, { ctx: mock.ctx, controller }))));
+  await act(async () => root.render(React.createElement(QueryClientProvider, { client: mock.queryClient }, React.createElement(flow.HermesT3Sidebar, { ctx, controller }))));
   await tick(); await tick();
   return controller;
 }
@@ -67,4 +67,29 @@ test('a session archived elsewhere moves to Archived with the poll that drops it
   mock.calls.length = 0;
   await act(async () => controller.mutate(flow.captureScope(), 'readme', { action: 'archive' })); await tick();
   assert.deepEqual([shelf('readme'), reads('/archives')], [['archived'], 1], 'the sidebar\'s own archive only makes its usual refresh');
+});
+
+for (const loaded of [true, false]) test(`a session leaving the listing during ${loaded ? 'an' : 'the first'} archives read is found by one read started afterwards`, async t => {
+  let held = null;
+  const wait = pollClock(t), rest = async (path, options) => {
+    const value = await mock.ctx.rest(path, options);
+    if (held && path.startsWith('/archives')) await new Promise(resolve => held.push(resolve));
+    return value;
+  };
+  const release = async index => { held[index](); await tick(); };
+  // A current companion answers each poll separately; an older one makes the new read wait for the one in flight.
+  mock.control.metadata.listing_tags = true;
+  if (!loaded) held = [];
+  await mount(t, { ...mock.ctx, rest });
+  if (loaded) { held = []; await wait(30); }
+  assert.equal(held.length, 1);
+  mock.calls.length = 0;
+  mock.control.rows.find(item => item.id === 'design').archived = true;
+  await wait(5);
+  if (!loaded) await release(0);
+  assert.deepEqual([held.length, shelf('design')], [2, []]);
+  await release(1);
+  if (loaded) await release(0);
+  await wait(20);
+  assert.deepEqual([reads('/archives'), shelf('design')], [1, ['archived']]);
 });

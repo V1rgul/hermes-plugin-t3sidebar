@@ -552,6 +552,18 @@ test('a companion downgraded behind a tagged state gets one plain read, and no t
   assert.deepEqual(paths, ['/state', `/state?if_page=${tag}`, '/state', '/state']);
 });
 
+test('a tagged state read that fails for another reason is not sent again without its tag', async t => {
+  const { paths, held, poll } = taggedStateFixture(t, (answer, path) => {
+    if (path !== '/state') throw new Error('503: {"detail":"unavailable"}');
+    return answer;
+  });
+  await poll();
+  const first = held();
+  await assert.rejects(poll(), /503/);
+  assert.equal(held() === first, true);
+  assert.deepEqual(paths, ['/state', `/state?if_page=${first.page_tag}`]);
+});
+
 for (const cut of ['rename', 'ABA', 'dispose']) test(`conditional reads cannot reuse a head across ${cut}`, async t => {
   const pending = gate(); t.after(pending.release);
   const { client, controller, scope, heads, tags } = conditionalFixture(t, async (answer, call) => {

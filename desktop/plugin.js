@@ -3375,10 +3375,13 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const listedBefore = useRef(null), refetchArchives = archives.refetch;
   useEffect(() => {
     if (!sessions.data || sessions.data.capped) return;
+    listedBefore.current ??= rich;
+    // A first archives read cannot be restarted, only joined, and may predate the change: compare once it has answered.
+    if (!archives.data) return;
     const shown = new Set([...rich, ...archivedRows].map(durableId));
-    if (listedBefore.current?.some(row => !shown.has(durableId(row)))) void refetchArchives();
+    if (listedBefore.current.some(row => !shown.has(durableId(row)))) void refetchArchives();
     listedBefore.current = rich;
-  }, [sessions.data, rich, archivedRows, refetchArchives]);
+  }, [sessions.data, rich, archives.data, archivedRows, refetchArchives]);
   const listed = useMemo(() => mergeStored(rich, extra, true, archivedRows), [rich, extra, archivedRows]);
   // Unlisted roots come from the loaded pages alone, so fetched cards cannot remove themselves from their own query key.
   const unlisted = useMemo(() => unlistedRoots(listed, live), [listed, live]);
@@ -6336,10 +6339,8 @@ export default {
         if (disposed || pending !== work) return;
         pending = null;
         if (!sameScope(scope, captureScope())) return;
-        const refetch = (resources, cancelRefetch) => queryClient.invalidateQueries({ queryKey: scopeKey(scope), predicate: query => resources.includes(query.queryKey[4]), refetchType: 'active' }, { cancelRefetch });
-        if (!work.history) return refetch(['runtime'], false);
-        // An archives read in flight can predate this event, and its next poll is too far away to correct it: restart it.
-        return Promise.all([refetch([...ROW_FEEDS.filter(feed => feed !== 'archives'), 'metadata', 'stats'], false), refetch(['archives'], true)]);
+        const resources = work.history ? [...ROW_FEEDS, 'metadata', 'stats'] : ['runtime'];
+        return queryClient.invalidateQueries({ queryKey: scopeKey(scope), predicate: query => resources.includes(query.queryKey[4]), refetchType: 'active' }, { cancelRefetch: false });
       }).catch(() => { /* The pane handles errors stored by TanStack Query. */ });
     });
     ctx.onDispose(() => { disposed = true; pending = null; sound.dispose(); controller.dispose(); disposeEvent(); for (const root of ['hermes-t3sidebar', 'hermes-t3sidebar-drafts', 'hermes-t3sidebar-draft-sync', 'hermes-t3sidebar-preferences', 'hermes-t3sidebar-settings', USAGE_ROOT]) { void queryClient.cancelQueries({ queryKey: [root] }); queryClient.removeQueries({ queryKey: [root] }); } });

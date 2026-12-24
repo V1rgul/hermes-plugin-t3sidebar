@@ -442,6 +442,18 @@ class BackendTests(unittest.TestCase):
 		self.assertTrue(all(row["pinned"] for row in sessions.values()))
 		self.assertEqual(sessions["shared"]["state"], "settled")
 
+	def test_a_snooze_that_ends_while_the_state_is_being_read_wakes_in_that_reply(self):
+		wake = self.now + 1
+		self.act("snooze", wake_at=wake)
+		read = backend.CompletionStore.read
+
+		def slow_read(connection):
+			self.now = wake
+			return read(connection)
+
+		with patch.object(backend.CompletionStore, "read", side_effect=slow_read):
+			self.assertEqual(self.state()["sessions"]["durable-1"]["woke_at"], wake)
+
 	def test_invalid_mutation_rolls_back_due_sweep(self):
 		self.act("snooze", wake_at=self.now + 1)
 		self.now += 2

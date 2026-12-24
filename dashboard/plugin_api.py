@@ -283,9 +283,6 @@ class HermesT3SidebarStore:
 			connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, isolation_level=None)
 			connection.row_factory = sqlite3.Row
 			try:
-				now = float(self.clock())
-				if not math.isfinite(now):
-					raise ValueError("clock must return a finite UTC epoch timestamp")
 				connection.execute("BEGIN")
 				try:
 					rows = connection.execute("""
@@ -293,6 +290,10 @@ class HermesT3SidebarStore:
 						FROM session_metadata ORDER BY session_id
 					""").fetchall()
 					completions = CompletionStore.read(connection)
+					# These reads can wait for a writer. An earlier clock would miss a snooze that ends meanwhile.
+					now = float(self.clock())
+					if not math.isfinite(now):
+						raise ValueError("clock must return a finite UTC epoch timestamp")
 					runs = CompletionStore.read_runs(connection, now)
 				except sqlite3.OperationalError as exc:
 					if not str(exc).startswith(("no such table:", "no such column:")):
@@ -1479,13 +1480,13 @@ async def no_store(response: Response):
 	response.headers["Cache-Control"] = "no-store"
 
 
-def tagged_response(response, profile, previous):
+def tagged_response(rendered, profile, previous):
 	# The SDK has no conditional headers. Compare the whole rendered object, without keeping any server-side snapshots.
-	tag = hashlib.sha256(response.body).hexdigest()
+	tag = hashlib.sha256(rendered).hexdigest()
 	if previous == tag:
 		return JSONResponse({"profile": profile, "unchanged": tag}, headers={"Cache-Control": "no-store"})
 	# The rendered object is never empty. Append the hex digest before its closing brace without encoding it again.
-	body = b"".join((memoryview(response.body)[:-1], b',"page_tag":"', tag.encode("ascii"), b'"}'))
+	body = b"".join((memoryview(rendered)[:-1], b',"page_tag":"', tag.encode("ascii"), b'"}'))
 	return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
@@ -1502,7 +1503,7 @@ def listing_response(value, profile, previous=None):
 		return payload
 	if previous is not None:
 		# The page is fully authorized and includes order, enrichment, pagination and profile.
-		return tagged_response(response, profile, previous)
+		return tagged_response(response.body, profile, previous)
 	response.headers["Cache-Control"] = "no-store"
 	return response
 
@@ -1685,8 +1686,8 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	@api.get("/state", response_model=StateRead)
 	def get_state(request: Request):
 		profile = listing_profile(request, ("if_page",))
-		body = StateRead.model_validate(store().state()).model_dump_json()
-		return tagged_response(Response(body), profile, request.query_params.get("if_page"))
+		body = StateRead.model_validate(store().state()).model_dump_json().encode()
+		return tagged_response(body, profile, request.query_params.get("if_page"))
 
 	@api.post("/sessions/{session_id}", response_model=FlowState | None)
 	def update_session(session_id: SessionId, body: SessionAction, request: Request):
