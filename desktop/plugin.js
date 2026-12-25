@@ -4596,6 +4596,18 @@ function refreshAuth(ctx, client, scope, provider, account, peek = false) {
   authRefreshes.set(id, run);
   return run;
 }
+// The approving poll waits for a full sampler pass, like a renewal.
+function claudeSignIn(ctx, client, scope) {
+  const rest = (path, options) => sameScope(scope, captureScope()) ? ctx.rest(`/usage/limits/sign-in${path}`, options) : Promise.reject(new Error('Source/profile changed; start the sign-in again.'));
+  const at = ({ provider, session }) => `/${encodeURIComponent(provider)}/${encodeURIComponent(session)}`;
+  return {
+    start: () => rest('', { method: 'POST', timeoutMs: 60_000 }),
+    poll: (flight, wait) => rest(`${at(flight)}?wait=${wait}`, { timeoutMs: 120_000 }),
+    submit: (flight, code) => rest(`${at(flight)}/code`, { method: 'POST', body: { code } }),
+    cancel: ({ session }) => rest(`/${encodeURIComponent(session)}`, { method: 'DELETE' }).catch(() => {}),
+    done: () => rereadLimits(client, scope),
+  };
+}
 // Apply the server’s cooldown from receipt on the monotonic clock so wall-clock skew cannot shift it.
 export function collectAllowedAt(data) {
   const wait = data?.sampler?.next_collect_at - data?.generated_at;
@@ -4693,6 +4705,7 @@ function ScopedUsagePage({ ctx, scope, view }) {
   const auth = useMemo(() => ({
     refresh: (provider, account, peek) => refreshAuth(ctx, client, scope, provider, account, peek),
     copy: text => ctx.os.writeClipboard(text),
+    signIn: claudeSignIn(ctx, client, scope),
   }), [ctx, client, scope]);
   const toolbar = h(Fragment, null,
     h('span', { className: 'su-spacer' }),
@@ -5454,7 +5467,7 @@ function AuthRefresh({ provider, account, auth }) {
   }, [busy, provider, account.id, auth]);
   const onClick = () => { void auth.refresh(provider, account.id); setBusy(true); };
   // Claude Code's own login is no pool account, so no `hermes auth refresh` command names it.
-  const title = provider === 'anthropic' && account.id === 'claude-code' ? 'Have Claude Code renew its own login' : `hermes auth refresh ${provider} ${account.id}`;
+  const title = isClaudeCode(provider, account) ? 'Have Claude Code renew its own login' : `hermes auth refresh ${provider} ${account.id}`;
   return pageTipped(title, h('button', { type: 'button', className: 'su-redeem-use su-auth-action', 'data-state': 'auth', disabled: busy, 'aria-busy': busy, onClick },
     h('span', { className: 'su-redeem-use-row' }, icon('RotateClockwiseKey', '↻'), 'Refresh auth', busy ? h('span', { className: 'su-spinner', 'aria-hidden': true }) : null)));
 }
@@ -5464,6 +5477,68 @@ function AuthAdd({ provider, auth }) {
   return pageTipped(command, h('button', { type: 'button', className: 'su-redeem-use su-auth-action', 'data-state': 'unknown', onClick: () => void auth.copy(command).then(ok => { if (ok) flash('command'); }) },
     h('span', { className: 'su-redeem-use-row' }, icon('Copy', '⧉'), h('code', null, copied ? 'copied' : 'auth add'))));
 }
+const isClaudeCode = (provider, account) => provider === 'anthropic' && account.id === 'claude-code';
+// Renewal cannot revive a sign-in that ended, and Claude Code's own login has no `hermes auth add`: Hermes runs `claude auth login` on its host instead.
+function SignInAgain({ auth }) {
+  const [open, setOpen] = useState(false), close = useCallback(() => setOpen(false), []);
+  return h(Fragment, null,
+    pageTipped('claude auth login', h('button', { type: 'button', className: 'su-redeem-use su-auth-action', 'data-state': 'auth', 'aria-haspopup': 'dialog', onClick: () => setOpen(true) },
+      h('span', { className: 'su-redeem-use-row' }, icon('LogIn', '→'), 'Sign in again'))),
+    open ? h(SignInDialog, { auth, close }) : null);
+}
+const SIGN_IN_POLL_GAP_MS = 500;
+function SignInDialog({ auth, close }) {
+  const [attempt, setAttempt] = useState(0), [url, setUrl] = useState(null), [code, setCode] = useState(''), [sending, setSending] = useState(false);
+  const [message, setMessage] = useState(null), [error, setError] = useState(null), flight = useRef(null);
+  useEffect(() => {
+    let live = true, running = null, page = null;
+    setUrl(null); setCode(''); setSending(false); setMessage(null); setError(null);
+    (async () => {
+      try {
+        const started = await auth.signIn.start();
+        // Closed while Claude Code was starting: stop it rather than leave it waiting for a code.
+        if (!live) { void auth.signIn.cancel(started); return; }
+        flight.current = running = started;
+        for (;;) {
+          const asked = monotonicNow();
+          // Hermes answers a held poll on a change after it was asked, so hold briefly until the page is known.
+          const state = await auth.signIn.poll(started, page ? 20 : 1);
+          if (!live) return;
+          if (state.status === 'approved') { running = null; await auth.signIn.done(); if (live) close(); return; }
+          if (state.status !== 'pending') { running = null; throw new Error(state.error || 'The sign-in did not finish.'); }
+          if (!page && /^https:\/\//.test(state.auth_url ?? '')) { page = state.auth_url; setUrl(page); sdk.openExternalLink(page); }
+          setMessage(state.message);
+          if (state.message) setSending(false);
+          await new Promise(resolve => setTimeout(resolve, Math.max(0, SIGN_IN_POLL_GAP_MS - (monotonicNow() - asked))));
+          if (!live) return;
+        }
+      } catch (failure) {
+        if (running) void auth.signIn.cancel(running);
+        running = null;
+        if (live) setError(failure?.message || 'The sign-in did not finish.');
+      }
+    })();
+    return () => { live = false; if (running) void auth.signIn.cancel(running); };
+  }, [auth, attempt, close]);
+  const submit = event => {
+    event.preventDefault();
+    if (!code.trim() || sending || !url) return;
+    setSending(true); setMessage(null);
+    auth.signIn.submit(flight.current, code.trim()).catch(failure => { setSending(false); setMessage(failure?.message || 'The code was not sent.'); });
+  };
+  return h(sdk.Dialog, { open: true, onOpenChange: next => { if (!next) close(); } },
+    h(sdk.DialogContent, { className: 'su-sign-in' },
+      h(sdk.DialogHeader, null, h(sdk.DialogTitle, null, 'Sign in to Claude Code again'),
+        h(sdk.DialogDescription, null, url ? 'Approve access on the page that opened, then paste the code it shows.' : error ? 'The sign-in stopped.' : 'Starting Claude Code on the Hermes host…')),
+      error ? h('div', { role: 'alert', className: 'su-sign-in-problem' }, error) : url ? h('form', { id: 'su-sign-in', className: 'su-sign-in-form', onSubmit: submit },
+        h('button', { type: 'button', className: 'su-link', onClick: () => sdk.openExternalLink(url) }, 'Open the sign-in page again'),
+        h(sdk.Input, { 'aria-label': 'Sign-in code', placeholder: 'Sign-in code', autoComplete: 'off', spellCheck: false, autoFocus: true, value: code, disabled: sending, onChange: event => setCode(event.target.value) }),
+        message ? h('div', { role: 'alert', className: 'su-sign-in-problem' }, message) : null) : null,
+      h(sdk.DialogFooter, null,
+        h(sdk.Button, { type: 'button', variant: 'ghost', onClick: close }, 'Cancel'),
+        error ? h(sdk.Button, { type: 'button', onClick: () => setAttempt(value => value + 1) }, 'Try again')
+          : h(sdk.Button, { type: 'submit', form: 'su-sign-in', disabled: !url || !code.trim() || sending, 'aria-busy': sending || !url }, sending ? 'Signing in…' : 'Sign in'))));
+}
 function LimitAccount({ provider, account, selected, now, redeem, unsettled, auth }) {
   const [preview, setPreview] = useState(null);
   const setPreviewing = useCallback(on => setPreview(on ? () => codexResetGain : null), []);
@@ -5471,7 +5546,7 @@ function LimitAccount({ provider, account, selected, now, redeem, unsettled, aut
   const label = planLabel(provider, account.plan), units = planWeight(provider, account.plan, selected || 'weekly'), unknown = planUnknown(provider, account.plan);
   const status = accountStatus(account.error);
   // The badge is the status of what is known about the account; a 401 is a token the provider rejects while Hermes still trusts it, `token_expired` one already past its own expiry.
-  const action = !auth ? null : status?.status === 401 || status?.kind === 'token_expired' ? h(AuthRefresh, { provider, account, auth })
+  const action = !auth ? null : status?.status === 401 || status?.kind === 'token_expired' ? h(Fragment, null, h(AuthRefresh, { provider, account, auth }), isClaudeCode(provider, account) ? h(SignInAgain, { auth }) : null)
     : status?.kind === 'credential_dead' ? h(AuthAdd, { provider, auth }) : null;
   return h('div', { className: 'su-account', 'data-account': account.id },
     h('div', { className: 'su-account-head' },
@@ -5797,6 +5872,7 @@ ${SEGMENTED_FALLBACK_CSS}
 .su-account-side{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:6px 8px;margin-left:auto}.su-account-side .su-muted{white-space:nowrap}.su-account-side .su-muted[data-stale=true]{color:var(--ui-orange,#db704b)}
 .su-status{display:inline-flex;align-items:center;gap:3px;white-space:nowrap}.su-status svg{width:11px;height:11px;flex:none}.su-status code{font-size:10px}.su-status-sep{opacity:.55}
 /* Same box as Use one, never smaller; the spinner sits inside the button after its label. */
+.su-sign-in-form{display:grid;gap:10px;justify-items:start}.su-sign-in-form input{width:100%}.su-sign-in-problem{font-size:12px;color:var(--dt-destructive,#cf2d56)}
 .su-auth-action{min-height:28px}.su-auth-action:disabled{cursor:progress}.su-redeem-use[data-state=auth]{--su-redeem:var(--ui-accent)}.su-auth-action code{font-size:10.5px}
 .su-spinner{width:11px;height:11px;flex:none;border-radius:50%;border:1.6px solid color-mix(in srgb,currentColor 25%,transparent);border-top-color:currentColor;animation:su-spin .8s linear infinite}
 @media(prefers-reduced-motion:reduce){.su-spinner{animation-duration:2.4s}}

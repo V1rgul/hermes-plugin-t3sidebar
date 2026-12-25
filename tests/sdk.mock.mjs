@@ -198,6 +198,7 @@ export const ctx = {
     if (path === '/usage/limits/redeem') return clone(typeof control.redeemResult === 'function' ? await control.redeemResult(options?.body) : control.redeemResult ?? { status: 'reset', available_count: 1, windows_reset: 2, profile: host.state.profile.get() || 'default' });
     // The backend renews the login, then reads every account again; a test changes `usageLimits` in `authRefreshResult` to play that reading.
     if (path === '/usage/limits/auth-refresh') return clone(typeof control.authRefreshResult === 'function' ? await control.authRefreshResult(options?.body) : control.authRefreshResult ?? { status: 'refreshed', profile: host.state.profile.get() || 'default' });
+    if (path.startsWith('/usage/limits/sign-in')) return clone(await control.signIn(path, options));
     if (path === '/usage/limits/collect') {
       if (control.collectResult !== undefined) return clone(typeof control.collectResult === 'function' ? await control.collectResult() : control.collectResult);
       const now = Date.now() / 1000, state = (control.collects ??= {})[collectKey()] ??= { last: null, next: null }, due = !(state.next > now);
@@ -620,6 +621,15 @@ export function ConfirmDialog({ open, onClose, onConfirm, title, description, ch
   h('button', { type: 'button', disabled: busy, onClick: onClose }, cancelLabel),
   h('button', { type: 'button', disabled: busy, 'data-destructive': destructive, onClick: () => void run() }, busy ? busyLabel : confirmLabel)), document.body) : null;
 }
+export function Dialog({ open, onOpenChange, children }) {
+  return open ? createPortal(h('div', { role: 'dialog', 'aria-modal': true, className: 'mock-popover', style: { position: 'fixed', left: 310, top: 80 }, onKeyDown: event => { if (event.key === 'Escape') onOpenChange(false); } }, children), document.body) : null;
+}
+export function DialogContent({ children, className }) { return h('div', { className }, children); }
+export function DialogHeader({ children }) { return h('div', null, children); }
+export function DialogTitle({ children }) { return h('h2', null, children); }
+export function DialogDescription({ children }) { return h('p', null, children); }
+export function DialogFooter({ children }) { return h('div', null, children); }
+export function openExternalLink(href) { calls.push(['external', href]); }
 // Use SVGs so fixture renders do not depend on Desktop's icon font.
 export function Codicon({ name, size, ...props }) {
   const path = { home: 'M3 11l9-8 9 8M5 10v11h14V10M10 21v-7h4v7', tools: 'M14 3a6 6 0 0 0-7 7L2 15l7 7 5-5a6 6 0 0 0 7-7l-4 4-5-5 4-4Z', discard: 'M3 10l5-5M3 10l5 5M3 10h11a6 6 0 0 1 0 12', calendar: 'M4 5h16v16H4ZM4 10h16M8 2v6M16 2v6M8 14h2M14 14h2M8 18h2' }[name] || 'M3 5h6l2 3h10v12H3Z';
@@ -680,6 +690,7 @@ export const icons = Object.fromEntries(Object.entries({
   Settings2: 'M4 7h16M4 17h16M8 4v6M16 14v6', List: 'M4 6h16M4 12h16M4 18h16', FolderTree: 'M4 4v16h16M4 12h10M14 9h6v6h-6',
   ListFilter: 'M4 5h16M7 12h10M10 19h4', ChevronUp: 'M6 15l6-6 6 6', ChevronDown: 'M6 9l6 6 6-6', ChevronRight: 'M9 6l6 6-6 6',
   HelpCircle: 'M12 8v5M12 16v1M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0', LoaderCircle: 'M20 12a8 8 0 1 1-8-8',
+  LogIn: 'M9 8V5h11v14H9v-3M3 12h12M12 9l3 3-3 3',
   Clock: 'M12 7v5l3 2M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0',
   Bell: 'M10 5a2 2 0 1 1 4 0a7 7 0 0 1 4 6v3a4 4 0 0 0 2 3H4a4 4 0 0 0 2-3v-3a7 7 0 0 1 4-6M9 17v1a3 3 0 0 0 6 0v-1',
   Sun: 'M12 8a4 4 0 1 1 0 8 4 4 0 0 1 0-8M12 2v2M12 20v2M2 12h2M20 12h2M5 5l2 2M17 17l2 2M5 19l2-2M17 7l2-2',

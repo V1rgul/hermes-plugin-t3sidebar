@@ -1714,12 +1714,87 @@ test('an expired or rejected login offers Refresh auth for every provider', asyn
   for (const disclosure of [...$$('.su-disclosure')]) await click(disclosure);
   const action = id => $(`.su-account[data-account="${id}"] .su-auth-action`);
   assert.deepEqual(['claude-code', 'a00001', 'a00002', 'x00001', 'x00002'].map(id => action(id)?.textContent ?? null), ['Refresh auth', 'Refresh auth', null, 'Refresh auth', null]);
+  assert.deepEqual($$('.su-auth-action').filter(node => node.textContent === 'Sign in again').map(node => node.closest('.su-account').dataset.account), ['claude-code'], 'the other providers have no login of their own CLI to renew');
   assert.deepEqual(['claude-code', 'a00001', 'x00001'].map(id => tipText(action(id))),
     ['Have Claude Code renew its own login', 'hermes auth refresh anthropic a00001', 'hermes auth refresh xai-oauth x00001'], 'no hermes command names Claude Code\'s own login');
   const bodies = [];
   mock.control.authRefreshResult = async body => { bodies.push(body); return { status: 'refreshed', profile: 'default' }; };
   for (const id of ['claude-code', 'x00001']) await click(action(id));
   assert.deepEqual(bodies, [{ provider: 'anthropic', account: 'claude-code' }, { provider: 'xai-oauth', account: 'x00001' }]);
+});
+
+// Plays Hermes's sign-in: each poll answers with the next queued state, and waits when none is left.
+function playSignIn() {
+  const requests = [], states = [], waiting = [];
+  const push = state => { const next = { status: 'pending', auth_url: null, message: null, error: null, ...state }; if (waiting.length) waiting.shift()(next); else states.push(next); };
+  mock.control.signIn = (path, options) => {
+    const method = options?.method ?? 'GET';
+    requests.push([method, path, options?.body]);
+    if (method === 'GET') return states.length ? states.shift() : new Promise(resolve => waiting.push(resolve));
+    return method === 'POST' && path === '/usage/limits/sign-in' ? { session: 's1', provider: 'claude-plugin', profile: 'default' } : { ok: true };
+  };
+  return { requests, push, sent: method => requests.filter(([name]) => name === method).map(([, path, body]) => body ? [path, body] : path) };
+}
+const PAGE = 'https://claude.ai/oauth/authorize?x';
+const setInput = async (node, value) => { await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(node, value); node.dispatchEvent(new window.Event('input', { bubbles: true })); }); };
+const settle = async check => { for (let n = 0; n < 100 && !check(); n++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); }); assert.equal(check(), true); };
+const openClaudeSignIn = async (error = 'token_expired') => {
+  const pool = resetsPool(Date.now() / 1000, { grants: [] });
+  pool.providers[0].accounts[0].error = error;
+  mock.control.usageLimits = pool;
+  plugin.register(mock.ctx); await render(limitsPage()); await click($('.su-disclosure'));
+  const button = $$('.su-auth-action').find(node => node.textContent === 'Sign in again');
+  return { pool, button };
+};
+
+test('Claude Code can be signed in again from its card: the page opens, a refused code can be retried, and the limits are read again', async () => {
+  const flow = playSignIn(), { pool, button: signIn } = await openClaudeSignIn();
+  assert.equal(tipText(signIn), 'claude auth login');
+  await click(signIn);
+  assert.match(dialog().textContent, /Starting Claude Code/);
+  flow.push({ auth_url: PAGE });
+  await settle(() => !!dialog().querySelector('input'));
+  assert.deepEqual(mock.calls.filter(call => call[0] === 'external').map(call => call[1]), [PAGE], 'the page opens once by itself');
+  await setInput(dialog().querySelector('input'), ' wrong#code ');
+  await click(button('Sign in'));
+  assert.equal(button('Signing in…').disabled, true);
+  await settle(() => flow.sent('GET').length === 2);
+  flow.push({ auth_url: PAGE, message: 'Invalid code' });
+  await settle(() => dialog().querySelector('[role=alert]')?.textContent === 'Invalid code');
+  assert.equal(button('Sign in').disabled, false, 'a refused code can be corrected');
+  const healed = structuredClone(pool); healed.providers[0].accounts[0].error = null;
+  mock.control.usageLimits = healed;
+  await settle(() => flow.sent('GET').length === 3);
+  flow.push({ status: 'approved' });
+  await settle(() => dialog() === null);
+  await settle(() => $('.su-status') === null);
+  assert.deepEqual(flow.sent('GET'), [1, 20, 20].map(wait => `/usage/limits/sign-in/claude-plugin/s1?wait=${wait}`));
+  assert.deepEqual(flow.sent('POST'), ['/usage/limits/sign-in', ['/usage/limits/sign-in/claude-plugin/s1/code', { code: 'wrong#code' }]]);
+  assert.deepEqual(flow.sent('DELETE'), [], 'a finished sign-in is not cancelled');
+});
+
+test('closing the Claude Code sign-in stops it on the host, also while it is still starting', async () => {
+  const flow = playSignIn(), { button: signIn } = await openClaudeSignIn('http_401');
+  await click(signIn); await click(button('Cancel'));
+  await settle(() => flow.sent('DELETE').length === 1);
+  const play = mock.control.signIn; let release;
+  mock.control.signIn = async (path, options) => { if (options?.method === 'POST') await new Promise(resolve => { release = resolve; }); return play(path, options); };
+  await click(signIn); await click(button('Cancel'));
+  release();
+  await settle(() => flow.sent('DELETE').length === 2);
+  assert.deepEqual([dialog() === null, flow.sent('DELETE')], [true, ['/usage/limits/sign-in/s1', '/usage/limits/sign-in/s1']]);
+});
+
+test('a Claude Code sign-in that fails says why, never opens a page that is not https, and can be tried again', async () => {
+  const flow = playSignIn(), { button: signIn } = await openClaudeSignIn();
+  await click(signIn);
+  flow.push({ auth_url: 'http://example.invalid/' }); flow.push({ status: 'error', error: 'Login expired' });
+  await settle(() => dialog().querySelector('[role=alert]')?.textContent === 'Login expired');
+  assert.equal(mock.calls.some(call => call[0] === 'external'), false);
+  await click(button('Try again'));
+  assert.equal(flow.sent('POST').length, 2);
+  assert.equal(dialog().querySelector('[role=alert]') === null, true);
+  await click(button('Cancel'));
 });
 
 test('a login Hermes retired offers its sign-in command instead of a renewal', async () => {
