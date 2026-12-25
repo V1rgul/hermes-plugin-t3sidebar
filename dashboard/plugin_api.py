@@ -38,6 +38,7 @@ usage_history = _load_sibling("hermes_t3sidebar_usage_history", "usage_history.p
 usage_limits = _load_sibling("hermes_t3sidebar_shared_modules", "shared_modules.py").load_limits_module()
 banked_reset = _load_sibling("hermes_t3sidebar_banked_reset", "banked_reset.py")
 auth_refresh = _load_sibling("hermes_t3sidebar_auth_refresh", "auth_refresh.py")
+claude_sign_in = _load_sibling("hermes_t3sidebar_claude_sign_in", "claude_sign_in.py")
 native_store = _load_sibling("hermes_t3sidebar_native_store", "native_store.py")
 session_drafts = _load_sibling("hermes_t3sidebar_session_drafts", "session_drafts.py")
 gateway_processes = _load_sibling("hermes_t3sidebar_gateway_processes", "gateway_processes.py")
@@ -190,6 +191,13 @@ class AuthRefresh(BaseModel):
 
 	provider: Literal[usage_limits.VETTED_PROVIDERS]
 	account: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+class SignInCode(BaseModel):
+	model_config = ConfigDict(extra="forbid", strict=True)
+
+	# One line: Hermes types it into the CLI's prompt.
+	code: str = Field(pattern=r"^\S{1,4096}$")
 
 
 class DraftChange(BaseModel):
@@ -1837,6 +1845,33 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 			except Exception:
 				pass
 		return {"status": value.get("status"), "profile": profile}
+
+	@api.post("/usage/limits/sign-in")
+	async def start_sign_in(request: Request):
+		profile = listing_profile(request)
+		return {**await claude_sign_in.start(request, usage_limits), "profile": profile}
+
+	@api.get("/usage/limits/sign-in/{provider}/{session}")
+	async def poll_sign_in(provider: str, session: str, request: Request, wait: int = Query(0, ge=0, le=20)):
+		profile = listing_profile(request, ("wait",))
+		value = await claude_sign_in.poll(session, provider, wait)
+		running = sampler() if value["status"] == "approved" else None
+		if running is not None:
+			try:
+				await asyncio.to_thread(running.run_once)
+			except Exception:
+				pass
+		return {**value, "profile": profile}
+
+	@api.post("/usage/limits/sign-in/{provider}/{session}/code")
+	async def submit_sign_in(provider: str, session: str, body: SignInCode, request: Request):
+		listing_profile(request)
+		return await claude_sign_in.submit(session, provider, body.code, request)
+
+	@api.delete("/usage/limits/sign-in/{session}")
+	async def cancel_sign_in(session: str, request: Request):
+		listing_profile(request)
+		return await claude_sign_in.cancel(session, request)
 
 	return api
 

@@ -613,13 +613,17 @@ def claude_code_login(clock=time.time):
 	return {"token": entry["accessToken"].strip(), "expired": expired}
 
 
+def claude_code_provider(symbols):
+	"""The Hermes provider that uses Claude Code's login: Hermes's built-in one refuses it once a provider plugin of this home serves it."""
+	if symbols.get("list_providers") is None or symbols.get("provider_source") is None:
+		return "anthropic"
+	return next((profile.name for profile in symbols["list_providers"]()
+		if "claude_code" in (getattr(profile, "serves_cli_logins", None) or ()) and symbols["provider_source"](profile.name) == "user"), "anthropic")
+
+
 def renew_claude_code(symbols):
-	"""Have the Hermes provider that uses Claude Code's login renew it, through its keyless usage read. Hermes's built-in provider refuses that login once a provider plugin of this home serves it; that plugin's read runs Claude Code, which renews its own login."""
-	provider = "anthropic"
-	if symbols.get("list_providers") is not None and symbols.get("provider_source") is not None:
-		provider = next((profile.name for profile in symbols["list_providers"]()
-			if "claude_code" in (getattr(profile, "serves_cli_logins", None) or ()) and symbols["provider_source"](profile.name) == "user"), provider)
-	symbols["fetch_account_usage"](provider)
+	"""Have the provider that uses Claude Code's login renew it, through its keyless usage read; a provider plugin's read runs Claude Code, which renews its own login."""
+	symbols["fetch_account_usage"](claude_code_provider(symbols))
 
 
 def _fetch_claude_profile_plan(token):
