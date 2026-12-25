@@ -1802,8 +1802,7 @@ const CSS = `
 @keyframes sf-shimmer{from{background-position:100% 0}to{background-position:0 0}}
 /* No-match state at the top of the list, under the search field. */
 .sf-empty.sf-no-match{display:flex;flex-direction:column;gap:2px;flex-shrink:0;padding:6px 10px 8px;font-size:12px;color:var(--ui-text-tertiary)}.sf-no-match-hint{font-size:11px;color:var(--ui-text-quaternary)}.sf-no-match-actions{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 0 -6px}
-/* The cards' shared tooltip anchor: an empty box laid over the hovered part, never hit by the pointer. */
-/* The shared tip's anchor copies the hovered element's box, which may lie outside the sidebar (a menu beside it). Desktop's sidebar container scrolls, so an anchor overflowing the sidebar would raise a scrollbar and shrink the whole sidebar: the clipping layer keeps it out of the overflow while its box still places the tip. */.sf-tip-layer{position:absolute;inset:0;overflow:hidden;pointer-events:none}.sf-tip-anchor{position:absolute;pointer-events:none}.sf-tip-wrap{display:flex;flex-direction:column}.sf-tip-wrap>:disabled{pointer-events:none}
+.sf-tip-wrap{display:flex;flex-direction:column}.sf-tip-wrap>:disabled{pointer-events:none}
 /* Plugin menus fade in while sliding 6px out of the side they open from (from the left for a menu opening on the right of its card), and only fade out. Radix keeps the closing popover mounted until its animation ends. A menu remounted to follow its moving card skips the enter. */@keyframes sf-popover-in{from{opacity:0;transform:var(--sf-popover-from)}}@keyframes sf-popover-out{to{opacity:0}}.sf-popover{--sf-popover-from:translateX(-6px)}.sf-popover[data-side=left]{--sf-popover-from:translateX(6px)}.sf-popover[data-side=bottom]{--sf-popover-from:translateY(-6px)}.sf-popover[data-side=top]{--sf-popover-from:translateY(6px)}.sf-popover[data-state=open]:not([data-sf-following]){animation:sf-popover-in 150ms cubic-bezier(.2,.7,.3,1)}.sf-popover[data-state=closed]{animation:sf-popover-out 150ms ease-in forwards}@media (prefers-reduced-motion:reduce){.sf-popover{--sf-popover-from:none}}
 .sf-menu{display:flex;flex-direction:column;gap:4px;padding:8px;min-width:200px;max-width:290px;color:var(--ui-text-primary)}.sf-menu button{justify-content:flex-start}.sf-menu-title{font-size:11px;color:var(--ui-text-tertiary);margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sf-menu label{font-size:11px}.sf-menu input{width:100%;background:var(--ui-bg-quaternary);color:var(--ui-text-primary);border:1px solid var(--ui-stroke-secondary);padding:5px}.sf-menu p{font-size:10px;color:var(--ui-text-tertiary);margin:4px 0}.sf-error{color:var(--ui-accent)}
 .sf-row .sf-project{gap:4px}/* Start the glyph at the title's left edge; Codicons also carry a 1/16em side bearing. */.sf-row .sf-project-icon{width:auto;min-width:13px;justify-content:flex-start}.sf-row .sf-project-icon>.codicon{margin-left:calc(-1em / 16)}/* Outranks the Working time color: a snoozed card can still be running. */
@@ -2023,7 +2022,7 @@ const metaMotion = node => !!node && typeof node.animate === 'function' && !node
 // Sending clears the composer before the server replies; hold the pencil so it leaves with the card, not just before it.
 const SEND_HOLD_MS = DRAFT_FOCUS_MS;
 const metaGap = node => { try { return parseFloat(node.ownerDocument.defaultView.getComputedStyle(node.parentNode).columnGap) || 0; } catch (_) { return 0; } };
-const metaWidth = node => node.getBoundingClientRect().width;
+const metaWidth = node => node.getBoundingClientRect().width / pageScale(node);
 // Report animation errors outside React’s commit so they cannot unmount the list.
 const metaSafely = run => { try { run(); } catch (error) { queueMicrotask(() => { throw error; }); } };
 // DOM clones do not inherit Web Animations, so they must discard transient animation state.
@@ -2519,7 +2518,7 @@ export function useMenuGlide(key) {
       if (records && !wrapper && records.every(record => withoutTranslate(record.oldValue) === withoutTranslate(node.getAttribute('style')))) return;
       // Radix parks unmeasured popovers at translate(0, -200%).
       if (/-200%/.test(wrapper?.style.transform || '')) return;
-      const box = (wrapper || node).getBoundingClientRect(), now = wrapper ? { x: box.left, y: box.top } : { x: box.left - offset.x, y: box.top - offset.y };
+      const box = (wrapper || node).getBoundingClientRect(), scale = pageScale(node), now = wrapper ? { x: box.left / scale, y: box.top / scale } : { x: box.left / scale - offset.x, y: box.top / scale - offset.y };
       // Do not ease scroll-driven placements or the menu will lag behind its anchor.
       if (natural && performance.now() - scrolled > 100) glide({ x: natural.x - now.x, y: natural.y - now.y });
       else if (!natural && following) glide({ x: previous.x - now.x, y: previous.y - now.y });
@@ -3029,8 +3028,8 @@ function pinShelfBodies(shelves, run, current) {
   const transitions = [shelves, ...sections].flatMap(element => element.getAnimations())
     .filter(animation => ['flex-grow', 'min-height', 'max-height'].includes(animation.transitionProperty));
   if (!transitions.length) return;
-  const bodies = sections.map(section => section.querySelector(':scope > .sf-section-body'));
-  const heights = () => bodies.map(body => body ? body.getBoundingClientRect().height : 0);
+  const bodies = sections.map(section => section.querySelector(':scope > .sf-section-body')), scale = pageScale(shelves);
+  const heights = () => bodies.map(body => body ? body.getBoundingClientRect().height / scale : 0);
   const start = heights(), times = transitions.map(animation => animation.currentTime);
   for (const animation of transitions) animation.currentTime = animation.effect.getComputedTiming().endTime;
   const end = heights();
@@ -3190,6 +3189,8 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, close
     ...indexes.map(index => h('div', { key: entries[index].key, ref: windowed ? undefined : slotRef(entries[index].key), className: 'sf-slot',
       style: windowed ? { position: 'absolute', top: index * stride, left: 0, right: 0 } : undefined }, renderRow(entries[index]))));
 }
+// The Webapp's text size is a CSS zoom of the page: boxes are measured with it and styles written without it.
+const pageScale = node => Number(node.ownerDocument.documentElement.style.zoom) || 1;
 const SharedTips = memo(function SharedTips({ api, root }) {
   const [tip, setTip] = useState(null);
   useEffect(() => {
@@ -3200,10 +3201,10 @@ const SharedTips = memo(function SharedTips({ api, root }) {
       if (!element || !label || !target.isConnected) return;
       // Check at show time: a click can open the menu after the pointer arms the tooltip, and the tooltip would take its first Escape.
       if (target.matches('[aria-expanded=true]') || target.querySelector('[aria-expanded=true]')) return;
-      const anchor = target.closest('[data-sf-tip-anchor]') || (target.matches('.sf-open') ? target.closest('.sf-row') : target), box = anchor.getBoundingClientRect(), base = element.getBoundingClientRect();
+      const anchor = target.closest('[data-sf-tip-anchor]') || (target.matches('.sf-open') ? target.closest('.sf-row') : target), box = anchor.getBoundingClientRect(), base = element.getBoundingClientRect(), scale = pageScale(element);
       const side = target.getAttribute('data-sf-tip-side') || 'right', card = target.getAttribute('data-sf-tip-card');
       shown = true;
-      setTip({ label, card: card === null ? null : Number(card), side, box: { left: box.left - base.left, top: box.top - base.top, width: box.width, height: box.height } });
+      setTip({ label, card: card === null ? null : Number(card), side, box: { left: (box.left - base.left) / scale, top: (box.top - base.top) / scale, width: box.width / scale, height: box.height / scale } });
     };
     const hide = () => { cancel(); if (shown) { warmUntil = Date.now() + TIP_WARM_MS; shown = false; setTip(null); } };
     const close = () => { hide(); current = null; };
@@ -3230,8 +3231,10 @@ const SharedTips = memo(function SharedTips({ api, root }) {
     return () => { cancel(); api.current = null; };
   }, [api, root]);
   if (!tip) return null;
+  // The anchor copies the hovered element's box, which may lie outside the sidebar (a menu beside it). Desktop's sidebar container scrolls, so an anchor overflowing the sidebar would raise a scrollbar and shrink the whole sidebar: the clipping layer keeps it out of the overflow while its box still places the tip.
+  // Styled inline because the pages show these tips without the sidebar and its style sheet.
   return h(sdk.Tooltip, { open: true, onOpenChange: open => { if (!open) api.current?.close(); } },
-    h('span', { className: 'sf-tip-layer', 'aria-hidden': true }, h(sdk.TooltipTrigger, { asChild: true }, h('span', { className: 'sf-tip-anchor', style: { left: tip.box.left, top: tip.box.top, width: tip.box.width, height: tip.box.height } }))),
+    h('span', { 'aria-hidden': true, style: { position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' } }, h(sdk.TooltipTrigger, { asChild: true }, h('span', { className: 'sf-tip-anchor', style: { position: 'absolute', left: tip.box.left, top: tip.box.top, width: tip.box.width, height: tip.box.height } }))),
     h(sdk.TooltipContent, { side: tip.side, placement: 'row', hideWhenDetached: false }, tip.card === null ? multiline(tip.label) : cardTipLabel(tip.label, tip.card)));
 });
 export function HermesT3Sidebar({ ctx, controller, onAttention, build = OWN_BUILD }) {
@@ -5011,10 +5014,10 @@ function MeasureSpan({ fromPct, toPct, startCap = true, endCap = true }) {
 const MEASURE_GAP_PX = 12;
 const TIGHT_SPAN_PX = 16;
 function placeMeasureLabels(row) {
-  const width = row.getBoundingClientRect().width;
+  const scale = pageScale(row), width = row.getBoundingClientRect().width / scale;
   if (!(width > 0)) return;
   // Batch geometry reads and writes to avoid a forced layout per label.
-  setTight([...row.querySelectorAll('.su-measure-span')], box => box.width);
+  setTight([...row.querySelectorAll('.su-measure-span')], box => box.width / scale);
   const labels = [...row.querySelectorAll('.su-measure-label')].map(label => {
     const end = label.dataset.align === 'end';
     const low = Number(label.dataset.low) / 100 * width + (label.dataset.side === 'right' ? MEASURE_GAP_PX : 0);
@@ -5022,7 +5025,7 @@ function placeMeasureLabels(row) {
     label.style.maxWidth = `${Math.max(0, high - low)}px`;
     return { label, end, low, high, center: Number(label.dataset.center) / 100 * width };
   });
-  for (const item of labels) item.own = item.label.getBoundingClientRect().width;
+  for (const item of labels) item.own = item.label.getBoundingClientRect().width / scale;
   for (const { label, end, low, high, center, own } of labels) {
     label.style.left = `${end ? Math.max(low, high - own) : clamp(center - own / 2, low, Math.max(low, high - own))}px`;
     label.style.transform = 'none';
@@ -5039,7 +5042,8 @@ function MeasureRow({ nowPct, average, empty, lookback, setLookback }) {
     if (!node) return undefined;
     placeMeasureLabels(node);
     if (typeof ResizeObserver !== 'function') return undefined;
-    const observer = new ResizeObserver(() => placeMeasureLabels(node));
+    // A range glide moves the labels itself and places them when it ends.
+    const observer = new ResizeObserver(() => { if (!node.parentElement.dataset.gliding) placeMeasureLabels(node); });
     observer.observe(node);
     return () => observer.disconnect();
   }, [nowPct, average?.fromPct, average?.text, empty?.toPct, empty?.text]);
@@ -5069,13 +5073,13 @@ export const bankedFlagLines = (flag, now) => flag.credits.map(credit => `${cred
 const MARK_LABEL_GAP_PX = 4;
 const boxesOverlap = (box, other, gap) => !(box.right + gap <= other.left || box.left >= other.right + gap || box.bottom <= other.top || box.top >= other.bottom);
 const FLAG_ROW_GAP_PX = 2;
-function placeFlagRows(layer) {
+function placeFlagRows(layer, scale) {
   const flags = [...layer.querySelectorAll('.su-flag')].sort((a, b) => Number(a.dataset.t) - Number(b.dataset.t));
   for (const flag of flags) flag.style.setProperty('--su-flag-row', '0');
   const boxes = flags.map(flag => flag.getBoundingClientRect()), rows = [];
   flags.forEach((flag, index) => {
     const box = boxes[index];
-    let row = rows.findIndex(right => right + FLAG_ROW_GAP_PX <= box.left);
+    let row = rows.findIndex(right => right + FLAG_ROW_GAP_PX * scale <= box.left);
     if (row < 0) { row = rows.length; rows.push(0); }
     rows[row] = box.right;
     flag.style.setProperty('--su-flag-row', String(row));
@@ -5083,10 +5087,10 @@ function placeFlagRows(layer) {
   });
 }
 function placeMarkLabels(layer) {
-  const bounds = layer.getBoundingClientRect();
+  const bounds = layer.getBoundingClientRect(), scale = pageScale(layer);
   if (!(bounds.width > 0)) return;
-  placeFlagRows(layer);
-  setTight([...layer.querySelectorAll('.su-waste')], box => box.height);
+  placeFlagRows(layer, scale);
+  setTight([...layer.querySelectorAll('.su-waste')], box => box.height / scale);
   const obstacles = [...layer.querySelectorAll('.su-reset-dot, .su-flag')].map(node => node.getBoundingClientRect()), placed = [];
   // Give loss labels first choice of space because expiring quota is more actionable than restored quota.
   const labels = [...layer.querySelectorAll('.su-waste-text'), ...layer.querySelectorAll('.su-reset-text')];
@@ -5098,7 +5102,7 @@ function placeMarkLabels(layer) {
   const sides = labels.map((label, index) => {
     for (const [side, box] of [['right', rights[index]], ['left', lefts[index]]]) {
       const inside = box.left >= bounds.left - 0.5 && box.right <= bounds.right + 0.5;
-      if (inside && placed.every(other => !boxesOverlap(box, other, MARK_LABEL_GAP_PX)) && obstacles.every(other => !boxesOverlap(box, other, 0))) { placed.push(box); return side; }
+      if (inside && placed.every(other => !boxesOverlap(box, other, MARK_LABEL_GAP_PX * scale)) && obstacles.every(other => !boxesOverlap(box, other, 0))) { placed.push(box); return side; }
     }
     return null;
   });
@@ -5181,15 +5185,15 @@ function glideRange(grid, from, to, drawn, onEnd) {
   const frame = globalThis.requestAnimationFrame, cancelFrame = globalThis.cancelAnimationFrame;
   const plot = grid.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg'), span = drawn.end - drawn.start;
   if (!svg || typeof frame !== 'function' || !(span > 0) || !(from.end > from.start) || !(to.end > to.start)) return null;
-  const width = plot.getBoundingClientRect().width;
+  const scaled = pageScale(plot), width = plot.getBoundingClientRect().width / scaled;
   const gliders = [...grid.querySelectorAll('.su-plot > .su-now, .su-plot > .su-empty-dot, .su-levels > *, .su-flag, .su-xaxis > span, .su-measures > .su-lookback-anchor')]
     .map(node => ({ node, share: parseFloat(node.style.left) / 100 })).filter(item => Number.isFinite(item.share));
   const at = (share, start, end) => (drawn.start + share * span - start) / (end - start);
   // Measurement bounds at 0% or 100% are viewport edges, not timestamps to remap during the glide.
   const row = grid.querySelector('.su-measures');
-  const spans = row ? [...row.querySelectorAll('.su-measure-span')].map(node => ({ node, left: node.style.left, size: node.style.width, tight: node.dataset.tight, from: parseFloat(node.style.left) / 100, to: (parseFloat(node.style.left) + parseFloat(node.style.width)) / 100 })) : [];
+  const spans = row ? [...row.querySelectorAll('.su-measure-span')].map(node => ({ node, left: node.style.left, size: node.style.width, from: parseFloat(node.style.left) / 100, to: (parseFloat(node.style.left) + parseFloat(node.style.width)) / 100 })) : [];
   const labels = row ? [...row.querySelectorAll('.su-measure-label')].map(node => {
-    const text = node.querySelector('.su-measure-text'), box = node.getBoundingClientRect().width;
+    const text = node.querySelector('.su-measure-text'), box = node.getBoundingClientRect().width / scaled;
     return { node, side: node.dataset.side, end: node.dataset.align === 'end', low: Number(node.dataset.low) / 100, high: Number(node.dataset.high) / 100, center: Number(node.dataset.center) / 100, full: box + (text ? Math.max(0, text.scrollWidth - text.clientWidth) : 0) };
   }) : [];
   const gridlines = [...svg.querySelectorAll(':scope > line.su-grid')];
@@ -5242,7 +5246,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
 }
 // The chart is already drawn on the new scale; the viewBox opens on the old y range and eases to the new one, so curves keep their stroke and tick labels follow their gridlines.
 function scaleViewport(chart, plot, svg, to) {
-  const height = plot.getBoundingClientRect().height, days = [...svg.querySelectorAll(':scope > line.su-day-grid')];
+  const height = plot.getBoundingClientRect().height / pageScale(plot), days = [...svg.querySelectorAll(':scope > line.su-day-grid')];
   const setTop = gridEdge(days, 'y1');
   const ticks = [...chart.querySelectorAll('.su-yaxis > span')].map(node => ({ node, tick: Number(node.dataset.tick) })).filter(item => item.tick > 0);
   const levels = plot.querySelector('.su-levels');
@@ -6159,13 +6163,13 @@ function renderExcerpt(segments, { terms, pattern }, passage = false) {
 // Each line rests with its first highlight at its centre, even if that leaves blank space before a short start. Positions are measured on the laid-out text; a pane laid out before it has a size is skipped until it gets one. All reads come before all writes.
 function centreLines(root) {
   if (!root) return;
-  const jobs = [];
+  const jobs = [], scale = pageScale(root);
   for (const text of root.querySelectorAll('.sf-col-text')) {
     const inner = text.firstElementChild, width = text.clientWidth;
     if (!inner || !width) continue;
     const box = inner.getBoundingClientRect(), mark = inner.querySelector('mark')?.getBoundingClientRect();
     if (!box.width) continue;
-    const centre = mark ? mark.left - box.left + mark.width / 2 : width / 2;
+    const centre = mark ? (mark.left - box.left + mark.width / 2) / scale : width / 2;
     jobs.push([text, inner, centre - width / 2, width, inner.scrollWidth]);
   }
   for (const [text, inner, offset, width, full] of jobs) {
@@ -6346,8 +6350,7 @@ function SearchColumn({ controller }) {
   const place = useCallback((fresh = false) => {
     const tip = tipRef.current, line = hover.current.line;
     if (!tip || !line) return;
-    // The Webapp's text size is a CSS zoom of the page: boxes are measured with it and styles written without it.
-    const scale = Number(tip.ownerDocument.documentElement.style.zoom) || 1, r = line.getBoundingClientRect(), left = r.right / scale + 8, lineTop = r.top / scale;
+    const scale = pageScale(tip), r = line.getBoundingClientRect(), left = r.right / scale + 8, lineTop = r.top / scale;
     if (fresh) tip.style.transition = 'none';
     // The width decides how the passage wraps, so it is set before the height is read.
     Object.assign(tip.style, { left: `${left}px`, maxWidth: `${Math.max(200, Math.min(480, (globalThis.innerWidth || Infinity) / scale - left - 8))}px` });

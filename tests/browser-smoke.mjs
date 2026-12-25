@@ -183,6 +183,8 @@ const swipeOverChart = async page => {
   return { ...start, scrolled, end };
 };
 const harnessUrl = (path = '') => `http://127.0.0.1:${server.address().port}${path}`;
+// The Webapp's own scaling.
+const uiScale = (page, scale) => page.evaluate(scale => { document.documentElement.style.zoom = scale; document.documentElement.style.setProperty('--browser-ui-scale', scale); }, scale);
 // Open a sidebar page on the default fixture, waiting until its first Working card renders.
 async function sidebarPage({ viewport = { width: 1200, height: 900 }, motion = 'reduce' } = {}) {
   const page = await browser.newPage({ viewport, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
@@ -198,7 +200,7 @@ try {
   if (screenshots) await Promise.all([screenshotDir, usageDir].map(dir => mkdir(dir, { recursive: true })));
   // Each section opens its own page on the static harness, so they share no state and run side by side.
   const outcomes = await Promise.allSettled([sidebarSection, tokensSection, archiveSection, pickerSection, metadataSection, rollSection, motionSection, revealSection, polishSection, linesSection, geometrySection,
-    usageSection, footerCloseUpSection, gaugeSection, rangeGlideSection, periodGlideSection, loggedOutSection, lightSection, passageSection].map(section => section()));
+    usageSection, footerCloseUpSection, gaugeSection, rangeGlideSection, periodGlideSection, loggedOutSection, lightSection, passageSection, scaledTipsSection, scaledLayoutSection].map(section => section()));
   const failures = outcomes.filter(outcome => outcome.status === 'rejected').map(outcome => outcome.reason);
   for (const failure of failures.slice(1)) console.error(failure);
   if (failures.length) throw failures[0];
@@ -2443,6 +2445,13 @@ async function rangeGlideSection() {
   await glide.waitForSelector(`${CODEX} .su-axis-range[data-side=future]`);
   await glide.clock.pauseAt(await glide.evaluate(() => Date.now()) + 1000);
   await glide.locator(`${CODEX} .su-axis-range[data-side=future] [data-direction=right]`).dispatchEvent('click');
+  // The paused clock holds the glide at its start; a new observer reports after the row's own.
+  const opening = await glide.evaluate(async selector => {
+    const grid = document.querySelector(`${selector} .su-limits-grid`), row = grid.querySelector('.su-measures');
+    await new Promise(resolve => { const observer = new ResizeObserver(() => { observer.disconnect(); resolve(); }); observer.observe(row); });
+    return { gliding: grid.dataset.gliding, apart: row.querySelector('[data-kind=average] .su-measure-label').getBoundingClientRect().right - row.querySelector('[data-kind=average] .su-measure-span').getBoundingClientRect().right };
+  }, CODEX);
+  check('A range glide opens with the averaging label still at the end of its arrow', opening.gliding === 'true' && Math.abs(opening.apart) < 2, opening);
   const samples = await stepFrames(glide, `(() => {
     const grid = document.querySelector('${CODEX} .su-limits-grid');
     if (!grid.dataset.gliding) return null;
@@ -2561,6 +2570,111 @@ async function loggedOutSection() {
     await shoot(loggedOut.locator('.harness-page'), { path: join(usageDir, 'v6-limits-logged-out.png') });
   }
   await loggedOut.close();
+}
+
+async function scaledTipsSection() {
+  const page = await sidebarPage();
+  await uiScale(page, 1.5);
+  const card = page.locator('[data-session-id="design"]'), pin = page.getByRole('button', { name: 'Pin', exact: true });
+  for (const [label, element, open] of [['card', card, () => card.locator('.sf-open').hover()], ['menu button', pin, async () => { await card.click({ button: 'right' }); await pin.hover(); }]]) {
+    await open();
+    await page.locator('.mock-tip').waitFor({ state: 'attached' });
+    const boxes = await element.evaluate(el => [el, document.querySelector('.sf-tip-anchor')].map(node => { const box = node.getBoundingClientRect(); return [box.left, box.top, box.right, box.bottom]; }));
+    check(`at a UI scale of 150% a ${label} tooltip anchors on exactly that ${label}`, boxes[0].every((edge, index) => Math.abs(edge - boxes[1][index]) < 2), boxes);
+  }
+  await page.goto(harnessUrl('/?route=/t3sidebar-usage&no-sidebar'));
+  const button = page.locator('.su button[data-sf-tip]').first();
+  await button.hover();
+  await page.locator('.mock-tip').waitFor({ state: 'attached' });
+  const alone = await button.evaluate(el => ({ sidebar: !!document.querySelector('.sf'), boxes: [el, document.querySelector('.sf-tip-anchor')].map(node => { const box = node.getBoundingClientRect(); return [box.left, box.top, box.right, box.bottom]; }) }));
+  check('a Usage page shown without the sidebar anchors its tooltip on the hovered button', !alone.sidebar && alone.boxes[0].every((edge, index) => Math.abs(edge - alone.boxes[1][index]) < 2), alone);
+  await page.close();
+}
+
+async function scaledLayoutSection() {
+  const page = await sidebarPage({ motion: 'no-preference' });
+  await uiScale(page, 1.5);
+  await page.evaluate(() => window.hermesT3SidebarHarness.loadDenseFixtures());
+  await page.locator('[data-session-id="synthetic-active-000"]').waitFor();
+  const fold = await page.evaluate(async () => {
+    const section = document.querySelector('[data-section=active]'), body = section.querySelector('.sf-section-body'), toggle = document.querySelector('[data-section=archived] .sf-section-toggle');
+    const run = async () => {
+      body.scrollTop = body.scrollHeight;
+      await new Promise(requestAnimationFrame);
+      const state = { from: body.clientHeight, end: body.scrollHeight, pinned: 0 };
+      // Read as the height is pinned: a slow machine can set and release it between two frames.
+      await new Promise(resolve => {
+        const observer = new MutationObserver(() => { if (section.dataset.pinned) state.pinned = body.clientHeight; else { observer.disconnect(); resolve(); } });
+        observer.observe(section, { attributes: true, attributeFilter: ['data-pinned'] });
+        setTimeout(resolve, 20000);
+        toggle.click();
+      });
+      return { ...state, to: body.clientHeight, top: body.scrollTop };
+    };
+    return [await run(), await run()];
+  });
+  check('at a UI scale of 150% a fold gives the next list its real height and leaves a list at its end where that height puts it', fold.every(({ from, to, pinned, end, top }) => Math.abs(from - to) > 20 && Math.abs(pinned - Math.max(from, to)) < 2 && Math.abs(top - (end - pinned)) < 2), fold);
+  await page.locator('[data-section=active] .sf-row').nth(3).click({ button: 'right' });
+  const pin = page.getByRole('button', { name: 'Pin', exact: true });
+  await pin.waitFor();
+  const glide = await pin.evaluate(async button => {
+    const top = () => [...document.querySelectorAll('.mock-popover')].find(node => !node.closest('.sf-menu-ghost'))?.getBoundingClientRect().top;
+    // Its first placement glides too.
+    while (button.closest('.mock-popover').style.translate) await new Promise(requestAnimationFrame);
+    const before = top(), tops = [], started = performance.now();
+    button.click();
+    // Until the menu, having moved, rests for ten frames.
+    while (performance.now() - started < 20000 && (tops.length < 10 || Math.abs(tops.at(-1) - before) < 20 || tops.slice(-10).some(value => value !== tops.at(-1)))) { await new Promise(requestAnimationFrame); const value = top(); if (value !== undefined) tops.push(value); }
+    return { before, end: tops.at(-1), low: Math.min(...tops), high: Math.max(...tops), stops: new Set(tops).size };
+  });
+  check('at a UI scale of 150% a menu following its pinned card glides straight from its old place to the new one', Math.abs(glide.end - glide.before) > 20 && glide.stops > 3 && glide.low > Math.min(glide.before, glide.end) - 2 && glide.high < Math.max(glide.before, glide.end) + 2, glide);
+  await page.close();
+
+  const column = await browser.newPage({ viewport: { width: 1200, height: 900 }, deviceScaleFactor: 1 });
+  column.on('pageerror', error => errors.push(error.message));
+  await column.goto(harnessUrl('/?column'));
+  await column.locator('[data-session-id="approval"]').waitFor();
+  await uiScale(column, 1.5);
+  await column.evaluate(() => {
+    const now = Date.now() / 1000;
+    window.hermesT3SidebarHarness.control.search = () => ({ results: [{ id: 'found', root: 'found', title: 'Found', archived: false, cwd: '/projects/docs', last_active: now, hits: 3,
+      excerpts: [0, 6, 25].map((count, index) => ({ message_id: index, role: 'user', timestamp: now, quality: 3, text: `${'some words '.repeat(count)}needle ${'and more text '.repeat(20)}`, lead: false, tail: false, open: {} })) }] });
+  });
+  await column.getByRole('searchbox').fill('needle');
+  await column.locator('.sf-col-text mark').nth(2).waitFor({ state: 'attached' });
+  const middles = await column.evaluate(() => [...document.querySelectorAll('.sf-col-text')].map(text => { const line = text.getBoundingClientRect(), mark = text.querySelector('mark').getBoundingClientRect(); return mark.left + mark.width / 2 - line.left - line.width / 2; }));
+  check('at a UI scale of 150% every search line rests with its match in the middle', middles.length === 3 && middles.every(offset => Math.abs(offset) < 2), middles);
+  await column.close();
+
+  const limits = await browser.newPage({ viewport: { width: 1600, height: 1100 }, deviceScaleFactor: 1, timezoneId: 'Europe/Paris' });
+  limits.on('pageerror', error => errors.push(error.message));
+  await limits.clock.install({ time: new Date('2026-10-28T15:00:00+01:00') });
+  await limits.goto(harnessUrl('/?route=/t3sidebar-limits'));
+  await limits.locator(`${CODEX} .su-measure-label`).first().waitFor();
+  await uiScale(limits, 1.5);
+  const labels = () => limits.evaluate(selector => [...document.querySelectorAll(`${selector} .su-measure`)].map(measure => {
+    const span = measure.querySelector('.su-measure-span').getBoundingClientRect(), label = measure.querySelector('.su-measure-label').getBoundingClientRect();
+    return { kind: measure.dataset.kind, arrow: [span.left, span.right], label: [label.left, label.right] };
+  }), CODEX);
+  // The average may start before its short arrow and ends with it, at the edit button; the time to empty fits within its long one.
+  const onArrow = ({ kind, arrow, label }) => kind === 'average' ? Math.abs(label[1] - arrow[1]) < 2 : label[0] >= arrow[0] && label[1] <= arrow[1];
+  // A ResizeObserver places the labels.
+  let placed;
+  for (let tries = 0; tries < 50; tries++) { placed = await labels(); if (placed.every(onArrow)) break; await new Promise(resolve => setTimeout(resolve, 50)); }
+  check('at a UI scale of 150% the Limits measure labels stay on their arrows', placed.length === 2 && placed.every(onArrow), placed);
+  await uiScale(limits, .9);
+  // Three expiries, the last one flag and just over the 2px gap after the first.
+  await limits.evaluate(async selector => {
+    const harness = window.hermesT3SidebarHarness, data = harness.syntheticUsageLimits(168, 'mixed'), plot = document.querySelector(`${selector} .su-plot`);
+    const pixel = (Number(plot.dataset.end) - Number(plot.dataset.start)) / (plot.getBoundingClientRect().width / .9), credits = data.providers[0].accounts[0].banked_credits.credits, first = data.generated_at + 5 * 3600;
+    data.providers[0].accounts[0].banked_credits.credits = [0, 8, 16.1].map(offset => ({ ...credits[0], expires_at: first + offset * pixel }));
+    data.providers[0].accounts[1].banked_credits.credits = [];
+    harness.control.usageLimits = data; await harness.queryClient.refetchQueries();
+  }, CODEX);
+  await limits.locator(`${CODEX} .su-flag`).nth(2).waitFor();
+  const flagRows = await limits.locator(`${CODEX} .su-flag`).evaluateAll(flags => flags.map(flag => flag.dataset.row).join());
+  check('at a UI scale of 90% a flag that clears the first one shares its row', flagRows === '0,1,0', flagRows);
+  await limits.close();
 }
 
 async function passageSection() {
