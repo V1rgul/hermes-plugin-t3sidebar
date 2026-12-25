@@ -1633,7 +1633,7 @@ test('stale, failing and unread accounts keep the normal view', async () => {
   const unknown = $('.su-account[data-account="acct-b2"]');
   assert.equal(unknown.querySelector('.su-window-value').textContent, '—', 'unknown stays a dash, never 0%');
   assert.equal(unknown.querySelector('.su-bar-fill') === null, true);
-  assert.deepEqual([unknown.querySelector('.su-status').textContent, unknown.querySelector('.su-auth-action')], ['401 Unauthorized', null], 'only Codex logins can be renewed from here');
+  assert.deepEqual([unknown.querySelector('.su-status').textContent, unknown.querySelector('.su-auth-action')?.textContent], ['401 Unauthorized', 'Refresh auth'], 'a rejected login can be renewed before its first reading');
   assert.equal($('.su-account[data-account="acct-b1"] .su-badge[data-tone=warn]').textContent, 'Stale');
 });
 
@@ -1699,6 +1699,27 @@ test('one status badge names the failing HTTP status and code, and a Codex 401 o
   assert.equal(mock.calls.find(call => call[0] === 'rest' && call[1] === '/usage/limits/auth-refresh')[2].timeoutMs, 120_000, 'the renewal waits for the sampler pass beyond the 30 s default');
   release(); await tick(); await tick();
   assert.deepEqual([status('expired'), card('expired').querySelector('.su-auth-action'), card('expired').querySelector('.su-account-side .su-muted').dataset.stale], [null, null, 'false'], 'a 200 reading removes the badge');
+});
+
+test('an expired or rejected login offers Refresh auth for every provider', async () => {
+  const now = Date.now() / 1000;
+  const pool = redeemPool(now, []);
+  const account = (id, error) => ({ ...redeemPool(now, [{ id, left: 40, credits: 0 }]).providers[0].accounts[0], error });
+  pool.providers = [
+    { ...pool.providers[0], provider: 'anthropic', label: 'Anthropic', accounts: [account('claude-code', 'token_expired'), account('a00001', 'http_401'), account('a00002', 'http_429')] },
+    { ...pool.providers[0], provider: 'xai-oauth', label: 'xAI Grok', accounts: [account('x00001', 'token_expired'), account('x00002', 'refresh_failed')] }
+  ];
+  mock.control.usageLimits = pool;
+  plugin.register(mock.ctx); await render(limitsPage());
+  for (const disclosure of [...$$('.su-disclosure')]) await click(disclosure);
+  const action = id => $(`.su-account[data-account="${id}"] .su-auth-action`);
+  assert.deepEqual(['claude-code', 'a00001', 'a00002', 'x00001', 'x00002'].map(id => action(id)?.textContent ?? null), ['Refresh auth', 'Refresh auth', null, 'Refresh auth', null]);
+  assert.deepEqual(['claude-code', 'a00001', 'x00001'].map(id => tipText(action(id))),
+    ['Have Claude Code renew its own login', 'hermes auth refresh anthropic a00001', 'hermes auth refresh xai-oauth x00001'], 'no hermes command names Claude Code\'s own login');
+  const bodies = [];
+  mock.control.authRefreshResult = async body => { bodies.push(body); return { status: 'refreshed', profile: 'default' }; };
+  for (const id of ['claude-code', 'x00001']) await click(action(id));
+  assert.deepEqual(bodies, [{ provider: 'anthropic', account: 'claude-code' }, { provider: 'xai-oauth', account: 'x00001' }]);
 });
 
 test('a login Hermes retired offers its sign-in command instead of a renewal', async () => {

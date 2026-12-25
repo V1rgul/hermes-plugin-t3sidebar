@@ -1112,7 +1112,7 @@ async function archiveSection() {
   const shares = await page.locator('.sf-shelves').evaluate(el => ({ height: el.getBoundingClientRect().height, ...Object.fromEntries([...el.children].map(s => [s.dataset.section, s.getBoundingClientRect().height])) }));
   check('650px: dense Ready takes its 40%, less what four headings and one card per shelf need, and constrained Working, Snoozed, Parked and Archived share the rest equally', Math.abs(shares.active - Math.min(shares.height * .4, shares.height - 4 * 31 - 4 * 54)) <= 1.5
     && Math.max(shares.working, shares.snoozed, shares.parked, shares.archived) - Math.min(shares.working, shares.snoozed, shares.parked, shares.archived) <= 1 && layout.sections.every(s => s.body.height > 0), shares);
-  check('toolbar single line and Search left of Filter and New session', layout.toolbar.length === 3 && layout.toolbar.every(r => Math.abs((r.top + r.bottom) / 2 - (layout.toolbar[0].top + layout.toolbar[0].bottom) / 2) < 2) && layout.toolbar.every((r, i, arr) => !i || arr[i-1].right <= r.left), layout.toolbar);
+  check('toolbar single line and Search left of Filter, Scheduled results and New session', layout.toolbar.length === 4 && layout.toolbar.every(r => Math.abs((r.top + r.bottom) / 2 - (layout.toolbar[0].top + layout.toolbar[0].bottom) / 2) < 2) && layout.toolbar.every((r, i, arr) => !i || arr[i-1].right <= r.left), layout.toolbar);
   // Wait for the filtered list itself, then for the shelf sizes it produces.
   await page.getByRole('searchbox').fill('SYNTHETIC snoozed');
   await page.waitForFunction(() => !document.querySelector('[data-section=active] .sf-row') && document.querySelector('[data-section=snoozed] .sf-row'));

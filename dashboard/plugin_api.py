@@ -188,7 +188,7 @@ class BankedResetRedeem(BaseModel):
 class AuthRefresh(BaseModel):
 	model_config = ConfigDict(extra="forbid", strict=True)
 
-	provider: Literal["openai-codex"]
+	provider: Literal[usage_limits.VETTED_PROVIDERS]
 	account: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
@@ -1196,6 +1196,45 @@ def native_archives(profile, offset, limit):
 	return native_sessions(profile, offset, limit, (), archived_only=True)
 
 
+def native_scheduled(profile):
+	"""Every Inbox result, plus the latest run of each active job. Most runs report nothing, so listing them all would bury the results."""
+	from cron.jobs import list_jobs
+	from gateway.session_inbox import CONTINUED, LIST_MAX
+
+	db = open_session_db(profile)
+	try:
+		# `inbox.list` counts unread results over the same window, so each one it counts has a card here.
+		ids, names, running = db.inbox_results(LIST_MAX), {}, set()
+		for job in list_jobs():
+			run = db.latest_cron_run(job["id"])
+			if run is None:
+				continue
+			sid, execution = run
+			ids.append(sid)
+			names[sid] = job["name"]
+			live = job.get("live_execution")
+			if live and live["id"] == execution:
+				running.add(sid)
+		rows = []
+		for sid in dict.fromkeys(ids):
+			row = db.session_summary(sid)
+			if row is None or row["archived"]:
+				continue
+			# Hermes titles a run only once it ends.
+			row["title"] = row["title"] or names.get(sid)
+			config = json.loads(row["model_config"] or "{}")
+			if config.get(CONTINUED):
+				# As in Hermes's Inbox, the user's own turns in a continued result do not make it unread again.
+				row["unread"] = row["last_read_at"] == 0
+			chain = db.compression_lineage(sid)
+			if len(chain) > 1:
+				row.update(_lineage_root_id=chain[0], _lineage_ids=chain)
+			rows.append(row)
+		return {"sessions": [{**card, "running": card["id"] in running} for card in card_rows(db, rows)]}
+	finally:
+		db.close()
+
+
 VOCABULARIES = message_search.Vocabularies()
 
 
@@ -1521,7 +1560,7 @@ class unavailable:
 		return False
 
 
-def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, cards_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None, auth_refresher=None) -> APIRouter:
+def create_router(path: Path | None = None, clock: Callable[[], float] = time.time, *, runtime_reader=None, sessions_reader=None, archives_reader=None, cards_reader=None, scheduled_reader=None, archive_reader=None, profile_reader=None, history_db_path=None, limits_path=None, limits_sampler=None, limits_redeemer=None, anthropic_redeemer=None, auth_refresher=None) -> APIRouter:
 	"""A test database does not sandbox provider calls; inject redeemers when exercising resets in tests."""
 	api = APIRouter(dependencies=[Depends(no_store)])
 	# Tests inspect this without starting a credential-bearing sampler.
@@ -1601,6 +1640,12 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 				raise HTTPException(422, "invalid_session_id")
 			value = (cards_reader or native_cards)(profile, id)
 			return listing_response(value, profile)
+
+	@api.get("/scheduled")
+	def get_scheduled(request: Request):
+		with unavailable("native_scheduled_listing_unavailable"):
+			profile = listing_profile(request)
+			return listing_response((scheduled_reader or native_scheduled)(profile), profile)
 
 	@api.get("/search")
 	def get_search(request: Request, q: str = Query(..., min_length=1, max_length=200)):
@@ -1777,7 +1822,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	async def refresh_auth(body: AuthRefresh, request: Request):
 		profile = listing_profile(request)
 		try:
-			value = await asyncio.to_thread(auth_refresher or (lambda account: auth_refresh.refresh(account, limits=usage_limits)), body.account)
+			value = await asyncio.to_thread(auth_refresher or (lambda provider, account: auth_refresh.refresh(provider, account, limits=usage_limits)), body.provider, body.account)
 		except LookupError as exc:
 			raise HTTPException(404, "account_not_found") from exc
 		except auth_refresh.Busy as exc:

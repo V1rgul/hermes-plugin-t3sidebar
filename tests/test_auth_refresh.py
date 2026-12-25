@@ -35,15 +35,44 @@ class RefreshTests(unittest.TestCase):
 	def setUp(self):
 		self.rows = {"openai-codex": [{"id": "7c202b"}, {"id": "7ad3ca"}, {"id": "key001"}]}
 		self.pool = FakePool([entry("7c202b"), entry("7ad3ca"), entry("key001", auth_type="api_key", refresh_token=None)])
-		self.loads = []
+		self.loads, self.renewals, self.logins = [], [], []
 
-	def refresh(self, account_id, lock=None):
-		symbols = {"read_credential_pool": lambda: self.rows, "load_pool": lambda provider: self.loads.append(provider) or self.pool}
-		return auth_refresh.refresh(account_id, limits=None, symbols=symbols, lock=lock or threading.Lock())
+	def refresh(self, account_id, provider="openai-codex", lock=None):
+		symbols = {"read_credential_pool": lambda: self.rows, "load_pool": lambda provider: self.loads.append(provider) or self.pool, "fetch_account_usage": lambda provider: None}
+		limits = SimpleNamespace(CLAUDE_CODE_ACCOUNT_ID="claude-code", renew_claude_code=self.renewals.append)
+		return auth_refresh.refresh(provider, account_id, limits=limits, symbols=symbols, claude_login=lambda: self.logins.pop(0), lock=lock)
 
-	def test_refreshes_only_the_requested_login(self):
-		self.assertEqual(self.refresh("7ad3ca"), {"status": "refreshed"})
-		self.assertEqual((self.loads, self.pool.refreshed), (["openai-codex"], ["7ad3ca"]))
+	def test_refreshes_only_the_requested_login_in_its_own_providers_pool(self):
+		self.rows.update({"anthropic": [{"id": "a00001"}, {"id": "a00002"}], "xai-oauth": [{"id": "x00001"}, {"id": "x00002"}]})
+		for provider, account_id in (("openai-codex", "7ad3ca"), ("anthropic", "a00002"), ("xai-oauth", "x00002")):
+			with self.subTest(provider):
+				self.loads, self.pool = [], FakePool([entry(row["id"]) for row in self.rows[provider]])
+				self.assertEqual(self.refresh(account_id, provider), {"status": "refreshed"})
+				self.assertEqual((self.loads, self.pool.refreshed), ([provider], [account_id]))
+		with self.assertRaises(LookupError):
+			self.refresh("7ad3ca", "xai-oauth")
+
+	def test_claude_codes_own_login_is_renewed_outside_the_pool_and_only_a_new_token_counts(self):
+		login = lambda token, expired: {"token": token, "expired": expired}
+		self.rows["anthropic"] = []
+		for before, after, status in ((login("old", True), login("new", False), "refreshed"), (login("rejected", False), login("rejected", False), "failed"),
+			(login("old", True), login("old", True), "failed"), (login("old", True), None, "failed")):
+			with self.subTest(before=before, after=after):
+				self.logins, self.renewals = [before, after], []
+				self.assertEqual((self.refresh("claude-code", "anthropic"), len(self.renewals)), ({"status": status}, 1))
+		self.assertEqual((self.loads, self.pool.refreshed), ([], []))
+
+	def test_claude_codes_login_is_left_alone_when_absent_or_unused(self):
+		self.logins, self.renewals = [None], []
+		with self.assertRaises(LookupError):
+			self.refresh("claude-code", "anthropic")
+		# With an Anthropic account in the pool, the page shows that one instead.
+		self.rows["anthropic"] = [{"id": "a00001"}]
+		with self.assertRaises(LookupError):
+			self.refresh("claude-code", "anthropic")
+		with self.assertRaises(LookupError):
+			self.refresh("claude-code", "openai-codex")
+		self.assertEqual(self.renewals, [])
 
 	def test_a_rejected_refresh_is_reported_as_failed(self):
 		self.pool.outcome = False
@@ -76,6 +105,23 @@ class RefreshTests(unittest.TestCase):
 		with self.assertRaises(auth_refresh.Busy):
 			self.refresh("7ad3ca", lock=lock)
 		self.assertEqual(self.pool.refreshed, [])
+
+	def test_a_running_renewal_refuses_its_own_provider_only(self):
+		self.rows["xai-oauth"] = [{"id": "x00001"}]
+		pools = {"openai-codex": self.pool, "xai-oauth": FakePool([entry("x00001")])}
+		nested = []
+
+		def renew(credential_id=None):
+			# Runs while Codex's renewal holds its lock.
+			for provider, account_id in (("openai-codex", "7c202b"), ("xai-oauth", "x00001")):
+				self.pool = pools[provider]
+				try:
+					nested.append(self.refresh(account_id, provider)["status"])
+				except auth_refresh.Busy:
+					nested.append("busy")
+			return entry(credential_id)
+		pools["openai-codex"].try_refresh_matching = renew
+		self.assertEqual((self.refresh("7ad3ca"), nested), ({"status": "refreshed"}, ["busy", "refreshed"]))
 
 
 if __name__ == "__main__":

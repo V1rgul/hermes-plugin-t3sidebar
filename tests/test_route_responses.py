@@ -72,9 +72,10 @@ class RouteResponses(unittest.TestCase):
 			sessions_reader=lambda profile, offset, limit, ids: outcome({"sessions": self.cards, "offset": offset, "limit": limit, "has_more": False}),
 			archives_reader=lambda profile, offset, limit: outcome({"sessions": self.cards, "offset": offset, "limit": limit, "has_more": False}),
 			cards_reader=lambda profile, ids: outcome({"sessions": self.cards, "profile": "ignored"}),
+			scheduled_reader=lambda profile: outcome({"sessions": self.cards}),
 			archive_reader=lambda profile, sid: outcome({"id": sid, "archived": False}),
 			history_db_path=self.root / "history.db", limits_path=self.root / "limits.sqlite3", limits_sampler=Sampler,
-			limits_redeemer=lambda account: outcome({"status": "not_redeemed"}), auth_refresher=lambda account: outcome({"status": "refreshed"})))
+			limits_redeemer=lambda account: outcome({"status": "not_redeemed"}), auth_refresher=lambda provider, account: outcome({"status": "refreshed"})))
 		self.client = TestClient(app)
 		self.addCleanup(self.client.close)
 
@@ -83,6 +84,7 @@ class RouteResponses(unittest.TestCase):
 		"runtime": ("GET", "/runtime", None, "native_runtime_unavailable"),
 		"sessions": ("GET", "/sessions", None, "native_session_listing_unavailable"),
 		"archives": ("GET", "/archives", None, "native_archive_listing_unavailable"),
+		"scheduled": ("GET", "/scheduled", None, "native_scheduled_listing_unavailable"),
 		"archive state": ("GET", "/sessions/s1/archive", None, "native_archive_state_unavailable"),
 		"archive": ("POST", "/sessions/s1/archive", {"archived": True}, "native_archive_unavailable"),
 		"snapshot": ("GET", "/sessions/s1/snapshot", None, "native_session_snapshot_unavailable"),
@@ -282,7 +284,7 @@ class RouteResponses(unittest.TestCase):
 		for error, expected in ((LookupError("a1"), (404, "account_not_found")), (backend.auth_refresh.Busy(), (409, "auth_refresh_in_progress"))):
 			app = FastAPI()
 
-			def refresher(account, error=error):
+			def refresher(provider, account, error=error):
 				raise error
 			app.include_router(backend.create_router(self.root / "state.sqlite3", profile_reader=lambda: "fixture", auth_refresher=refresher))
 			with TestClient(app) as client:

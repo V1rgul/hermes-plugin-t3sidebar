@@ -132,9 +132,8 @@ def _provider_code(body):
 	return None
 
 
-def _http_error(exc):
+def _http_error(response):
 	"""Name an HTTP failure by its status and code only; the rest of the body is provider text."""
-	response = getattr(exc, "response", None)
 	status = getattr(response, "status_code", None)
 	if not isinstance(status, int) or isinstance(status, bool) or not 100 <= status <= 599:
 		return None
@@ -419,7 +418,7 @@ def _fetch_anthropic_usage(token):
 	try:
 		with httpx.Client(timeout=CREDITS_TIMEOUT_S, follow_redirects=False) as client:
 			response = client.get(ANTHROPIC_RESETS_URL, headers=claude_headers(token))
-		return response.json() if response.status_code == 200 else None
+		return response.json() if response.status_code == 200 else _http_error(response)
 	except Exception:
 		return None
 
@@ -455,7 +454,8 @@ def anthropic_snapshot(payload, fetched_at):
 def _read_anthropic(token, fetcher, clock):
 	if not _is_oauth_token(token):
 		return {"fetched_at": _finite(clock()), "plan": None, "banked_resets": None, "banked_applicable": None, "windows": [], "reset_grants": None}
-	return anthropic_snapshot(fetcher(token), clock())
+	payload = fetcher(token)
+	return payload if isinstance(payload, str) else anthropic_snapshot(payload, clock())
 
 
 def _cached_plan(account_id, token, fetcher, clock, timeout=None):
@@ -516,7 +516,7 @@ def _xai_get(url, token, user_agent):
 		with httpx.Client(timeout=CREDITS_TIMEOUT_S, follow_redirects=False) as client:
 			response = client.get(url, headers=xai_headers(token, user_agent))
 		if response.status_code != 200:
-			return None
+			return _http_error(response)
 		body = response.json()
 	except Exception:
 		return None
@@ -528,7 +528,8 @@ def _fetch_xai_usage(token, user_agent):
 
 
 def _fetch_xai_plan(token, user_agent):
-	tier = (_xai_get(XAI_SETTINGS_URL, token, user_agent) or {}).get("subscription_tier_display")
+	settings = _xai_get(XAI_SETTINGS_URL, token, user_agent)
+	tier = settings.get("subscription_tier_display") if isinstance(settings, dict) else None
 	tier = tier.strip() if isinstance(tier, str) else None
 	return tier if tier and _XAI_PLAN_PATTERN.fullmatch(tier) else None
 
@@ -587,6 +588,8 @@ def native_symbols():
 	take("agent.credential_pool", "load_pool")
 	take("agent.credential_pool", "STATUS_EXHAUSTED")
 	take("hermes_cli.profiles", "list_profile_names")
+	take("providers", "list_providers")
+	take("providers", "provider_source")
 	return symbols
 
 
@@ -610,6 +613,15 @@ def claude_code_login(clock=time.time):
 	return {"token": entry["accessToken"].strip(), "expired": expired}
 
 
+def renew_claude_code(symbols):
+	"""Have the Hermes provider that uses Claude Code's login renew it, through its keyless usage read. Hermes's built-in provider refuses that login once a provider plugin of this home serves it; that plugin's read runs Claude Code, which renews its own login."""
+	provider = "anthropic"
+	if symbols.get("list_providers") is not None and symbols.get("provider_source") is not None:
+		provider = next((profile.name for profile in symbols["list_providers"]()
+			if "claude_code" in (getattr(profile, "serves_cli_logins", None) or ()) and symbols["provider_source"](profile.name) == "user"), provider)
+	symbols["fetch_account_usage"](provider)
+
+
 def _fetch_claude_profile_plan(token):
 	import httpx
 	try:
@@ -628,8 +640,7 @@ def _collect_claude_code(symbols, clock, login_reader, profile_fetcher=_fetch_cl
 	login = login_reader(clock)
 	if login is not None and login["expired"]:
 		# Keyless Hermes usage can refresh and persist the Claude Code login, but configured credentials can take precedence; reread the file rather than trusting an unattributed snapshot.
-		public = symbols.get("fetch_account_usage")
-		refresh = refresher or (public and (lambda: public("anthropic")))
+		refresh = refresher or (symbols.get("fetch_account_usage") and (lambda: renew_claude_code(symbols)))
 		if refresh is not None:
 			login.clear()
 			try:
@@ -649,7 +660,9 @@ def _collect_claude_code(symbols, clock, login_reader, profile_fetcher=_fetch_cl
 			snapshot = _read_anthropic(login["token"], usage_fetcher or _fetch_anthropic_usage, clock)
 		except Exception:
 			snapshot = None
-		if snapshot is None or not snapshot["windows"]:
+		if isinstance(snapshot, str):
+			account["error"] = snapshot
+		elif snapshot is None or not snapshot["windows"]:
 			account["error"] = "refresh_failed"
 		else:
 			# The OAuth profile tier identifies the allowance; the usage body does not, and the credentials file may not.
@@ -740,7 +753,7 @@ def _fetch_accounts(fetch, requests, join_timeout):
 		try:
 			# Hermes's normal Codex path can refresh on expiry or 401; identity_id confines this read to the account cache slot, not the single-account gauge.
 			value = fetch(provider, base_url=base_url, api_key=token, read_only=True, identity_id=identity_id, on_error=failures.append)
-			result[0] = value if value is not None or not failures else _http_error(failures[0])
+			result[0] = value if value is not None or not failures else _http_error(getattr(failures[0], "response", None))
 		except Exception:
 			result[0] = None
 
@@ -926,7 +939,10 @@ def collect_native(join_timeout=JOIN_TIMEOUT_S, clock=time.time, credits_fetcher
 			if provider == "anthropic":
 				return _read_anthropic(kwargs["api_key"], own_fetch, clock)
 			if provider == "xai-oauth":
-				return TOKEN_EXPIRED if xai_expiring(kwargs["api_key"]) else xai_snapshot(own_xai(kwargs["api_key"]), clock())
+				if xai_expiring(kwargs["api_key"]):
+					return TOKEN_EXPIRED
+				payload = own_xai(kwargs["api_key"])
+				return payload if isinstance(payload, str) else xai_snapshot(payload, clock())
 			snapshot = hermes_fetch(provider, **kwargs)
 			# Hermes now consumes 429 before on_error. Keep only the status, not its free-form retry notice.
 			reason = getattr(snapshot, "unavailable_reason", None)
