@@ -2016,7 +2016,7 @@ const META_SLIDE_MS = 200, META_FADE_IN_MS = 160, META_FADE_OUT_MS = 120, META_R
 const META_EASE_IN_OUT = 'cubic-bezier(.42,0,.58,1)', META_EASE_OUT = 'cubic-bezier(0,0,.58,1)', META_EASE_IN = 'cubic-bezier(.42,0,1,1)';
 const META_SLIDE_WAIT_PX = 6;
 // Track moving cards without getAnimations(), which can flush style on every Working tick.
-const movingSlots = new WeakSet();
+const movingSlots = new Set();
 const cardMoving = node => movingSlots.has(node.closest?.('.sf-slot'));
 const metaMotion = node => !!node && typeof node.animate === 'function' && !node.ownerDocument?.hidden && !reducedMotion() && !cardMoving(node);
 // Sending clears the composer before the server replies; hold the pencil so it leaves with the card, not just before it.
@@ -3200,7 +3200,9 @@ const SharedTips = memo(function SharedTips({ api, root }) {
       const element = root.current, label = target.getAttribute('data-sf-tip');
       if (!element || !label || !target.isConnected) return;
       // Check at show time: a click can open the menu after the pointer arms the tooltip, and the tooltip would take its first Escape.
-      if (target.matches('[aria-expanded=true]') || target.querySelector('[aria-expanded=true]')) return;
+      if (target.matches('[aria-expanded=true], [data-menu-open=true] > .sf-open') || target.querySelector('[aria-expanded=true]')) return;
+      // The anchor does not follow a sliding card, so it is measured once every card rests.
+      if (movingSlots.size) { timer = setTimeout(() => show(target), 50); return; }
       const anchor = target.closest('[data-sf-tip-anchor]') || (target.matches('.sf-open') ? target.closest('.sf-row') : target), box = anchor.getBoundingClientRect(), base = element.getBoundingClientRect(), scale = pageScale(element);
       const side = target.getAttribute('data-sf-tip-side') || 'right', card = target.getAttribute('data-sf-tip-card');
       shown = true;

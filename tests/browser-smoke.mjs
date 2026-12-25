@@ -1527,6 +1527,27 @@ async function motionSection() {
     slot: document.querySelector('[data-section=working] [data-session-id="design"]')?.closest('.sf-slot').getBoundingClientRect().height }));
   check('a card changing category collapses out of Ready and grows into Working', moving.ghost && moving.slot > 0 && moving.slot < 53);
   await motion.evaluate(() => window.__releaseSlots());
+  const resting = () => eventually(motion, () => !document.getAnimations().some(animation => animation.effect?.target?.classList?.contains('sf-slot')));
+  await resting();
+  const [leaver, follower] = await motion.evaluate(() => [...document.querySelectorAll('[data-section=active] .sf-row')].slice(1, 3).map(row => ({ id: row.dataset.sessionId, title: row.querySelector('.sf-row-title').textContent })));
+  const spot = await motion.locator(`[data-session-id="${leaver.id}"]`).boundingBox(), point = [spot.x + spot.width / 2, spot.y + spot.height / 2];
+  await motion.mouse.move(...point);
+  await motion.locator('.mock-tip', { hasText: leaver.title }).waitFor();
+  await motion.evaluate(async id => {
+    window.__holdSlots();
+    const { control, queryClient } = window.hermesT3SidebarHarness;
+    control.live.push({ id: `runtime-${id}`, session_key: id, status: 'idle', running_subagents: 1 });
+    await queryClient.invalidateQueries({ queryKey: ['hermes-t3sidebar'] });
+  }, leaver.id);
+  // Held halfway, the next card is already under the still pointer; a one-pixel move makes the browser notice at once.
+  await motion.locator('[data-section=active] [data-exiting=true]').waitFor({ state: 'attached' });
+  await motion.mouse.move(point[0] + 1, point[1]);
+  await motion.waitForFunction(({ leaver, follower }) => document.querySelector(`[data-session-id="${follower.id}"] .sf-open`).matches(':hover') && document.querySelector('.mock-tip span > span')?.textContent !== leaver.title, { leaver, follower });
+  await motion.evaluate(() => window.__releaseSlots());
+  await resting();
+  await motion.locator('.mock-tip', { hasText: follower.title }).waitFor();
+  const settledTops = await motion.evaluate(id => [document.querySelector(`[data-session-id="${id}"]`), document.querySelector('.sf-tip-anchor')].map(node => node.getBoundingClientRect().top), follower.id);
+  check('a card sliding under a still pointer gets its tooltip where it comes to rest', Math.abs(settledTops[0] - settledTops[1]) < 2, settledTops);
   await motion.close();
 }
 
@@ -1574,28 +1595,29 @@ async function revealSection() {
   check('leaving the card glides its title back with fades transitioning, ending with the right fade only', leaving.left > 0 && back.left === 0 && back.start === '0px' && back.end === '21px', { leaving, back });
   // Scroll events follow real frames, not the paused clock: each state is read once the title's last scroll was reported.
   await cardTitle.evaluate(el => { window.__reported = el.scrollLeft; el.addEventListener('scroll', () => { window.__reported = el.scrollLeft; }); });
-  const tipState = async () => {
+  const tipState = async ms => {
+    await reveal.clock.runFor(ms);
     await reveal.waitForFunction(() => window.__reported === document.querySelector('[data-session-id="synthetic-active-000"] .sf-row-title').scrollLeft);
     return cardTitle.evaluate(el => ({ reveal: el.dataset.reveal ?? null, left: el.scrollLeft, tip: document.querySelector('.mock-tip span > span')?.textContent ?? null }));
   };
   const neighbour = reveal.locator('[data-session-id="synthetic-active-001"]'), titles = [await cardTitle.textContent(), await neighbour.locator('.sf-row-title').textContent()];
-  await over(); await reveal.clock.runFor(500);
-  const early = await tipState();
-  await reveal.clock.runFor(150);
-  const during = await tipState();
-  await reveal.clock.runFor(Math.round(glide));
-  const arrived = await tipState();
-  const next = await neighbour.boundingBox();
-  await reveal.mouse.move(next.x + next.width / 2, next.y + next.height / 2);
-  await reveal.clock.runFor(100);
-  const returning = await tipState();
-  await reveal.clock.runFor(300);
-  const returned = await tipState();
+  await over();
+  const early = await tipState(500), during = await tipState(150), arrived = await tipState(Math.round(glide));
+  const next = await neighbour.boundingBox(), overNext = () => reveal.mouse.move(next.x + next.width / 2, next.y + next.height / 2);
+  await overNext();
+  const returning = await tipState(100), returned = await tipState(300);
   check('a title scrolling in its own line keeps its card\'s tooltip, and the next card\'s while it glides back', early.reveal === 'moving' && early.left > 0 && early.tip === null && during.reveal === 'moving' && during.tip === titles[0] && arrived.reveal === 'end' && arrived.tip === titles[0]
     && returning.left > 0 && returning.left < arrived.left && returning.tip === titles[1] && returned.left === 0 && returned.tip === titles[1], { titles, early, during, arrived, returning, returned });
   // One pixel keeps the same card under the pointer, which would otherwise open the next tooltip.
   await reveal.evaluate(() => { document.querySelector('[data-section=active] .sf-section-body').scrollTop += 1; });
-  check('scrolling a shelf still closes the tooltip', await reveal.locator('.mock-tip').waitFor({ state: 'detached' }).then(() => true, () => false));
+  check('scrolling a shelf still closes the tooltip', await eventually(reveal, () => !document.querySelector('.mock-tip')));
+  await neighbour.click({ button: 'right' });
+  await reveal.locator('.mock-popover').waitFor();
+  await over(); await reveal.clock.runFor(700);
+  await reveal.locator('.mock-tip', { hasText: titles[0] }).waitFor();
+  await overNext(); await reveal.clock.runFor(700);
+  await reveal.waitForFunction(title => document.querySelector('.mock-tip span > span')?.textContent !== title, titles[0]);
+  check('a card whose session menu is open keeps its tooltip closed, unlike the other cards', !await reveal.locator('.mock-tip').count());
   await reveal.close();
 }
 
