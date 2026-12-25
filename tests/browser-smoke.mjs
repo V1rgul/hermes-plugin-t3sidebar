@@ -2445,6 +2445,13 @@ async function rangeGlideSection() {
   await glide.waitForSelector(`${CODEX} .su-axis-range[data-side=future]`);
   await glide.clock.pauseAt(await glide.evaluate(() => Date.now()) + 1000);
   await glide.locator(`${CODEX} .su-axis-range[data-side=future] [data-direction=right]`).dispatchEvent('click');
+  // The paused clock holds the glide at its start; a new observer reports after the row's own.
+  const opening = await glide.evaluate(async selector => {
+    const grid = document.querySelector(`${selector} .su-limits-grid`), row = grid.querySelector('.su-measures');
+    await new Promise(resolve => { const observer = new ResizeObserver(() => { observer.disconnect(); resolve(); }); observer.observe(row); });
+    return { gliding: grid.dataset.gliding, apart: row.querySelector('[data-kind=average] .su-measure-label').getBoundingClientRect().right - row.querySelector('[data-kind=average] .su-measure-span').getBoundingClientRect().right };
+  }, CODEX);
+  check('A range glide opens with the averaging label still at the end of its arrow', opening.gliding === 'true' && Math.abs(opening.apart) < 2, opening);
   const samples = await stepFrames(glide, `(() => {
     const grid = document.querySelector('${CODEX} .su-limits-grid');
     if (!grid.dataset.gliding) return null;
@@ -2608,6 +2615,8 @@ async function scaledLayoutSection() {
   await pin.waitFor();
   const glide = await pin.evaluate(async button => {
     const top = () => [...document.querySelectorAll('.mock-popover')].find(node => !node.closest('.sf-menu-ghost'))?.getBoundingClientRect().top;
+    // Its first placement glides too.
+    while (button.closest('.mock-popover').style.translate) await new Promise(requestAnimationFrame);
     const before = top(), tops = [], started = performance.now();
     button.click();
     // Until the menu, having moved, rests for ten frames.
@@ -2649,6 +2658,18 @@ async function scaledLayoutSection() {
   let placed;
   for (let tries = 0; tries < 50; tries++) { placed = await labels(); if (placed.every(onArrow)) break; await new Promise(resolve => setTimeout(resolve, 50)); }
   check('at a UI scale of 150% the Limits measure labels stay on their arrows', placed.length === 2 && placed.every(onArrow), placed);
+  await uiScale(limits, .9);
+  // Three expiries, the last one flag and just over the 2px gap after the first.
+  await limits.evaluate(async selector => {
+    const harness = window.hermesT3SidebarHarness, data = harness.syntheticUsageLimits(168, 'mixed'), plot = document.querySelector(`${selector} .su-plot`);
+    const pixel = (Number(plot.dataset.end) - Number(plot.dataset.start)) / (plot.getBoundingClientRect().width / .9), credits = data.providers[0].accounts[0].banked_credits.credits, first = data.generated_at + 5 * 3600;
+    data.providers[0].accounts[0].banked_credits.credits = [0, 8, 16.1].map(offset => ({ ...credits[0], expires_at: first + offset * pixel }));
+    data.providers[0].accounts[1].banked_credits.credits = [];
+    harness.control.usageLimits = data; await harness.queryClient.refetchQueries();
+  }, CODEX);
+  await limits.locator(`${CODEX} .su-flag`).nth(2).waitFor();
+  const flagRows = await limits.locator(`${CODEX} .su-flag`).evaluateAll(flags => flags.map(flag => flag.dataset.row).join());
+  check('at a UI scale of 90% a flag that clears the first one shares its row', flagRows === '0,1,0', flagRows);
   await limits.close();
 }
 

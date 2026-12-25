@@ -3234,7 +3234,7 @@ const SharedTips = memo(function SharedTips({ api, root }) {
   // The anchor copies the hovered element's box, which may lie outside the sidebar (a menu beside it). Desktop's sidebar container scrolls, so an anchor overflowing the sidebar would raise a scrollbar and shrink the whole sidebar: the clipping layer keeps it out of the overflow while its box still places the tip.
   // Styled inline because the pages show these tips without the sidebar and its style sheet.
   return h(sdk.Tooltip, { open: true, onOpenChange: open => { if (!open) api.current?.close(); } },
-    h('span', { className: 'sf-tip-layer', 'aria-hidden': true, style: { position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' } }, h(sdk.TooltipTrigger, { asChild: true }, h('span', { className: 'sf-tip-anchor', style: { position: 'absolute', left: tip.box.left, top: tip.box.top, width: tip.box.width, height: tip.box.height } }))),
+    h('span', { 'aria-hidden': true, style: { position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' } }, h(sdk.TooltipTrigger, { asChild: true }, h('span', { className: 'sf-tip-anchor', style: { position: 'absolute', left: tip.box.left, top: tip.box.top, width: tip.box.width, height: tip.box.height } }))),
     h(sdk.TooltipContent, { side: tip.side, placement: 'row', hideWhenDetached: false }, tip.card === null ? multiline(tip.label) : cardTipLabel(tip.label, tip.card)));
 });
 export function HermesT3Sidebar({ ctx, controller, onAttention, build = OWN_BUILD }) {
@@ -5029,7 +5029,8 @@ function MeasureRow({ nowPct, average, empty, lookback, setLookback }) {
     if (!node) return undefined;
     placeMeasureLabels(node);
     if (typeof ResizeObserver !== 'function') return undefined;
-    const observer = new ResizeObserver(() => placeMeasureLabels(node));
+    // A range glide moves the labels itself and places them when it ends.
+    const observer = new ResizeObserver(() => { if (!node.parentElement.dataset.gliding) placeMeasureLabels(node); });
     observer.observe(node);
     return () => observer.disconnect();
   }, [nowPct, average?.fromPct, average?.text, empty?.toPct, empty?.text]);
@@ -5059,13 +5060,13 @@ export const bankedFlagLines = (flag, now) => flag.credits.map(credit => `${cred
 const MARK_LABEL_GAP_PX = 4;
 const boxesOverlap = (box, other, gap) => !(box.right + gap <= other.left || box.left >= other.right + gap || box.bottom <= other.top || box.top >= other.bottom);
 const FLAG_ROW_GAP_PX = 2;
-function placeFlagRows(layer) {
+function placeFlagRows(layer, scale) {
   const flags = [...layer.querySelectorAll('.su-flag')].sort((a, b) => Number(a.dataset.t) - Number(b.dataset.t));
   for (const flag of flags) flag.style.setProperty('--su-flag-row', '0');
   const boxes = flags.map(flag => flag.getBoundingClientRect()), rows = [];
   flags.forEach((flag, index) => {
     const box = boxes[index];
-    let row = rows.findIndex(right => right + FLAG_ROW_GAP_PX <= box.left);
+    let row = rows.findIndex(right => right + FLAG_ROW_GAP_PX * scale <= box.left);
     if (row < 0) { row = rows.length; rows.push(0); }
     rows[row] = box.right;
     flag.style.setProperty('--su-flag-row', String(row));
@@ -5075,7 +5076,7 @@ function placeFlagRows(layer) {
 function placeMarkLabels(layer) {
   const bounds = layer.getBoundingClientRect(), scale = pageScale(layer);
   if (!(bounds.width > 0)) return;
-  placeFlagRows(layer);
+  placeFlagRows(layer, scale);
   setTight([...layer.querySelectorAll('.su-waste')], box => box.height / scale);
   const obstacles = [...layer.querySelectorAll('.su-reset-dot, .su-flag')].map(node => node.getBoundingClientRect()), placed = [];
   // Give loss labels first choice of space because expiring quota is more actionable than restored quota.
@@ -5088,7 +5089,7 @@ function placeMarkLabels(layer) {
   const sides = labels.map((label, index) => {
     for (const [side, box] of [['right', rights[index]], ['left', lefts[index]]]) {
       const inside = box.left >= bounds.left - 0.5 && box.right <= bounds.right + 0.5;
-      if (inside && placed.every(other => !boxesOverlap(box, other, MARK_LABEL_GAP_PX)) && obstacles.every(other => !boxesOverlap(box, other, 0))) { placed.push(box); return side; }
+      if (inside && placed.every(other => !boxesOverlap(box, other, MARK_LABEL_GAP_PX * scale)) && obstacles.every(other => !boxesOverlap(box, other, 0))) { placed.push(box); return side; }
     }
     return null;
   });
@@ -5177,7 +5178,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
   const at = (share, start, end) => (drawn.start + share * span - start) / (end - start);
   // Measurement bounds at 0% or 100% are viewport edges, not timestamps to remap during the glide.
   const row = grid.querySelector('.su-measures');
-  const spans = row ? [...row.querySelectorAll('.su-measure-span')].map(node => ({ node, left: node.style.left, size: node.style.width, tight: node.dataset.tight, from: parseFloat(node.style.left) / 100, to: (parseFloat(node.style.left) + parseFloat(node.style.width)) / 100 })) : [];
+  const spans = row ? [...row.querySelectorAll('.su-measure-span')].map(node => ({ node, left: node.style.left, size: node.style.width, from: parseFloat(node.style.left) / 100, to: (parseFloat(node.style.left) + parseFloat(node.style.width)) / 100 })) : [];
   const labels = row ? [...row.querySelectorAll('.su-measure-label')].map(node => {
     const text = node.querySelector('.su-measure-text'), box = node.getBoundingClientRect().width / scaled;
     return { node, side: node.dataset.side, end: node.dataset.align === 'end', low: Number(node.dataset.low) / 100, high: Number(node.dataset.high) / 100, center: Number(node.dataset.center) / 100, full: box + (text ? Math.max(0, text.scrollWidth - text.clientWidth) : 0) };
