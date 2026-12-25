@@ -3160,6 +3160,8 @@ function SessionWindow({ entries, section, renderRow, navigators, rowRefs, close
     ...indexes.map(index => h('div', { key: entries[index].key, ref: windowed ? undefined : slotRef(entries[index].key), className: 'sf-slot',
       style: windowed ? { position: 'absolute', top: index * stride, left: 0, right: 0 } : undefined }, renderRow(entries[index]))));
 }
+// The Webapp's text size is a CSS zoom of the page: boxes are measured with it and styles written without it.
+const pageScale = node => Number(node.ownerDocument.documentElement.style.zoom) || 1;
 const SharedTips = memo(function SharedTips({ api, root }) {
   const [tip, setTip] = useState(null);
   useEffect(() => {
@@ -3170,10 +3172,10 @@ const SharedTips = memo(function SharedTips({ api, root }) {
       if (!element || !label || !target.isConnected) return;
       // Check at show time: a click can open the menu after the pointer arms the tooltip, and the tooltip would take its first Escape.
       if (target.matches('[aria-expanded=true]') || target.querySelector('[aria-expanded=true]')) return;
-      const anchor = target.closest('[data-sf-tip-anchor]') || (target.matches('.sf-open') ? target.closest('.sf-row') : target), box = anchor.getBoundingClientRect(), base = element.getBoundingClientRect();
+      const anchor = target.closest('[data-sf-tip-anchor]') || (target.matches('.sf-open') ? target.closest('.sf-row') : target), box = anchor.getBoundingClientRect(), base = element.getBoundingClientRect(), scale = pageScale(element);
       const side = target.getAttribute('data-sf-tip-side') || 'right', card = target.getAttribute('data-sf-tip-card');
       shown = true;
-      setTip({ label, card: card === null ? null : Number(card), side, box: { left: box.left - base.left, top: box.top - base.top, width: box.width, height: box.height } });
+      setTip({ label, card: card === null ? null : Number(card), side, box: { left: (box.left - base.left) / scale, top: (box.top - base.top) / scale, width: box.width / scale, height: box.height / scale } });
     };
     const hide = () => { cancel(); if (shown) { warmUntil = Date.now() + TIP_WARM_MS; shown = false; setTip(null); } };
     const close = () => { hide(); current = null; };
@@ -6221,8 +6223,7 @@ function SearchColumn({ controller }) {
   const place = useCallback((fresh = false) => {
     const tip = tipRef.current, line = hover.current.line;
     if (!tip || !line) return;
-    // The Webapp's text size is a CSS zoom of the page: boxes are measured with it and styles written without it.
-    const scale = Number(tip.ownerDocument.documentElement.style.zoom) || 1, r = line.getBoundingClientRect(), left = r.right / scale + 8, lineTop = r.top / scale;
+    const scale = pageScale(tip), r = line.getBoundingClientRect(), left = r.right / scale + 8, lineTop = r.top / scale;
     if (fresh) tip.style.transition = 'none';
     // The width decides how the passage wraps, so it is set before the height is read.
     Object.assign(tip.style, { left: `${left}px`, maxWidth: `${Math.max(200, Math.min(480, (globalThis.innerWidth || Infinity) / scale - left - 8))}px` });

@@ -198,7 +198,7 @@ try {
   if (screenshots) await Promise.all([screenshotDir, usageDir].map(dir => mkdir(dir, { recursive: true })));
   // Each section opens its own page on the static harness, so they share no state and run side by side.
   const outcomes = await Promise.allSettled([sidebarSection, tokensSection, archiveSection, pickerSection, metadataSection, rollSection, motionSection, revealSection, polishSection, linesSection, geometrySection,
-    usageSection, footerCloseUpSection, gaugeSection, rangeGlideSection, periodGlideSection, loggedOutSection, lightSection, passageSection].map(section => section()));
+    usageSection, footerCloseUpSection, gaugeSection, rangeGlideSection, periodGlideSection, loggedOutSection, lightSection, passageSection, scaledTipsSection].map(section => section()));
   const failures = outcomes.filter(outcome => outcome.status === 'rejected').map(outcome => outcome.reason);
   for (const failure of failures.slice(1)) console.error(failure);
   if (failures.length) throw failures[0];
@@ -2561,6 +2561,20 @@ async function loggedOutSection() {
     await shoot(loggedOut.locator('.harness-page'), { path: join(usageDir, 'v6-limits-logged-out.png') });
   }
   await loggedOut.close();
+}
+
+async function scaledTipsSection() {
+  const page = await sidebarPage();
+  // The Webapp's own scaling.
+  await page.evaluate(() => { document.documentElement.style.zoom = 1.5; document.documentElement.style.setProperty('--browser-ui-scale', 1.5); });
+  const card = page.locator('[data-session-id="design"]'), pin = page.getByRole('button', { name: 'Pin', exact: true });
+  for (const [label, element, open] of [['card', card, () => card.locator('.sf-open').hover()], ['menu button', pin, async () => { await card.click({ button: 'right' }); await pin.hover(); }]]) {
+    await open();
+    await page.locator('.mock-tip').waitFor({ state: 'attached' });
+    const boxes = await element.evaluate(el => [el, document.querySelector('.sf-tip-anchor')].map(node => { const box = node.getBoundingClientRect(); return [box.left, box.top, box.right, box.bottom]; }));
+    check(`at a UI scale of 150% a ${label} tooltip anchors on exactly that ${label}`, boxes[0].every((edge, index) => Math.abs(edge - boxes[1][index]) < 2), boxes);
+  }
+  await page.close();
 }
 
 async function passageSection() {
