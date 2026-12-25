@@ -3703,8 +3703,10 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
       if (searchColumn.get().open) setSearchColumn({ open: false });
       else { editSearch(''); search.current?.blur(); }
     }
-  }, onPointerOver: event => paneTips.current?.over(event), onPointerOut: event => paneTips.current?.out(event), onPointerDownCapture: () => paneTips.current?.close(),
-    onFocus: event => paneTips.current?.focus(event), onBlur: () => paneTips.current?.close(), onScrollCapture: () => paneTips.current?.close() }, ...draftObservers, h('style', null, CSS),
+  }, // A long title scrolls in its own line under the pointer, which moves no tooltip's anchor.
+    onScrollCapture: event => { if (!event.target.matches('.sf-row-title')) paneTips.current?.close(); },
+    onPointerOver: event => paneTips.current?.over(event), onPointerOut: event => paneTips.current?.out(event), onPointerDownCapture: () => paneTips.current?.close(),
+    onFocus: event => paneTips.current?.focus(event), onBlur: () => paneTips.current?.close() }, ...draftObservers, h('style', null, CSS),
     h('header', { className: 'sf-header' },
       h('div', { className: 'sf-search', 'data-active': query !== '' }, icon('Search', '⌕'), h('input', { ref: search, type: 'search', placeholder: 'Search', 'aria-label': 'Search sessions', value: query, onChange: event => editSearch(event.target.value),
         onFocus: event => { const value = event.target.value; if (searchable(value)) setSearchColumn({ query: value, open: true }); } }),

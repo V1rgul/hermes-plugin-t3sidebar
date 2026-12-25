@@ -1572,6 +1572,30 @@ async function revealSection() {
     && [dwell, waiting].every(state => state.reveal === null && state.left === 0 && state.start === '0px') && moving.reveal === 'moving' && moving.left > 8 && moving.left < moving.max - 8 && moving.start !== '0px' && moving.end === '21px'
     && end.reveal === 'end' && end.max - end.left < 1 && end.start === '21px' && end.end === '0px', { dwell, waiting, moving, end });
   check('leaving the card glides its title back with fades transitioning, ending with the right fade only', leaving.left > 0 && back.left === 0 && back.start === '0px' && back.end === '21px', { leaving, back });
+  // Scroll events follow real frames, not the paused clock: each state is read once the title's last scroll was reported.
+  await cardTitle.evaluate(el => { window.__reported = el.scrollLeft; el.addEventListener('scroll', () => { window.__reported = el.scrollLeft; }); });
+  const tipState = async () => {
+    await reveal.waitForFunction(() => window.__reported === document.querySelector('[data-session-id="synthetic-active-000"] .sf-row-title').scrollLeft);
+    return cardTitle.evaluate(el => ({ reveal: el.dataset.reveal ?? null, left: el.scrollLeft, tip: document.querySelector('.mock-tip span > span')?.textContent ?? null }));
+  };
+  const neighbour = reveal.locator('[data-session-id="synthetic-active-001"]'), titles = [await cardTitle.textContent(), await neighbour.locator('.sf-row-title').textContent()];
+  await over(); await reveal.clock.runFor(500);
+  const early = await tipState();
+  await reveal.clock.runFor(150);
+  const during = await tipState();
+  await reveal.clock.runFor(Math.round(glide));
+  const arrived = await tipState();
+  const next = await neighbour.boundingBox();
+  await reveal.mouse.move(next.x + next.width / 2, next.y + next.height / 2);
+  await reveal.clock.runFor(100);
+  const returning = await tipState();
+  await reveal.clock.runFor(300);
+  const returned = await tipState();
+  check('a title scrolling in its own line keeps its card\'s tooltip, and the next card\'s while it glides back', early.reveal === 'moving' && early.left > 0 && early.tip === null && during.reveal === 'moving' && during.tip === titles[0] && arrived.reveal === 'end' && arrived.tip === titles[0]
+    && returning.left > 0 && returning.left < arrived.left && returning.tip === titles[1] && returned.left === 0 && returned.tip === titles[1], { titles, early, during, arrived, returning, returned });
+  // One pixel keeps the same card under the pointer, which would otherwise open the next tooltip.
+  await reveal.evaluate(() => { document.querySelector('[data-section=active] .sf-section-body').scrollTop += 1; });
+  check('scrolling a shelf still closes the tooltip', await reveal.locator('.mock-tip').waitFor({ state: 'detached' }).then(() => true, () => false));
   await reveal.close();
 }
 
