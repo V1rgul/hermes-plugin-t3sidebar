@@ -45,7 +45,8 @@ function Workspace() {
   return h('div', { className: 'harness-app' },
     h('div', { className: 'harness-top' }, h('strong', null, 'hermes-t3sidebar'), h('span', null, 'Development harness · SYNTHETIC fixtures · not a live Hermes connection')),
     h('div', { className: 'harness-body' },
-      h('div', { className: 'harness-sidebar' }, mock.control.contributions[0].render()),
+      // Desktop can hide the sidebar while one of its pages stays open.
+      new URLSearchParams(location.search).has('no-sidebar') ? null : h('div', { className: 'harness-sidebar' }, mock.control.contributions[0].render()),
       pane ? h('div', { className: 'harness-sidebar harness-column' }, pane.render()) : null,
       page ? h('main', { className: 'harness-main harness-route', 'data-route': path },
         h('div', { className: 'harness-tabs' }, page.title, h('button', { className: 'harness-back', onClick: () => route.set('/') }, 'Back to workspace')),

@@ -1773,8 +1773,7 @@ const CSS = `
 @keyframes sf-shimmer{from{background-position:100% 0}to{background-position:0 0}}
 /* No-match state at the top of the list, under the search field. */
 .sf-empty.sf-no-match{display:flex;flex-direction:column;gap:2px;flex-shrink:0;padding:6px 10px 8px;font-size:12px;color:var(--ui-text-tertiary)}.sf-no-match-hint{font-size:11px;color:var(--ui-text-quaternary)}.sf-no-match-actions{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 0 -6px}
-/* The cards' shared tooltip anchor: an empty box laid over the hovered part, never hit by the pointer. */
-/* The shared tip's anchor copies the hovered element's box, which may lie outside the sidebar (a menu beside it). Desktop's sidebar container scrolls, so an anchor overflowing the sidebar would raise a scrollbar and shrink the whole sidebar: the clipping layer keeps it out of the overflow while its box still places the tip. */.sf-tip-layer{position:absolute;inset:0;overflow:hidden;pointer-events:none}.sf-tip-anchor{position:absolute;pointer-events:none}.sf-tip-wrap{display:flex;flex-direction:column}.sf-tip-wrap>:disabled{pointer-events:none}
+.sf-tip-wrap{display:flex;flex-direction:column}.sf-tip-wrap>:disabled{pointer-events:none}
 /* Plugin menus fade in while sliding 6px out of the side they open from (from the left for a menu opening on the right of its card), and only fade out. Radix keeps the closing popover mounted until its animation ends. A menu remounted to follow its moving card skips the enter. */@keyframes sf-popover-in{from{opacity:0;transform:var(--sf-popover-from)}}@keyframes sf-popover-out{to{opacity:0}}.sf-popover{--sf-popover-from:translateX(-6px)}.sf-popover[data-side=left]{--sf-popover-from:translateX(6px)}.sf-popover[data-side=bottom]{--sf-popover-from:translateY(-6px)}.sf-popover[data-side=top]{--sf-popover-from:translateY(6px)}.sf-popover[data-state=open]:not([data-sf-following]){animation:sf-popover-in 150ms cubic-bezier(.2,.7,.3,1)}.sf-popover[data-state=closed]{animation:sf-popover-out 150ms ease-in forwards}@media (prefers-reduced-motion:reduce){.sf-popover{--sf-popover-from:none}}
 .sf-menu{display:flex;flex-direction:column;gap:4px;padding:8px;min-width:200px;max-width:290px;color:var(--ui-text-primary)}.sf-menu button{justify-content:flex-start}.sf-menu-title{font-size:11px;color:var(--ui-text-tertiary);margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sf-menu label{font-size:11px}.sf-menu input{width:100%;background:var(--ui-bg-quaternary);color:var(--ui-text-primary);border:1px solid var(--ui-stroke-secondary);padding:5px}.sf-menu p{font-size:10px;color:var(--ui-text-tertiary);margin:4px 0}.sf-error{color:var(--ui-accent)}
 .sf-row .sf-project{gap:4px}/* Start the glyph at the title's left edge; Codicons also carry a 1/16em side bearing. */.sf-row .sf-project-icon{width:auto;min-width:13px;justify-content:flex-start}.sf-row .sf-project-icon>.codicon{margin-left:calc(-1em / 16)}/* Outranks the Working time color: a snoozed card can still be running. */
@@ -2999,8 +2998,8 @@ function pinShelfBodies(shelves, run, current) {
   const transitions = [shelves, ...sections].flatMap(element => element.getAnimations())
     .filter(animation => ['flex-grow', 'min-height', 'max-height'].includes(animation.transitionProperty));
   if (!transitions.length) return;
-  const bodies = sections.map(section => section.querySelector(':scope > .sf-section-body'));
-  const heights = () => bodies.map(body => body ? body.getBoundingClientRect().height : 0);
+  const bodies = sections.map(section => section.querySelector(':scope > .sf-section-body')), scale = pageScale(shelves);
+  const heights = () => bodies.map(body => body ? body.getBoundingClientRect().height / scale : 0);
   const start = heights(), times = transitions.map(animation => animation.currentTime);
   for (const animation of transitions) animation.currentTime = animation.effect.getComputedTiming().endTime;
   const end = heights();
@@ -3202,8 +3201,10 @@ const SharedTips = memo(function SharedTips({ api, root }) {
     return () => { cancel(); api.current = null; };
   }, [api, root]);
   if (!tip) return null;
+  // The anchor copies the hovered element's box, which may lie outside the sidebar (a menu beside it). Desktop's sidebar container scrolls, so an anchor overflowing the sidebar would raise a scrollbar and shrink the whole sidebar: the clipping layer keeps it out of the overflow while its box still places the tip.
+  // Styled inline because the pages show these tips without the sidebar and its style sheet.
   return h(sdk.Tooltip, { open: true, onOpenChange: open => { if (!open) api.current?.close(); } },
-    h('span', { className: 'sf-tip-layer', 'aria-hidden': true }, h(sdk.TooltipTrigger, { asChild: true }, h('span', { className: 'sf-tip-anchor', style: { left: tip.box.left, top: tip.box.top, width: tip.box.width, height: tip.box.height } }))),
+    h('span', { className: 'sf-tip-layer', 'aria-hidden': true, style: { position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' } }, h(sdk.TooltipTrigger, { asChild: true }, h('span', { className: 'sf-tip-anchor', style: { position: 'absolute', left: tip.box.left, top: tip.box.top, width: tip.box.width, height: tip.box.height } }))),
     h(sdk.TooltipContent, { side: tip.side, placement: 'row', hideWhenDetached: false }, tip.card === null ? multiline(tip.label) : cardTipLabel(tip.label, tip.card)));
 });
 export function HermesT3Sidebar({ ctx, controller, onAttention, build = OWN_BUILD }) {
@@ -4953,10 +4954,10 @@ function MeasureSpan({ fromPct, toPct, startCap = true, endCap = true }) {
 const MEASURE_GAP_PX = 12;
 const TIGHT_SPAN_PX = 16;
 function placeMeasureLabels(row) {
-  const width = row.getBoundingClientRect().width;
+  const scale = pageScale(row), width = row.getBoundingClientRect().width / scale;
   if (!(width > 0)) return;
   // Batch geometry reads and writes to avoid a forced layout per label.
-  setTight([...row.querySelectorAll('.su-measure-span')], box => box.width);
+  setTight([...row.querySelectorAll('.su-measure-span')], box => box.width / scale);
   const labels = [...row.querySelectorAll('.su-measure-label')].map(label => {
     const end = label.dataset.align === 'end';
     const low = Number(label.dataset.low) / 100 * width + (label.dataset.side === 'right' ? MEASURE_GAP_PX : 0);
@@ -4964,7 +4965,7 @@ function placeMeasureLabels(row) {
     label.style.maxWidth = `${Math.max(0, high - low)}px`;
     return { label, end, low, high, center: Number(label.dataset.center) / 100 * width };
   });
-  for (const item of labels) item.own = item.label.getBoundingClientRect().width;
+  for (const item of labels) item.own = item.label.getBoundingClientRect().width / scale;
   for (const { label, end, low, high, center, own } of labels) {
     label.style.left = `${end ? Math.max(low, high - own) : clamp(center - own / 2, low, Math.max(low, high - own))}px`;
     label.style.transform = 'none';
@@ -5025,10 +5026,10 @@ function placeFlagRows(layer) {
   });
 }
 function placeMarkLabels(layer) {
-  const bounds = layer.getBoundingClientRect();
+  const bounds = layer.getBoundingClientRect(), scale = pageScale(layer);
   if (!(bounds.width > 0)) return;
   placeFlagRows(layer);
-  setTight([...layer.querySelectorAll('.su-waste')], box => box.height);
+  setTight([...layer.querySelectorAll('.su-waste')], box => box.height / scale);
   const obstacles = [...layer.querySelectorAll('.su-reset-dot, .su-flag')].map(node => node.getBoundingClientRect()), placed = [];
   // Give loss labels first choice of space because expiring quota is more actionable than restored quota.
   const labels = [...layer.querySelectorAll('.su-waste-text'), ...layer.querySelectorAll('.su-reset-text')];
@@ -6036,13 +6037,13 @@ function renderExcerpt(segments, { terms, pattern }, passage = false) {
 // Each line rests with its first highlight at its centre, even if that leaves blank space before a short start. Positions are measured on the laid-out text; a pane laid out before it has a size is skipped until it gets one. All reads come before all writes.
 function centreLines(root) {
   if (!root) return;
-  const jobs = [];
+  const jobs = [], scale = pageScale(root);
   for (const text of root.querySelectorAll('.sf-col-text')) {
     const inner = text.firstElementChild, width = text.clientWidth;
     if (!inner || !width) continue;
     const box = inner.getBoundingClientRect(), mark = inner.querySelector('mark')?.getBoundingClientRect();
     if (!box.width) continue;
-    const centre = mark ? mark.left - box.left + mark.width / 2 : width / 2;
+    const centre = mark ? (mark.left - box.left + mark.width / 2) / scale : width / 2;
     jobs.push([text, inner, centre - width / 2, width, inner.scrollWidth]);
   }
   for (const [text, inner, offset, width, full] of jobs) {
