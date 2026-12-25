@@ -2603,6 +2603,18 @@ async function scaledLayoutSection() {
     return [await run(), await run()];
   });
   check('at a UI scale of 150% a fold gives the next list its real height and leaves a list at its end where that height puts it', fold.every(({ from, to, pinned, end, top }) => Math.abs(from - to) > 20 && Math.abs(pinned - Math.max(from, to)) < 2 && Math.abs(top - (end - pinned)) < 2), fold);
+  await page.locator('[data-section=active] .sf-row').nth(3).click({ button: 'right' });
+  const pin = page.getByRole('button', { name: 'Pin', exact: true });
+  await pin.waitFor();
+  const glide = await pin.evaluate(async button => {
+    const top = () => [...document.querySelectorAll('.mock-popover')].find(node => !node.closest('.sf-menu-ghost'))?.getBoundingClientRect().top;
+    const before = top(), tops = [], started = performance.now();
+    button.click();
+    // Until the menu, having moved, rests for ten frames.
+    while (performance.now() - started < 20000 && (tops.length < 10 || Math.abs(tops.at(-1) - before) < 20 || tops.slice(-10).some(value => value !== tops.at(-1)))) { await new Promise(requestAnimationFrame); const value = top(); if (value !== undefined) tops.push(value); }
+    return { before, end: tops.at(-1), low: Math.min(...tops), high: Math.max(...tops), stops: new Set(tops).size };
+  });
+  check('at a UI scale of 150% a menu following its pinned card glides straight from its old place to the new one', Math.abs(glide.end - glide.before) > 20 && glide.stops > 3 && glide.low > Math.min(glide.before, glide.end) - 2 && glide.high < Math.max(glide.before, glide.end) + 2, glide);
   await page.close();
 
   const column = await browser.newPage({ viewport: { width: 1200, height: 900 }, deviceScaleFactor: 1 });

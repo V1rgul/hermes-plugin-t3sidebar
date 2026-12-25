@@ -1992,7 +1992,7 @@ const metaMotion = node => !!node && typeof node.animate === 'function' && !node
 // Sending clears the composer before the server replies; hold the pencil so it leaves with the card, not just before it.
 const SEND_HOLD_MS = DRAFT_FOCUS_MS;
 const metaGap = node => { try { return parseFloat(node.ownerDocument.defaultView.getComputedStyle(node.parentNode).columnGap) || 0; } catch (_) { return 0; } };
-const metaWidth = node => node.getBoundingClientRect().width;
+const metaWidth = node => node.getBoundingClientRect().width / pageScale(node);
 // Report animation errors outside React’s commit so they cannot unmount the list.
 const metaSafely = run => { try { run(); } catch (error) { queueMicrotask(() => { throw error; }); } };
 // DOM clones do not inherit Web Animations, so they must discard transient animation state.
@@ -2488,7 +2488,7 @@ export function useMenuGlide(key) {
       if (records && !wrapper && records.every(record => withoutTranslate(record.oldValue) === withoutTranslate(node.getAttribute('style')))) return;
       // Radix parks unmeasured popovers at translate(0, -200%).
       if (/-200%/.test(wrapper?.style.transform || '')) return;
-      const box = (wrapper || node).getBoundingClientRect(), now = wrapper ? { x: box.left, y: box.top } : { x: box.left - offset.x, y: box.top - offset.y };
+      const box = (wrapper || node).getBoundingClientRect(), scale = pageScale(node), now = wrapper ? { x: box.left / scale, y: box.top / scale } : { x: box.left / scale - offset.x, y: box.top / scale - offset.y };
       // Do not ease scroll-driven placements or the menu will lag behind its anchor.
       if (natural && performance.now() - scrolled > 100) glide({ x: natural.x - now.x, y: natural.y - now.y });
       else if (!natural && following) glide({ x: previous.x - now.x, y: previous.y - now.y });
@@ -5124,7 +5124,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
   const frame = globalThis.requestAnimationFrame, cancelFrame = globalThis.cancelAnimationFrame;
   const plot = grid.querySelector('.su-plot'), svg = plot?.querySelector(':scope > svg'), span = drawn.end - drawn.start;
   if (!svg || typeof frame !== 'function' || !(span > 0) || !(from.end > from.start) || !(to.end > to.start)) return null;
-  const width = plot.getBoundingClientRect().width;
+  const scaled = pageScale(plot), width = plot.getBoundingClientRect().width / scaled;
   const gliders = [...grid.querySelectorAll('.su-plot > .su-now, .su-plot > .su-empty-dot, .su-levels > *, .su-flag, .su-xaxis > span, .su-measures > .su-lookback-anchor')]
     .map(node => ({ node, share: parseFloat(node.style.left) / 100 })).filter(item => Number.isFinite(item.share));
   const at = (share, start, end) => (drawn.start + share * span - start) / (end - start);
@@ -5132,7 +5132,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
   const row = grid.querySelector('.su-measures');
   const spans = row ? [...row.querySelectorAll('.su-measure-span')].map(node => ({ node, left: node.style.left, size: node.style.width, tight: node.dataset.tight, from: parseFloat(node.style.left) / 100, to: (parseFloat(node.style.left) + parseFloat(node.style.width)) / 100 })) : [];
   const labels = row ? [...row.querySelectorAll('.su-measure-label')].map(node => {
-    const text = node.querySelector('.su-measure-text'), box = node.getBoundingClientRect().width;
+    const text = node.querySelector('.su-measure-text'), box = node.getBoundingClientRect().width / scaled;
     return { node, side: node.dataset.side, end: node.dataset.align === 'end', low: Number(node.dataset.low) / 100, high: Number(node.dataset.high) / 100, center: Number(node.dataset.center) / 100, full: box + (text ? Math.max(0, text.scrollWidth - text.clientWidth) : 0) };
   }) : [];
   const gridlines = [...svg.querySelectorAll(':scope > line.su-grid')];
@@ -5185,7 +5185,7 @@ function glideRange(grid, from, to, drawn, onEnd) {
 }
 // The chart is already drawn on the new scale; the viewBox opens on the old y range and eases to the new one, so curves keep their stroke and tick labels follow their gridlines.
 function scaleViewport(chart, plot, svg, to) {
-  const height = plot.getBoundingClientRect().height, days = [...svg.querySelectorAll(':scope > line.su-day-grid')];
+  const height = plot.getBoundingClientRect().height / pageScale(plot), days = [...svg.querySelectorAll(':scope > line.su-day-grid')];
   const setTop = gridEdge(days, 'y1');
   const ticks = [...chart.querySelectorAll('.su-yaxis > span')].map(node => ({ node, tick: Number(node.dataset.tick) })).filter(item => item.tick > 0);
   const levels = plot.querySelector('.su-levels');
