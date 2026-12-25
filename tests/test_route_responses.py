@@ -74,7 +74,7 @@ class RouteResponses(unittest.TestCase):
 			cards_reader=lambda profile, ids: outcome({"sessions": self.cards, "profile": "ignored"}),
 			archive_reader=lambda profile, sid: outcome({"id": sid, "archived": False}),
 			history_db_path=self.root / "history.db", limits_path=self.root / "limits.sqlite3", limits_sampler=Sampler,
-			limits_redeemer=lambda account: outcome({"status": "not_redeemed"}), auth_refresher=lambda account: outcome({"status": "refreshed"})))
+			limits_redeemer=lambda account: outcome({"status": "not_redeemed"}), auth_refresher=lambda provider, account: outcome({"status": "refreshed"})))
 		self.client = TestClient(app)
 		self.addCleanup(self.client.close)
 
@@ -282,7 +282,7 @@ class RouteResponses(unittest.TestCase):
 		for error, expected in ((LookupError("a1"), (404, "account_not_found")), (backend.auth_refresh.Busy(), (409, "auth_refresh_in_progress"))):
 			app = FastAPI()
 
-			def refresher(account, error=error):
+			def refresher(provider, account, error=error):
 				raise error
 			app.include_router(backend.create_router(self.root / "state.sqlite3", profile_reader=lambda: "fixture", auth_refresher=refresher))
 			with TestClient(app) as client:

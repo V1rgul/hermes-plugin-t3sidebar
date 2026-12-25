@@ -188,7 +188,7 @@ class BankedResetRedeem(BaseModel):
 class AuthRefresh(BaseModel):
 	model_config = ConfigDict(extra="forbid", strict=True)
 
-	provider: Literal["openai-codex"]
+	provider: Literal[usage_limits.VETTED_PROVIDERS]
 	account: str = Field(pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
@@ -1777,7 +1777,7 @@ def create_router(path: Path | None = None, clock: Callable[[], float] = time.ti
 	async def refresh_auth(body: AuthRefresh, request: Request):
 		profile = listing_profile(request)
 		try:
-			value = await asyncio.to_thread(auth_refresher or (lambda account: auth_refresh.refresh(account, limits=usage_limits)), body.account)
+			value = await asyncio.to_thread(auth_refresher or (lambda provider, account: auth_refresh.refresh(provider, account, limits=usage_limits)), body.provider, body.account)
 		except LookupError as exc:
 			raise HTTPException(404, "account_not_found") from exc
 		except auth_refresh.Busy as exc:

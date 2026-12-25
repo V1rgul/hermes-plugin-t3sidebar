@@ -179,18 +179,20 @@ class UsageRouteTests(unittest.TestCase):
 
 	def test_auth_refresh_renews_the_named_login_then_reads_again_whatever_the_outcome(self):
 		refreshed, runs = [], []
+		logins = [("openai-codex", "7ad3ca"), ("anthropic", "claude-code"), ("xai-oauth", "x00001")]
 		class Sampler(FakeSampler):
 			def run_once(self):
 				runs.append(1)
 		for status in ("refreshed", "failed"):
-			client = self.client(auth_refresher=lambda account_id, status=status: refreshed.append(account_id) or {"status": status}, limits_sampler=Sampler)
-			response = client.post(f"{PREFIX}/usage/limits/auth-refresh?profile=default", json={"provider": "openai-codex", "account": "7ad3ca"})
-			self.assertEqual((response.status_code, response.json()), (200, {"status": status, "profile": "default"}))
-		self.assertEqual((refreshed, runs), (["7ad3ca", "7ad3ca"], [1, 1]))
-		client = self.client(auth_refresher=lambda account_id: refreshed.append(account_id))
-		for body in ({"provider": "anthropic", "account": "7ad3ca"}, {"provider": "openai-codex", "account": "../x"}, {"provider": "openai-codex", "account": "7ad3ca", "force": True}):
+			client = self.client(auth_refresher=lambda *login, status=status: refreshed.append(login) or {"status": status}, limits_sampler=Sampler)
+			for login in logins:
+				response = client.post(f"{PREFIX}/usage/limits/auth-refresh?profile=default", json=dict(zip(("provider", "account"), login)))
+				self.assertEqual((response.status_code, response.json()), (200, {"status": status, "profile": "default"}))
+		self.assertEqual((refreshed, runs), (logins * 2, [1] * 6))
+		client = self.client(auth_refresher=lambda *login: refreshed.append(login))
+		for body in ({"provider": "openrouter", "account": "7ad3ca"}, {"provider": "openai-codex", "account": "../x"}, {"provider": "openai-codex", "account": "7ad3ca", "force": True}):
 			self.assertEqual(client.post(f"{PREFIX}/usage/limits/auth-refresh", json=body).status_code, 422, body)
-		self.assertEqual(len(refreshed), 2)
+		self.assertEqual(len(refreshed), 6)
 
 	def test_collect_reads_the_providers_through_the_sampler_and_reports_its_cooldown(self):
 		answers = [{"status": "collected", "error": None, "generated_at": NOW, "last_collect_at": NOW, "next_collect_at": NOW + 30}, {"status": "cooldown", "error": None, "generated_at": NOW + 17.7, "last_collect_at": NOW, "next_collect_at": NOW + 30}]

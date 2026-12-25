@@ -1504,6 +1504,40 @@ class AnthropicScopedLimitsTests(NoNetworkTestCase):
 			(reading,) = collect_claude({}, lambda clock: {"token": TOKEN, "expired": False}, body)
 			self.assertEqual((reading["accounts"][0]["error"], reading["accounts"][0]["snapshot"]), ("refresh_failed", None))
 
+	def test_a_refused_read_names_its_http_status_for_pool_and_claude_code_accounts(self):
+		class Client:
+			def __init__(self, **kwargs):
+				pass
+
+			def __enter__(self):
+				return self
+
+			def __exit__(self, *exc):
+				return False
+
+			def get(self, url, headers):
+				return SimpleNamespace(status_code=401, json=lambda: {"type": "error", "error": {"type": "authentication_error", "message": f"bad {TOKEN}"}})
+
+		def read(pool, **kwargs):
+			(reading,) = collect_claude(pool, body=REAL_FETCH_ANTHROPIC_USAGE, **kwargs)
+			self.assertNotIn("sk-ant", repr(reading))
+			return reading["accounts"][0]["error"]
+		with patch("httpx.Client", Client), patch.object(limits, "claude_cli_version", return_value=""):
+			self.assertEqual(read({"anthropic": [{"id": "a00001", "priority": 0, "access_token": TOKEN}]}, login=NO_CLAUDE), "http_401")
+			self.assertEqual(read({}, login=lambda clock: {"token": TOKEN, "expired": False}), "http_401")
+		token = xai_jwt("rejected")
+		pool = {"xai-oauth": [{"id": "x00001", "priority": 0, "auth_type": "oauth", "access_token": token, "base_url": XAI_ROUTE}]}
+		(reading,) = collect_xai(pool, lambda token: "http_401:expired", clock=lambda: NOW)
+		self.assertEqual(reading["accounts"][0]["error"], "http_401:expired")
+
+	def test_the_provider_that_serves_claude_codes_login_is_the_one_asked_to_renew_it(self):
+		profile = lambda name, *served: SimpleNamespace(name=name, serves_cli_logins=served)
+		profiles = [SimpleNamespace(name="old-plugin"), profile("codex-plugin", "codex"), profile("claude-plugin", "claude_code")]
+		for source, expected in (("user", "claude-plugin"), ("bundled", "anthropic")):
+			asked = []
+			limits.renew_claude_code({"fetch_account_usage": asked.append, "list_providers": lambda: profiles, "provider_source": lambda name: source})
+			self.assertEqual(asked, [expected], source)
+
 	def test_default_read_asks_for_resets_as_the_installed_claude_code_cli(self):
 		calls = []
 
@@ -2040,7 +2074,7 @@ class XaiLimitsTests(NoNetworkTestCase):
 		expected = {"Authorization": "Bearer tok", "Accept": "application/json", "x-xai-token-auth": "xai-grok-cli", "User-Agent": "Hermes-Agent/9.9.9"}
 		with patch("httpx.Client", Client):
 			answers[:] = [(200, XAI_BODY), (401, {"error": "expired"}), (200, ["not", "a", "body"])]
-			self.assertEqual([REAL_FETCH_XAI_USAGE("tok", "Hermes-Agent/9.9.9") for _ in range(3)], [XAI_BODY, None, None])
+			self.assertEqual([REAL_FETCH_XAI_USAGE("tok", "Hermes-Agent/9.9.9") for _ in range(3)], [XAI_BODY, "http_401:expired", None])
 			gets = [call for call in calls if call[0] == "get"]
 			self.assertEqual({(url, tuple(sorted(headers.items()))) for _, url, headers in gets}, {("https://cli-chat-proxy.grok.com/v1/billing?format=credits", tuple(sorted(expected.items())))})
 			self.assertTrue(all(kwargs["follow_redirects"] is False for kind, kwargs, *_ in calls if kind == "client"))

@@ -5406,7 +5406,9 @@ function AuthRefresh({ provider, account, auth }) {
     return () => { mounted = false; };
   }, [busy, provider, account.id, auth]);
   const onClick = () => { void auth.refresh(provider, account.id); setBusy(true); };
-  return pageTipped(`hermes auth refresh ${provider} ${account.id}`, h('button', { type: 'button', className: 'su-redeem-use su-auth-action', 'data-state': 'auth', disabled: busy, 'aria-busy': busy, onClick },
+  // Claude Code's own login is no pool account, so no `hermes auth refresh` command names it.
+  const title = provider === 'anthropic' && account.id === 'claude-code' ? 'Have Claude Code renew its own login' : `hermes auth refresh ${provider} ${account.id}`;
+  return pageTipped(title, h('button', { type: 'button', className: 'su-redeem-use su-auth-action', 'data-state': 'auth', disabled: busy, 'aria-busy': busy, onClick },
     h('span', { className: 'su-redeem-use-row' }, icon('RotateClockwiseKey', '↻'), 'Refresh auth', busy ? h('span', { className: 'su-spinner', 'aria-hidden': true }) : null)));
 }
 // Hermes retired the login, so only a new sign-in in a terminal brings it back.
@@ -5421,8 +5423,8 @@ function LimitAccount({ provider, account, selected, now, redeem, unsettled, aut
   const windows = [...account.windows].sort((a, b) => windowRank(a.key) - windowRank(b.key) || a.key.localeCompare(b.key));
   const label = planLabel(provider, account.plan), units = planWeight(provider, account.plan, selected || 'weekly'), unknown = planUnknown(provider, account.plan);
   const status = accountStatus(account.error);
-  // The badge is the status of what is known about the account; a 401 on Codex's usage read is the token OpenAI rejects while Hermes still trusts it.
-  const action = !auth ? null : provider === 'openai-codex' && status?.status === 401 ? h(AuthRefresh, { provider, account, auth })
+  // The badge is the status of what is known about the account; a 401 is a token the provider rejects while Hermes still trusts it, `token_expired` one already past its own expiry.
+  const action = !auth ? null : status?.status === 401 || status?.kind === 'token_expired' ? h(AuthRefresh, { provider, account, auth })
     : status?.kind === 'credential_dead' ? h(AuthAdd, { provider, auth }) : null;
   return h('div', { className: 'su-account', 'data-account': account.id },
     h('div', { className: 'su-account-head' },
