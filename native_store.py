@@ -58,6 +58,25 @@ class NativeStore:
 		entries = self.store.sessions.list_sessions(query, SessionWindow(limit=limit, offset=offset), compact_rows=True)
 		return [entry.as_list_row() for entry in entries]
 
+	def inbox_results(self, limit):
+		"""The newest scheduled results delivered to the Inbox, by the last segment of each compressed run."""
+		from cron.inbox import INBOX_MARKER
+
+		return [str(sid) for sid in self.store.sessions.recent_model_config_key_ids(INBOX_MARKER, limit)]
+
+	def latest_cron_run(self, job_id):
+		"""`(session ID, execution ID)` or None. Hermes lists a compressed run by its first segment, so return its last, as `inbox_results` does."""
+		from persistence.conversation.sessions import SessionWindow
+
+		for run in self.store.sessions.list_cron_job_runs(job_id, SessionWindow(limit=1)):
+			first = run.as_cron_row()["id"]
+			return str(self.store.lineage.tip(first) or first), run.cron_execution_id
+		return None
+
+	def session_summary(self, session_id):
+		entry = self.store.sessions.summary(session_id, compact_rows=True)
+		return None if entry is None else entry.as_list_row()
+
 	def compression_lineage(self, session_id):
 		"""Hermes returns lineage IDs in root-first order."""
 		return list(self.store.lineage.lineage(session_id))
