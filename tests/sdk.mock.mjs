@@ -92,6 +92,11 @@ export const host = {
       // The native gateway requires a revision learned by opening the session; the plugin uses its companion routes instead.
       throw new Error('Session revision unavailable; reopen the session before editing metadata');
     }
+    if (method === 'inbox.list') return { items: [], unread_count: (control.scheduled || []).filter(row => row.unread).length };
+    if (method === 'inbox.read') {
+      control.scheduled.find(row => row.id === params.session_id).unread = false;
+      return { session_id: params.session_id, unread: false };
+    }
     if (method === 'projects.tree') { if (control.projectError) throw new Error('fixture projects unavailable'); return { projects: clone(control.projects) }; }
     if (method === 'projects.list') {
       if (control.projectError || control.projectListError) throw new Error('fixture projects unavailable');
@@ -216,6 +221,10 @@ export const ctx = {
       for (const item of Object.values(control.metadata.sessions)) if (item.state === 'snoozed' && item.wake_at <= Date.now() / 1000) Object.assign(item, { state: 'active', woke_at: item.wake_at, updated_at: item.wake_at, wake_at: null });
       return stateResponse();
     }
+    if (path === '/scheduled') {
+      if (control.scheduledError) throw new Error('fixture scheduled listing unavailable');
+      return { profile: host.state.profile.get(), sessions: clone((control.scheduled || []).filter(row => row.archived !== true)) };
+    }
     if (path === '/runtime') {
       if (control.runtimeError) throw new Error('fixture runtime disconnected');
       return { profile: control.runtimeProfile || host.state.profile.get(), sessions: clone(control.live) };
@@ -301,7 +310,7 @@ export const ctx = {
     if (path.endsWith('/archive') && options?.method === 'POST') {
       const id = decodeURIComponent(path.slice('/sessions/'.length, -'/archive'.length)), archived = options.body.archived;
       if (control.archiveError) throw new Error('fixture archive unavailable');
-      const rows = [...control.rows, ...(control.extra || [])].filter(row => row.id === id || row._lineage_root_id === id || row._lineage_ids?.includes(id));
+      const rows = [...control.rows, ...(control.extra || []), ...(control.scheduled || [])].filter(row => row.id === id || row._lineage_root_id === id || row._lineage_ids?.includes(id));
       if (!rows.length) throw new Error('404: {"detail":"session_not_found"}');
       if (!control.dropArchiveWrite) for (const row of rows) row.archived = archived;
       control.afterArchive?.();
@@ -311,7 +320,7 @@ export const ctx = {
     if (path.endsWith('/archive')) {
       if (control.archiveReadError) throw new Error('fixture archive readback unavailable');
       const id = decodeURIComponent(path.slice('/sessions/'.length, -'/archive'.length));
-      const row = [...control.rows, ...(control.extra || [])].find(row => row.id === id || row._lineage_root_id === id);
+      const row = [...control.rows, ...(control.extra || []), ...(control.scheduled || [])].find(row => row.id === id || row._lineage_root_id === id);
       if (!row) throw new Error('404 stored session missing');
       return { profile: control.archiveReadProfile || host.state.profile.get(), id: control.archiveReadId || id, archived: control.archiveReadMissingFlag ? undefined : row.archived === true };
     }

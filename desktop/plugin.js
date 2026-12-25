@@ -27,7 +27,7 @@ const EMPTY_ROWS = [];
 const DEFAULT_META = { state: 'active', pinned: false };
 const ARCHIVE_FIRST_PAGE_SIZE = 100;
 // Query feeds whose cached data holds stored session rows; runtime rows are not stored history.
-const ROW_FEEDS = ['sessions', 'expanded', 'archives', 'page', 'archive-page', 'cards', 'runtime'];
+const ROW_FEEDS = ['sessions', 'expanded', 'archives', 'page', 'archive-page', 'cards', 'scheduled', 'runtime'];
 // The companion bounds one exact card lookup.
 const CARD_IDS_MAX = 50;
 const HISTORY_PAGE_SIZE = 500;
@@ -579,7 +579,7 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
     }
   }
   for (const row of rows) {
-    if (!visibleSource(row)) continue;
+    if (!row.scheduled && !visibleSource(row)) continue;
     const meta = metadata.sessions[durableId(row)] || DEFAULT_META;
     const ids = aliases(row);
     // Most history cards have no live session. Only matched cards need to deduplicate aliases and restore snapshot order.
@@ -621,6 +621,13 @@ export function buildSections(rows, metadata, live, { now = Date.now() / 1000, r
     return delta || a.key.localeCompare(b.key);
   });
   return result;
+}
+// The shelves leave out `cron` runs until a reply turns one into an ordinary chat. The Scheduled filter shows them all as a single list, newest first.
+export function scheduledRows(results, live, options) {
+  const sections = buildSections(results.map(row => ({ ...row, scheduled: true })), EMPTY_STATE, live, options);
+  // The scheduler, not the runtime feed, knows that a run is in progress.
+  return [...sections.active, ...sections.working].map(row => ({ ...row, section: 'active', ...(row.running && row.status === 'idle' ? { status: 'working', working: true, runStartedAt: row.started_at } : {}) }))
+    .sort((a, b) => b.activity - a.activity);
 }
 export function snoozeRemaining(wakeAt, now = Date.now() / 1000) {
   const remaining = Math.max(0, wakeAt - now), minutes = Math.max(remaining > 0 ? 1 : 0, Math.round(remaining / 60));
@@ -1136,6 +1143,26 @@ export function createController(ctx, client = queryClient, env = { capture: cap
       readTicket(scope, ticket);
       return value;
     }),
+    scheduled: polled(async scope => {
+      const ticket = generation;
+      readTicket(scope, ticket);
+      const [route, answer] = await withRoute(scope, () => fenced(scope, () => ctx.rest('/scheduled')));
+      const value = qualified(answer(), scope, route);
+      readTicket(scope, ticket);
+      return value;
+    }),
+    unreadResults: polled(async scope => {
+      const route = onGateway(scope) ? undefined : await readRouteFor(scope);
+      const value = await scopedRequest(scope, 'inbox.list', { limit: 1 }, route);
+      if (!Number.isInteger(value?.unread_count)) throw new Error('Invalid native Inbox response.');
+      return value.unread_count;
+    }),
+    async readResult(scope, row) {
+      const route = onGateway(scope) ? undefined : await routeFor(scope);
+      await scopedRequest(scope, 'inbox.read', { session_id: row.id }, route);
+      updateRows(scope, new Set([row.id]), { unread: false });
+      for (const feed of ['scheduled', 'inbox']) refresh(scope, { queryKey: [...scopeKey(scope), feed] });
+    },
     runtime: polled(async scope => {
       const route = await readRouteFor(scope);
       return qualified(await fenced(scope, () => ctx.rest('/runtime')), scope, route);
@@ -1633,6 +1660,7 @@ export function createController(ctx, client = queryClient, env = { capture: cap
         if (row._liveOnly && row.drafted) return this.openDraft(scope, row);
         throw error;
       }
+      if (row.scheduled && row.unread) await this.readResult(scope, row);
       // An open may resolve before selection, or front a different owner's same-ID tile. The focused-row effect handles delayed selection.
       const selected = () => reading(scope, row);
       try {
@@ -1704,6 +1732,7 @@ const CSS = `
 .sf-icon:hover,.sf-icon[aria-expanded=true],.sf-row:hover,.sf-row:focus-within,.sf-row[data-menu-open=true],.sf-section-toggle:hover{background:var(--chrome-action-hover,var(--ui-bg-quaternary));color:var(--ui-text-primary)}
 /* A search query or project filter narrowing the list keeps the picker's selected-row fill while unfocused, the same on both, so a narrowed list shows at a glance. Search focus keeps its own fill and accent ring. */
 .sf-search[data-active=true]:not(:focus-within),.sf-header .sf-icon[data-filtered=true]{background:var(--sf-active-fill);color:var(--ui-text-primary)}.sf-header .sf-icon[data-filtered=true]:hover,.sf-header .sf-icon[data-filtered=true][aria-expanded=true]{background:color-mix(in srgb,var(--ui-text-primary) 15%,transparent)}
+.sf-header .sf-scheduled{position:relative;overflow:visible}.sf-unread{position:absolute;left:calc(50% + 1px);bottom:calc(50% - 1px);min-width:14px;height:14px;padding:0 3.5px;border-radius:7px;background:var(--ui-green,#1f8a65);color:var(--ui-bg-editor,#fff);font-size:9.5px;font-weight:700;line-height:14px;text-align:center;font-variant-numeric:tabular-nums}
 .sf-search{display:flex;align-items:center;gap:8px;flex:1;min-width:0;height:27px;margin-left:-6px;padding:0 6px;border-radius:4px;color:var(--ui-text-tertiary)}.sf-search:focus-within{background:var(--chrome-action-hover,var(--ui-bg-quaternary));color:var(--ui-text-primary);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ui-accent) 70%,transparent)}.sf .sf-search input:focus-visible{outline:none}.sf-search svg{flex-shrink:0}
 .sf-search input{width:100%;min-width:0;padding:0;border:0;background:transparent;color:var(--ui-text-primary);outline:none}
 .sf-search input::-webkit-search-cancel-button{-webkit-appearance:none}.sf-search .sf-clear{width:20px;height:20px;padding:2px;visibility:visible;opacity:1}
@@ -1941,6 +1970,7 @@ const BUNDLED_ICONS = {
   // Combines Tabler’s ticket outline and lock, cut to share one border.
   TicketLocked: ['M15 5l0 2', 'M11 19h-6a2 2 0 0 1 -2 -2v-3a2 2 0 0 0 0 -4v-3a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v2', 'M14 16h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1', 'M15 16v-2a2.5 2.5 0 0 1 5 0v2'],
   Calendar: ['M4 7a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-12a2 2 0 0 1 -2 -2v-12z', 'M16 3v4', 'M8 3v4', 'M4 11h16'],
+  CalendarClock: ['M10.5 21h-4.5a2 2 0 0 1 -2 -2v-12a2 2 0 0 1 2 -2h12a2 2 0 0 1 2 2v3', 'M16 3v4', 'M8 3v4', 'M4 11h10', 'M14 18a4 4 0 1 0 8 0a4 4 0 1 0 -8 0', 'M18 16.5v1.5l.5 .5'],
   // Tabler v3.49.0 (MIT): Hash through ArrowsRight.
   Hash: ['M5 9l14 0', 'M5 15l14 0', 'M11 4l-4 16', 'M17 4l-4 16'],
   Coins: ['M9 14c0 1.657 2.686 3 6 3s6 -1.343 6 -3s-2.686 -3 -6 -3s-6 1.343 -6 3', 'M9 14v4c0 1.656 2.686 3 6 3s6 -1.344 6 -3v-4', 'M3 6c0 1.072 1.144 2.062 3 2.598s4.144 .536 6 0c1.856 -.536 3 -1.526 3 -2.598c0 -1.072 -1.144 -2.062 -3 -2.598s-4.144 -.536 -6 0c-1.856 .536 -3 1.526 -3 2.598', 'M3 6v10c0 .888 .772 1.45 2 2', 'M3 11c0 .888 .772 1.45 2 2'],
@@ -2748,7 +2778,7 @@ function SessionActions({ row, scope, controller, filterProject, deleteSession, 
     row._draftOnly || row._liveOnly ? null : h(SessionStats, { row, scope, controller }),
     h('div', { className: 'sf-menu-separator', role: 'separator' }),
     h('div', { className: 'sf-menu-toolbar', role: 'toolbar', 'aria-label': 'Session actions' },
-      row.archived !== true ? h(MenuIcon, { label: row.meta.pinned ? 'Unpin' : 'Pin', name: row.meta.pinned ? 'PinOff' : 'Pin', glyph: '♧', disabled: disabled || busy, onClick: () => run({ action: row.meta.pinned ? 'unpin' : 'pin' }) }) : null,
+      row.archived !== true && !row.scheduled ? h(MenuIcon, { label: row.meta.pinned ? 'Unpin' : 'Pin', name: row.meta.pinned ? 'PinOff' : 'Pin', glyph: '♧', disabled: disabled || busy, onClick: () => run({ action: row.meta.pinned ? 'unpin' : 'pin' }) }) : null,
       h(MenuIcon, { label: 'Delete session', name: 'Trash2', glyph: '🗑', destructive: true, disabled: disabled || busy || !idle || typeof sdk.ConfirmDialog !== 'function', reason: !idle ? notIdle : typeof sdk.ConfirmDialog !== 'function' ? 'Deletion is unavailable in this Desktop version.' : null,
         onClick: () => { controller.check(scope); deleteSession(row); close(); } }),
       submenu(moveOpen, setMoveOpen, 'Move to project', 'FolderSymlink', { glyph: '↪', disabled: disabled || busy || !idle, reason: idle ? null : notIdle }, () => h(MoveProjectActions, { row, scope, controller, filterProject })),
@@ -2930,7 +2960,7 @@ function cardActions({ row, menu, openMenu, setOpen, hidden = false, disabled, s
     h('div', { key: 'hover', className: 'sf-hover', 'data-sf-tip-anchor': true },
       // Unpark acts at once: a parked session has no wake time to show or change, and choosing one again starts from Ready.
       isParked ? h(IconButton, { label: 'Unpark session', name: 'SquareParkingOff', glyph: 'P', disabled, tip: 'card', onClick: () => void mutate(row, { action: 'restore' }) })
-      : row.archived !== true ? withMenu('snooze', h(IconButton, { label: 'Snooze session', name: 'Alarm', glyph: '◷', disabled, 'aria-haspopup': 'dialog', 'aria-expanded': snoozeOpen, tip: 'card', ...bare('snooze') }),
+      : row.archived !== true && !row.scheduled ? withMenu('snooze', h(IconButton, { label: 'Snooze session', name: 'Alarm', glyph: '◷', disabled, 'aria-haspopup': 'dialog', 'aria-expanded': snoozeOpen, tip: 'card', ...bare('snooze') }),
         () => h(RowActions, { row, scope, controller, mutate, disabled, presetTime, snoozeDetail, snoozeOnly: true })) : null,
       h(sdk.Button, { type: 'button', variant: 'ghost', size: 'xs', className: 'sf-icon sf-archive', 'aria-label': row.archived === true ? 'Unarchive session' : 'Archive session', disabled: disabled || (row.archived !== true && row.status !== 'idle'),
         ...sharedTip(row.archived === true ? 'Unarchive session' : 'Archive session'),
@@ -3325,6 +3355,11 @@ const ProjectChoice = memo(function ProjectChoice({ owner: key, choice, fresh, s
     h(sdk.PopoverContent, { side: 'right', align: 'start', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': 'Project actions',
       onKeyDown: event => projectMenuKeyDown(event, () => setOpen(false)) }, h(ProjectActions, { row: { project: { ...choice, id: choice.projectId, cwd: choice.path }, cwd: choice.path, _multiplePaths: heading }, scope, controller, filterProject })));
 });
+// Memoized so that the sidebar's polls do not render it again.
+const ScheduledToggle = memo(function ScheduledToggle({ on, unread, setOn }) {
+  return h(IconButton, { label: `Scheduled results${unread ? `, ${unread} unread` : ''}`, className: 'sf-scheduled', 'aria-pressed': on, 'data-filtered': on, tipSide: 'bottom', onClick: () => setOn(value => !value) },
+    icon('CalendarClock', '◷'), unread ? h('span', { className: 'sf-unread', 'aria-hidden': true }, unread > 99 ? '99+' : unread) : null);
+});
 function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const presetTime = useSnoozeTime(ctx), workingDetails = useWorkingDetails(ctx), pinnedLines = usePinnedLines(ctx), showTokens = useShowTokens(ctx);
   // Desktop can retain a focused session ID beneath a plugin page; do not acknowledge markers for a covered chat.
@@ -3332,7 +3367,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const beforePage = useRef(null);
   if (!shownPage) beforePage.current = { id: focusedId, owner: activeOwner };
   const client = useQueryClient();
-  const [query, setQuery] = useState(''), [project, setProject] = useState('*'), [filterOpen, setFilterOpen] = useState(false), [pickerOpen, setPickerOpen] = useState(false), [deleteTarget, setDeleteTarget] = useState(null);
+  const [query, setQuery] = useState(''), [project, setProject] = useState('*'), [scheduled, setScheduled] = useState(false), [filterOpen, setFilterOpen] = useState(false), [pickerOpen, setPickerOpen] = useState(false), [deleteTarget, setDeleteTarget] = useState(null);
   const [collapsed, setCollapsed] = useState(() => readFolds(ctx, scope)), [limit, setLimit] = useState(0), [archiveLimit, setArchiveLimit] = useState(0), [actionError, setActionError] = useState('');
   const [emptyDrafts, setEmptyDrafts] = useState(() => new Set()), [menu, setMenu] = useState(null);
   // A shelf move remounts the card in the same commit, so defer menu cleanup until the replacement has had a chance to claim it.
@@ -3369,6 +3404,9 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const metadata = useQuery({ ...opts, queryKey: [...key, 'metadata'], queryFn: () => controller.metadata(scope), enabled: !mutation.isPending });
   const expanded = useQuery({ ...opts, staleTime: Infinity, refetchInterval: false, queryKey: [...key, 'expanded'], enabled: limit > 0, queryFn: () => controller.expanded(scope, limit) });
   const archives = useQuery({ ...opts, queryKey: [...key, 'archives'], queryFn: () => controller.archives(scope, archiveLimit) });
+  // The count is Hermes's own Inbox badge. It moves with history events, so the poll only recovers from a missed one.
+  const unreadResults = useQuery({ ...opts, refetchInterval: 60000, queryKey: [...key, 'inbox'], queryFn: () => controller.unreadResults(scope) }).data || 0;
+  const results = useQuery({ ...opts, queryKey: [...key, 'scheduled'], enabled: scheduled, queryFn: () => controller.scheduled(scope) });
   // Wait for every initial feed before animating, or late runtime and metadata responses will animate artificial shelf moves.
   const loaded = [sessions, runtime, metadata, archives].every(query => query.data !== undefined || query.isError);
   const [settled, setSettled] = useState(false);
@@ -3404,7 +3442,9 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const drafts = useQuery({ queryKey: draftSyncKey(scope), queryFn: () => controller.syncDrafts(scope, () => draftFocus.current?.()), placeholderData: () => controller.localDrafts(scope),
     select: selectDrafts, enabled: loaded, refetchInterval: DRAFT_SYNC_MS, staleTime: DRAFT_SYNC_MS, retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false });
   const serverDrafts = drafts.data || EMPTY_ROWS;
-  const rows = useMemo(() => withDraftRows(merged, serverDrafts), [merged, serverDrafts]);
+  // An unsent reply to a scheduled result belongs to its card, not to a new-session draft.
+  const resultIds = useMemo(() => new Set((results.data?.sessions || EMPTY_ROWS).flatMap(aliases)), [results.data]);
+  const rows = useMemo(() => withDraftRows(merged, serverDrafts.filter(draft => !resultIds.has(draft.session_id))), [merged, serverDrafts, resultIds]);
   // Matching a conversation ID is useful visually, but does not authorize focused-session side effects on this gateway.
   const unresolvedMatches = useMemo(() => activeId && !activeOwner ? rows.filter(row => hasAlias(row, activeId)) : EMPTY_ROWS, [activeId, activeOwner, rows]);
   const unresolvedKey = unresolvedMatches.length === 1 ? durableId(unresolvedMatches[0]) : null;
@@ -3440,8 +3480,9 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   useDraftFocus({ controller, scope, rows, focusedId: loaded && ownsActive ? activeId : null, focus: draftFocus, lastSend });
   const tokens = useMemo(() => searchTokens(query), [query]);
   const searchIndex = useMemo(() => new WeakMap(), [classified]);
+  const resultRows = useMemo(() => scheduled ? scheduledRows(results.data?.sessions || EMPTY_ROWS, liveCounts, { runtimeKnown, runtimeStale, draftIds }) : null, [scheduled, results.data, liveCounts, runtimeKnown, runtimeStale, draftIds]);
   const sections = useMemo(() => Object.fromEntries(SECTIONS.map(section => [section,
-    classified[section].filter(row => (!row.newSession || row.drafted || emptyDrafts.has(draftIdentity(row)) || ['waiting', 'working'].includes(row.status)) && matchesFilters(row, tokens, project, searchIndex))])), [classified, emptyDrafts, tokens, project, searchIndex]);
+    (!resultRows ? classified[section] : section === 'active' ? resultRows : EMPTY_ROWS).filter(row => (!row.newSession || row.drafted || emptyDrafts.has(draftIdentity(row)) || ['waiting', 'working'].includes(row.status)) && matchesFilters(row, tokens, project, searchIndex))])), [classified, resultRows, emptyDrafts, tokens, project, searchIndex]);
   const searching = !!query.trim();
   const isClosed = section => !!collapsed[section] && !(searching && section === 'working');
   const filtering = searching || project !== '*';
@@ -3450,7 +3491,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
     && !(section === 'active' && sections.active.some(row => row.status === 'waiting' || row.status === 'unknown')) ? [] : sections[section]), [sections, collapsed, searching]);
   const selectedProject = project === '*' ? null : projectCatalog.data?.projects.find(choice => choice.path === project) || projectFromRows(rows, project);
   const selectProject = useCallback(cwd => { controller.check(scope); setProject(cwd); }, [controller, scope]);
-  latest.current = { rows, sections, visible, metadata: metadata.data, disabled: !metadata.data || metadata.isError || sessions.data?.capped || !archives.data || archives.isError || mutation.isPending };
+  latest.current = { rows: resultRows ? [...rows, ...resultRows] : rows, sections, visible, metadata: metadata.data, disabled: !metadata.data || metadata.isError || sessions.data?.capped || !archives.data || archives.isError || mutation.isPending };
   const shownThread = useRef(activeId);
   shownThread.current = activeId;
   const foreground = useValue(controller.foreground), focusedRuntime = useValue(host.state.focusedSessionId ?? NO_SESSION), gateway = useValue(host.state.gateway);
@@ -3534,6 +3575,8 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
       if (payload.action === 'archive' && row.status !== 'idle') throw new Error('Archive requires confirmed idle status.');
       if (row._liveOnly) throw new Error('This session has no confirmed stored history yet.');
       setActionError('');
+      // Hermes's Inbox still counts an archived result, so an unread one would leave a number with no card behind it.
+      if (row.scheduled && row.unread) await controller.readResult(scope, row);
       await mutation.mutateAsync({ id: row.key, payload }); controller.check(scope);
       if (advance) {
         const next = [...latest.current.sections.active, ...latest.current.sections.pinned].find(item => item.key !== row.key && latest.current.visible.some(visible => visible.key === item.key));
@@ -3577,14 +3620,16 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
     const items = h(SessionWindow, { entries, section, renderRow, navigators, rowRefs, closed, animate: settled, menuKey: menu?.open ? menu.key : null, strideKey: section === 'pinned' ? pinnedLines : null });
     const headerless = section === 'active' || section === 'pinned';
     const floors = section === 'active' ? { '--sf-floor-cards': SHELVES.filter(other => !isClosed(other) && sections[other].length > 0).length } : null;
-    return h('section', { key: section, className: 'sf-section', 'aria-label': LABELS[section], 'data-section': section, 'data-populated': entries.length > 0, 'data-closed': closed, style: { '--sf-count': entries.length, ...floors } },
+    // A separate key remounts the list, so switching views does not animate every card out and in.
+    const label = resultRows ? 'Scheduled' : LABELS[section];
+    return h('section', { key: resultRows ? `scheduled:${section}` : section, className: 'sf-section', 'aria-label': label, 'data-section': section, 'data-populated': entries.length > 0, 'data-closed': closed, style: { '--sf-count': entries.length, ...floors } },
       !headerless ? h('button', { type: 'button', className: 'sf-section-toggle', 'aria-expanded': !closed, 'aria-label': `${LABELS[section]} (${entries.length})`,
         onClick: () => setCollapsed(previous => ({ ...previous, [section]: !previous[section] })) },
         h('span', { className: 'sf-section-label' }, LABELS[section]), h('span', { className: 'sf-count' }, entries.length),
         h('span', { className: 'sf-section-line', 'aria-hidden': true }),
         h('span', { className: 'sf-section-chevron', 'aria-hidden': true }, icon(closed ? 'ChevronRight' : 'ChevronUp', closed ? '›' : '⌃'))) : null,
       section === 'pinned' && entries.length ? h('span', { className: 'sf-pinned-mark', 'aria-hidden': true }, icon('Pin', '♧')) : null,
-      h('div', { className: 'sf-section-body', 'aria-label': `${section === 'active' ? 'Ready' : LABELS[section]} sessions`, 'aria-hidden': closed || undefined, inert: closed || undefined, tabIndex: -1 },
+      h('div', { className: 'sf-section-body', 'aria-label': `${label} sessions`, 'aria-hidden': closed || undefined, inert: closed || undefined, tabIndex: -1 },
         section === 'archived' && archives.isError ? h('div', { className: 'sf-empty', role: 'alert' }, `Archives unavailable: ${archives.error.message}`) : null,
         section === 'archived' && archives.isError && !archives.data ? null : items,
         section === 'archived' && !entries.length && !archives.isError && archives.isLoading ? h('div', { className: 'sf-empty' }, 'Loading archives…') : null,
@@ -3593,7 +3638,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   };
   // Memoizing the section tree, not just its cards, avoids traversing large lists on unrelated toolbar changes.
   // Parked appears only while it holds a session, as Pinned does, so the sidebar of someone who never parks keeps its three shelves and their space.
-  const shown = useMemo(() => SECTIONS.filter(section => section !== 'parked' || sections.parked.length > 0), [sections]);
+  const shown = useMemo(() => SECTIONS.filter(section => resultRows ? section === 'pinned' || section === 'active' : section !== 'parked' || sections.parked.length > 0), [resultRows, sections]);
   const renderedSections = useMemo(() => shown.map(renderSection), [shown, sections, collapsed, searching, filtering, settled, activeId, ownsActive, unresolvedKey,
     scope, controller, mutate, selectProject, disabled, focusRow, navigate, rowRef, now, presetTime, workingDetails, pinnedLines, showTokens, emptyDrafts, menu,
     archives.isError, archives.error, !archives.data, archives.isLoading, archives.isFetching, archives.data?.has_more]);
@@ -3611,7 +3656,7 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
   const knownTotal = typeof total === 'number' && Number.isFinite(total) && total >= 0;
   const fallbackCount = knownTotal && total > 500 ? ` is capped at 500 of ${total}`
     : `: ${sessions.data?.sessions.length || 0} loaded${knownTotal ? ` of ${total} available` : ''}`;
-  const canExpand = !sessions.data?.capped && (limit === 0 || !expanded.data ? sessions.data?.has_more : expanded.data.has_more);
+  const canExpand = !scheduled && !sessions.data?.capped && (limit === 0 || !expanded.data ? sessions.data?.has_more : expanded.data.has_more);
   const browseOlder = () => setLimit(previous => previous + 1);
   const runtimeUnknown = !runtimeKnown || runtimeStale;
   const retry = { label: 'Retry', run: refresh };
@@ -3633,12 +3678,13 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
       detail: runtimeStale ? `${runtime.error.message}. Showing last known shelves; status-dependent actions wait for the next successful refresh.`
         : `${runtime.error.message}. Native archives remain Archived; other sessions stay accessible in Ready.` }
       : { key: 'runtime', summary: 'Checking runtime status…' }),
+    scheduled && results.isError && { key: 'scheduled', error: true, action: retry, summary: 'Scheduled results could not load', detail: results.error.message },
     expanded.isError && { key: 'older', error: true, action: retry, summary: 'Older sessions could not load', detail: expanded.error.message },
     unresolvedMatches.length > 0 && { key: 'session-gateway', error: true, summary: 'Session gateway unresolved',
       detail: 'Desktop could not identify the gateway for the focused session. Check Settings → Gateways for duplicate connections. The session can stay open, but matching a row by ID alone does not confirm its gateway.' },
     sessions.data?.capped && { key: 'capped', summary: 'Read-only SDK browsing', detail: `Companion session listing unavailable. Read-only SDK browsing${fallbackCount}; older organized sessions cannot be recovered until the companion returns.` }
   ].filter(Boolean).sort((a, b) => !!b.error - !!a.error);
-  const noMatch = !hasMatches && filtering && !sessions.isLoading;
+  const listing = scheduled ? results : sessions, noMatch = !hasMatches && filtering && !listing.isLoading;
   // The column opens at the third letter and closes when the query drops below it; its × closes it without clearing, and the next keystroke or focus reopens it.
   const editSearch = value => { setQuery(value); setSearchColumn({ query: value, open: searchable(value) }); };
   // Focus first: its handler reads the field before React empties it, and would reopen the column after the clear.
@@ -3665,13 +3711,14 @@ function ScopedSidebar({ ctx, controller, scope, onAttention, build }) {
           project !== '*' ? h('span', { className: 'sf-project-icon', 'aria-hidden': true, style: { color: selectedProject.color || undefined } }, projectMark(selectedProject)) : null)),
         // Let Radix own the picker lifetime so exit animations retain their content.
         h(sdk.PopoverContent, { align: 'end', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': 'Session filters' }, h(ProjectPicker, { mode: 'filter', selected: project, controller, scope, filterProject: selectProject, close: () => setFilterOpen(false) }))),
-
+      h(ScheduledToggle, { on: scheduled, unread: unreadResults, setOn: setScheduled }),
       h(sdk.Popover, { open: pickerOpen, onOpenChange: setPickerOpen },
         h(sdk.PopoverTrigger, { asChild: true }, h(IconButton, { label: 'New session', name: 'SquarePen', glyph: '+', tipSide: 'bottom' })),
         h(sdk.PopoverContent, { align: 'end', className: 'sf-popover', style: PROJECT_MENU_STYLE, 'aria-label': 'New session project' }, h(ProjectPicker, { controller, scope, filterProject: selectProject, close: () => setPickerOpen(false) })))),
     problems.length ? h(StatusStrip, { problems }) : null,
     h('div', { className: 'sf-scroll', 'data-pinned-lines': pinnedLines, 'data-runtime-unknown': runtimeUnknown },
-      sessions.isLoading ? h(SkeletonCards) : null,
+      listing.isLoading ? h(SkeletonCards) : null,
+      scheduled && results.data && !hasMatches && !filtering ? h('div', { className: 'sf-empty' }, 'No scheduled results') : null,
       noMatch ? h('div', { className: 'sf-empty sf-no-match' },
         h('div', null, 'No matching sessions'),
         canExpand ? h('div', { className: 'sf-no-match-hint' }, 'Search covers loaded sessions only.') : null,
@@ -6345,7 +6392,7 @@ export default {
         if (disposed || pending !== work) return;
         pending = null;
         if (!sameScope(scope, captureScope())) return;
-        const resources = work.history ? [...ROW_FEEDS, 'metadata', 'stats'] : ['runtime'];
+        const resources = work.history ? [...ROW_FEEDS, 'metadata', 'stats', 'inbox'] : ['runtime'];
         return queryClient.invalidateQueries({ queryKey: scopeKey(scope), predicate: query => resources.includes(query.queryKey[4]), refetchType: 'active' }, { cancelRefetch: false });
       }).catch(() => { /* The pane handles errors stored by TanStack Query. */ });
     });
