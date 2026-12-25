@@ -2602,9 +2602,13 @@ async function scaledLayoutSection() {
       body.scrollTop = body.scrollHeight;
       await new Promise(requestAnimationFrame);
       const state = { from: body.clientHeight, end: body.scrollHeight, pinned: 0 };
-      toggle.click();
-      const started = performance.now();
-      while (performance.now() - started < 20000 && (!state.pinned || section.dataset.pinned)) { if (section.dataset.pinned) state.pinned = body.clientHeight; await new Promise(requestAnimationFrame); }
+      // Read as the height is pinned: a slow machine can set and release it between two frames.
+      await new Promise(resolve => {
+        const observer = new MutationObserver(() => { if (section.dataset.pinned) state.pinned = body.clientHeight; else { observer.disconnect(); resolve(); } });
+        observer.observe(section, { attributes: true, attributeFilter: ['data-pinned'] });
+        setTimeout(resolve, 20000);
+        toggle.click();
+      });
       return { ...state, to: body.clientHeight, top: body.scrollTop };
     };
     return [await run(), await run()];
